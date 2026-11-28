@@ -13,9 +13,12 @@ pub mod compress;
 pub mod config;
 pub mod dtype;
 pub mod durable;
+pub mod lifecycle;
 pub mod pack;
+pub mod provenance;
 pub mod qt;
 pub mod safetensors;
+pub mod sha256;
 
 pub use compress::{decode, encode, Compression};
 pub use config::{Arch, Cfg};

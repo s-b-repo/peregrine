@@ -11,11 +11,121 @@ is `#![forbid(unsafe_code)]`.
 cargo run --release -p peregrine-serve -- --model /path/to/model --port 8080
 ```
 
-Boot prints `[tokenizer] gigatoken BPE active, vocab=<n>` and
-`peregrine-serve listening on http://<host>:<port>` to stderr. Shutdown is
-graceful on Ctrl-C / SIGINT (in-flight connections drain; no SIGTERM handler).
+Boot logs the tokenizer backend and listening address to stderr. SIGINT and
+SIGTERM drain in-flight connections before shutdown.
+
+`scripts/start-serve.sh` forwards the same CLI flags for native and Omni
+serving. Set `PEREGRINE_CUDA=1` to build it with CUDA.
+
+## Serve the trained Nina and TRISKELE models
+
+Point the standalone server at an extracted Nina demo bundle with its Omni,
+Subnext, and Unifur runtimes and trained checkpoints.
+
+```bash
+cargo run --locked --release -p peregrine-serve -- \
+  --omni-suite /path/to/triskele-nina-demo --port 8080 --max-batch 4
+```
+
+Peregrine lists the bundle's model IDs and aliases at `/v1/models`. Choose an ID
+when calling `/v1/chat/completions`. For example, ask the default Nina evidence
+route about Subnext.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"nina","messages":[{"role":"user","content":"What does Subnext do for the Omni pipeline?"}]}'
+```
+
+Omni selects the checkpoint and invokes its native inference runtime. The
+JSON response includes the model's checkpoint or task metadata in `omni`.
+With `"stream": true`, Peregrine sends the completed reply as a text delta.
+Bundles with a chat-capable worker accept an alternating conversation history
+for their chat routes. When the bundle supports handing off Nina chat
+generation, Peregrine invokes the Unifur decoder for the trained checkpoint
+and applies the requested completion limit and the server cap. Older workers
+advertise model families as strings. A worker can declare history support
+explicitly in its roster with `{"family":"text generation","input":"messages"}`
+and accept history over `invoke --messages`.
+
+Use `--context-store` to point the evidence models at an indexed Subnext store.
+`--suite-artifacts` selects a different artifact directory and `--omni-bin`
+selects a different Omni executable. In this mode `--max-batch` sets the
+maximum number of simultaneous Omni workers.
+
+## Serve a Nina expert-module store
+
+A Nina module store (`manifest.json`, `base/`, `experts/<box>/<key>/`, exported
+by Unifur's `expert_modules`) holds one shared base plus one plug-in expert per
+programming language and per security field. Experts are trained in isolation,
+so nothing in the weights chooses between them: the request does.
+
+```bash
+cargo run --locked --release -p peregrine-serve -- \
+  --nina-modules /path/to/store --nina-decoder /path/to/dblocks \
+  --nina-root /var/lib/peregrine-nina --port 8080 --max-batch 2
+```
+
+`/v1/models` lists `nina/auto` and one `nina/<box>/<key>` per stored expert,
+spelled as in the domain contract (`nina/coding/rust`, `nina/coding/js_ts`,
+`nina/cybersecurity/web_security`). The registry spelling (`nina/coding/jsts`)
+is accepted too.
+
+- `nina/<box>/<key>` serves that expert. An explicit choice always wins.
+- `nina/auto` (or `nina`) lets Unifur's deterministic classifier choose from
+  code fences, file names and extensions, shebangs, language keywords and
+  security-field vocabulary. Below the confidence threshold
+  (`--nina-threshold`, default 0.55) the shared base answers alone and the
+  response says so.
+- Two optional extension fields refine the choice: `domain`
+  (`box/key[,box/key...]` or `auto`) and `domain_files` (up to 8 file names the
+  request is about, such as the workspace file an agent is editing). A `domain`
+  that names a different expert than the model id is a `400`.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  --data '{"model":"nina/auto","domain_files":["src/lib.rs"],
+           "messages":[{"role":"user","content":"Why does this not compile?"}]}'
+```
+
+Each request runs `dblocks nina chat --modules STORE --json`. It composes the
+base plus the selected expert(s) only (minimal layout: no other expert is
+resident or costs compute), decodes greedily, and appends the turn to the
+chained log under `--nina-root` (default `peregrine-nina-<port>` in the temp
+directory). The request takes one user message, optionally after one system
+message. Tools are refused.
+
+The response is a normal `chat.completion` plus one extra top-level object,
+`nina_modules`, which OpenAI clients ignore. On a stream it rides on the closing
+chunk.
+
+| Field | Meaning |
+|---|---|
+| `manifest_sha256` | sha256 of the store's `manifest.json` |
+| `base_digest` | the shared base every expert was trained against |
+| `experts[]` | `contract_domain`, `module`, `box_id`, `module_digest` of each serving expert; empty for base-only |
+| `base_only` | `true` when no expert served |
+| `selection` | `mode` (`explicit`, `auto`, `base_only`), `reason`, `threshold`, and for auto the classifier's `confidence`, `top_k` and evidence |
+| `context` | Subnext working-set summary (hits, injected ids) |
+
+Peregrine reads `manifest.json` at startup and refuses (`500`) any answer whose
+reported manifest digest, base digest or expert digest differs: a store changed
+under a running server is not served silently. `/info` reports the store's
+digests, experts, context window and threshold. `--max-tokens` caps generation
+as usual; a prompt that does not fit the store's context window with the
+requested tokens gets a `413`.
+
+| Flag | Default | Notes |
+|---|---|---|
+| `--nina-modules <store>` | unset | serve a module store; conflicts with `--model` and `--omni-suite` |
+| `--nina-decoder <dblocks>` | **required** with `--nina-modules` | the Unifur CLI that composes and decodes |
+| `--nina-root <dir>` | `$TMPDIR/peregrine-nina-<port>` | chained chat log and operator stop marker |
+| `--nina-threshold <p>` | `0.55` (Unifur's) | auto-routing confidence below which the base serves alone |
 
 ## CLI flags
+
+The following defaults describe single-model serving.
 
 | Flag | Default | Notes |
 |---|---|---|
@@ -25,9 +135,28 @@ graceful on Ctrl-C / SIGINT (in-flight connections drain; no SIGTERM handler).
 | `--api-key <key>` | unset (env: `PEREGRINE_API_KEY`) | enables bearer auth when set |
 | `--max-tokens <n>` | `1024` | hard server cap on generated tokens per request |
 | `--max-prompt-tokens <n>` | `8192` | hard cap on encoded prompt tokens (413 above it) |
-| `--model-id <id>` | `glm-5.2` | id reported by `/v1/models` and echoed in responses |
+| `--model-id <id>` | Checkpoint directory name | id reported by `/v1/models` and echoed in responses |
 | `--max-batch <n>` | `32` | continuous-batching width ceiling |
 | `--bench-tokenizer <file>` | unset | tokenizer throughput bench, then exit (no weights loaded) |
+
+Opt-in serving identity, resource and lifecycle flags. Each is off by default,
+and without them startup, routes and response bodies are unchanged. See
+[Serving identity, attribution and the resource envelope](#serving-identity-attribution-and-the-resource-envelope).
+
+| Flag | Default | Notes |
+|---|---|---|
+| `--serving-manifest <json>` | unset | refuse to start unless the model matches the manifest |
+| `--write-serving-manifest <json>` | unset | hash the model directory into a manifest, then exit (no engine load) |
+| `--attribution` | off | `peregrine` object on completions, `identity` on `/health`, `resources` on `/metrics` |
+| `--max-concurrent <n>` | unset | at most `n` requests in the engine; others wait or get `503` |
+| `--memory-budget-mb <mib>` | unset | `503` while resident memory is at or above the budget |
+| `--admission-wait-ms <ms>` | `0` | how long an over-budget request waits for a slot |
+| `--status-file <path>` | unset | durable lifecycle record with a heartbeat |
+| `--status-interval-secs <s>` | `10` | heartbeat period. Readers call the record stale after 3 missed beats |
+| `--read-status <path>` | — | print the derived state of a status file as JSON, then exit |
+| `--build-info` | — | print build provenance as JSON, then exit |
+| `--parity-canary` | — | run the runtime parity canary on `--model`, print JSON, exit non-zero on divergence |
+| `--parity-tokens <n>` | `8` | tokens per prompt for `--parity-canary` |
 
 ## Endpoints
 
@@ -57,7 +186,7 @@ except that `messages` must be non-empty; unknown fields are ignored):
 | `messages` | `[{role, content, …}]` | — | required non-empty. `content` may be a string, `null`, absent, or an **array of `{type, text}` parts** (parts without `text` are dropped, the rest concatenated). Assistant turns may carry `tool_calls`; `role: "tool"` is accepted and replayed as an observation |
 | `tools` | `[{type, function:{name, description, parameters}}]` | none | tool schemas, rendered into the system turn — see [Tool calling](#tool-calling) |
 | `tool_choice` | string or object | none | only the exact string `"none"` is honoured, and it disables tools for that request. Any other value (including `"auto"`, `"required"`, or an object naming a function) leaves all tools active — peregrine does not force a call |
-| `max_tokens` | int | `256` | clamped to `[1, --max-tokens]` |
+| `max_completion_tokens` or `max_tokens` | int | `256` | Positive completion budget capped by `--max-tokens`. `max_completion_tokens` takes precedence when both are present. |
 | `temperature` | float | `0.0` (greedy) | clamped to `[0.0, 2.0]`; note the default differs from OpenAI's `1.0` |
 | `top_p` | float | `0.95` | clamped to `[0.0, 1.0]` |
 | `top_k` | int | `0` (off) | rank cutoff, applied **before** `top_p` and renormalized — the order DFlash and the Qwen/GLM model cards use. Not an OpenAI field; accepted because every client talking to those model families sends it. `0` is off, as in vLLM/SGLang |
@@ -69,9 +198,8 @@ come from the model's `config.json` `eos_token_id` and are never emitted.
 Non-greedy sampling is seeded from the clock, so it is not reproducible;
 `temperature: 0` is deterministic.
 
-Prompts are built with the GLM chat template: `[gMASK]<sop>` then
-`<|system|>` / `<|user|>` / `<|assistant|>` + `\n` + content per message
-(unknown roles map to `<|user|>`), ending with a trailing `<|assistant|>\n`.
+The loaded architecture selects either the GLM prompt format with
+`[gMASK]<sop>` and role markers or Qwen's ChatML format.
 
 **Non-streaming response** (`200`):
 
@@ -83,8 +211,8 @@ Prompts are built with the GLM chat template: `[gMASK]<sop>` then
  "usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46}}
 ```
 
-`finish_reason` is `"stop"`, or `"tool_calls"` when the generation produced
-tool calls (see §Tool calling); `"length"` is never emitted.
+The finish reason is `"stop"` at EOS, `"length"` when the token budget is
+exhausted, or `"tool_calls"` when the response includes tool calls.
 
 **Streaming response** (`200`, `text/event-stream`; keep-alive comment every
 15 s). The first chunk carries the assistant role delta; every chunk carries
@@ -99,21 +227,20 @@ Deltas are decoded-text suffixes — a token that doesn't lengthen the decoded
 string emits no chunk. If an engine error occurs mid-stream, the stream emits
 `data: {"error":{"message":"..."}}` and ends without a finish chunk or
 `[DONE]`. A client disconnect aborts the request and the sequence is retired
-on the next engine step. A submit against a full admission queue
-(`COLI_QUEUE_DEPTH` set) is refused up front with an OpenAI-shaped `503`
-`overloaded_error` — retry later.
+on the next engine step. A full queue returns an OpenAI-shaped `503`
+`overloaded_error`. The default backlog is 128 requests.
 
 **Errors** use the OpenAI shape `{"error":{"message":"…","type":"…"}}`:
 
 | Status | Trigger |
 |---|---|
-| 400 | `messages must not be empty` |
+| 400 | Empty messages or a zero completion budget |
 | 401 | missing or invalid API key (`Authorization: Bearer <key>` required) |
 | 413 | prompt exceeds `--max-prompt-tokens` |
 | 500 | tokenizer failure or engine error |
 
-(Unparseable JSON bodies are rejected by the framework before the handler and
-return plain-text 4xx, not the OpenAI shape.)
+Bearer authentication runs before JSON extraction. Authenticated requests with
+malformed JSON receive a structured client error.
 
 ### Tool calling
 
@@ -138,7 +265,7 @@ text, tool calls, and `<think>` reasoning, holding back any suffix that could
 still turn out to be a marker — so a `<tool_call>` arriving one character at a
 time never leaks a fragment to the client. Then:
 
-- `finish_reason` is `"tool_calls"` when the turn produced any call, else `"stop"`.
+- A response that includes a tool call reports `"tool_calls"`.
 - `content` is `null` on a calls-only turn, and the text otherwise.
 - Call ids are `call_<completion-id-without-the-chatcmpl-prefix>_<index>`, stable
   between the streaming and non-streaming paths for the same completion.
@@ -323,13 +450,12 @@ bit-identical when off.
 
 ## Runtime tokenizer
 
-The sole runtime tokenizer is the vendored gigatoken BPE engine
-([details](tokenizer.md)). It loads `<model-dir>/tokenizer.json`; a tokenizer
-gigatoken can't handle (SentencePiece/non-BPE) is a **hard boot error** —
-`tokenizer: gigatoken can't load this model's tokenizer.json …` — never a
-silent fallback. The instance is process-persistent, so its pretoken memo
-cache warms across requests (repeated chat-template prefixes encode from
-cache).
+The server loads `<model-dir>/tokenizer.json`. Supported ByteLevel BPE files use
+[gigatoken](tokenizer.md), whose encode cache persists across requests and whose
+decoder shares an immutable vocabulary. Other formats supported by Hugging
+Face Tokenizers use its sequence decoder. For those formats, the stream sends
+the fully decoded text in one delta so punctuation and spacing match JSON
+responses.
 
 `--bench-tokenizer <file>` runs without loading weights and prints three
 throughput rows: `gigatoken/line` (one encode per line — the serve pattern,
@@ -339,6 +465,150 @@ capability, ~3× the line row), and `gigatoken/parN p1/p2` (parallel
 `encode_batch` over ~256 KiB slices, cold then warm — the warm row is the
 batch-layer steady state). See
 [Tokenizer → Throughput anatomy](tokenizer.md#throughput-anatomy).
+
+## Serving identity, attribution and the resource envelope
+
+From outside, an incompatible serving route looks like bad weights. A
+different checkpoint, tokenizer, quantization or context limit gives worse
+answers, and the response does not say why. These opt-in features record what
+is being served, refuse to serve the wrong thing, and say which machinery
+produced each answer.
+
+### Serving manifest
+
+```bash
+# Pin a known-good bundle (reads every weight byte once).
+peregrine-serve --model /models/qwen --write-serving-manifest qwen.serving.json
+# Serve it. Any difference refuses to start and lists every mismatch.
+peregrine-serve --model /models/qwen --serving-manifest qwen.serving.json
+```
+
+A manifest (`"schema": "peregrine.serving-manifest/v1"`) must pin
+`config_sha256`, `tokenizer_sha256`, `weights` (one `{file, bytes, sha256}`
+per shard that the loader resolves, including `model_paths.json` roots),
+`dtypes` (tensor count per stored dtype, which is the quantization
+signature), and `context` (`max_position_embeddings`, or `null`). It may also
+pin `model_id`, `weights_sha256`, `arch`, `prompt_format` (`glm` or `chatml`)
+and `serving.{max_prompt_tokens, max_tokens, kv_dtype}`. The server hashes
+weight shards in full only when the manifest pins their `sha256`. A
+`bytes`-only entry checks the file size. Each file digest is a plain SHA-256,
+so `sha256sum` reproduces it. The server also checks that the shards it
+hashed are the ones the engine opened. A malformed manifest fails before the
+weights load.
+
+### `GET /info`
+
+`GET /info` needs no authentication, like `/health`. It reports digests and
+counters, with no paths or request content. It returns:
+
+- `model`: `config_sha256`, `tokenizer_sha256`, `weights_sha256` (the
+  aggregate over `file NUL bytes NUL sha256` lines. It is `null` unless a
+  manifest made the server hash the weights), `weights_stat_sha256`
+  (aggregate over names and sizes, always present), `dtypes`, `context`,
+  `arch` and `prompt_format`. Without a manifest or `--attribution`, the
+  server computes this on the first `/info` request and never hashes weights.
+- `manifest`: `{verified, sha256, weights_identified_by}` or `null`.
+- `build`: build provenance (see below).
+- `profile`: the server-wide inference profile, including batch width, token
+  caps, `par_threads`, KV dtype, prefix cache, KV store and memo settings, the
+  MoE engine and every resolved engine knob.
+- `resources`: `rss_bytes`, `peak_rss_bytes` (`VmHWM`), `swap_bytes`,
+  `cgroup_oom` (`oom`/`oom_kill` from cgroup v2 `memory.events`), and
+  `admission` (budgets, `in_flight`, `peak_in_flight`, `admitted`,
+  `waited_for_slot`, `admitted_over_memory_budget` and refusals by reason:
+  `concurrency`, `memory`, `engine_queue_full`, `tokenizer_busy`).
+
+Omni-suite mode serves `/info` too. It reports the routes, the registered
+Nina chat checkpoint (`generator_sha256`, `generator_step`, `context`), the
+build and the process resources.
+
+### Per-response attribution
+
+With `--attribution`, or on any request that sends `X-Peregrine-Attribution: 1`,
+a completion gains one top-level `peregrine` object. In a stream, this object
+is on the closing chunk. Other fields stay the same.
+
+```json
+"peregrine": {
+  "served_from": "engine",
+  "model": {"id": "qwen", "config_sha256": "…", "tokenizer_sha256": "…", "weights_sha256": "…", "…": "…"},
+  "build": {"git_revision": "…", "git_dirty": true, "source_diff_sha256": "…"},
+  "profile": {"sampling": {"temperature": 0.0, "top_p": 0.95, "top_k": 0, "max_new": 256, "greedy": true, "seed": null},
+              "server": {"par_threads": 12, "kv_dtype": "f32", "prefix_cache": true, "…": "…"}},
+  "cache": {"memo_hit": false, "prefix_cache_tokens": 1984, "kvstore_tokens": 0,
+            "prompt_tokens": 2050, "prefilled_tokens": 66}
+}
+```
+
+`served_from` is `memo` when the response memo answered without entering the
+model. `prefix_cache_tokens` and `kvstore_tokens` count prompt positions whose
+KV came from the in-memory prefix cache or the disk KV store. The engine
+records them at admission. A sampled request reports `"seed": "clock"`
+because its draw cannot be replayed. With `--attribution`, `/health` also
+gains `identity` and `build`, and `/metrics` gains `resources`.
+
+### Resource envelope
+
+`--max-concurrent N` admits at most N requests into the engine at once. Memo
+hits never count. A request over the budget waits up to `--admission-wait-ms`
+for a slot. After that, it gets `503 overloaded_error` with `Retry-After: 1`
+and a message that names the budget. `--memory-budget-mb M` refuses new
+requests while `VmRSS` is at or above M MiB, so the server returns a clear 503
+instead of risking an OOM kill. When nothing is in flight, the server always
+admits one request and counts it in `admitted_over_memory_budget`.
+`COLI_KV_BUDGET_MB` follows the same rule, because refusing forever is worse
+than one bounded overshoot. Every refusal is counted in
+`resources.admission.refused`.
+
+### Status file
+
+`--status-file run/serve.status.json` writes a `peregrine.status/v1` record
+atomically (temp file, then rename). Each transition is written as it happens:
+`starting` → `loading` → `verifying` → `ready` → `draining` → `stopped`, or
+`failed` with `error`. The server also rewrites the record on every heartbeat
+with current and peak RSS and the admission counters. The record names its
+writer by pid, the pid's kernel start time and the boot id. A reader derives
+the state instead of trusting the stored one:
+
+- A writer that died without a terminal state is `interrupted`. This covers a
+  killed or OOM-killed process, pid reuse and a reboot.
+- A live writer whose heartbeat is older than `stale_after_ms` is `stale`.
+
+`peregrine-serve --read-status <path>` prints the derived state.
+`peregrine_core::lifecycle::read_status` is the library form. The next start
+reports a dead predecessor as `previous_run`, including its peak RSS. The
+server refuses to start on a file that a live run still owns.
+
+### Build provenance
+
+The `peregrine-serve` and `peregrine` binaries embed the git revision, a dirty
+flag, `source_diff_sha256`, an untracked-file digest, the `Cargo.lock` digest,
+the `rustc -V` output, and the build profile, target, features and rustflags.
+`source_diff_sha256` reproduces with
+`git diff --binary HEAD -- crates cuda Cargo.toml Cargo.lock | sha256sum`.
+Print the provenance with `peregrine-serve --build-info` or
+`peregrine build-info`. It also appears on `/info` and in attribution. The
+build never fails when git or the repository is absent. In that case, values
+read `null`. `PEREGRINE_BUILD_GIT_REV` and `PEREGRINE_BUILD_GIT_DIRTY` pin
+them for builds from an exported tree.
+
+### Runtime parity canary
+
+`peregrine-serve --model <dir> --parity-canary` decodes three prompts of 5, 96
+and 400 tokens greedily through every reuse path. It compares each path with
+incremental KV decoding and exits non-zero on any divergence. The paths are:
+
+- no KV cache, which re-prefills on every step
+- incremental KV decoding
+- the batching engine with the prefix cache off
+- the engine with the prefix cache on, running each prompt twice
+- a disk KV store that saves, restores into a fresh store and continues
+- the response memo
+
+A path that never engaged is reported as `exercised: false`. For example, the
+prefix cache does not engage on a recurrent arch. The unit tests in
+`crates/peregrine-serve/src/parity.rs` run the canary on tiny synthetic GLM,
+Qwen and hybrid models.
 
 ## Examples
 

@@ -403,8 +403,133 @@ pub unsafe fn mbind_to_node(ptr: *mut u8, len: usize, node: u32) -> bool {
     }
 }
 
+/// This process's memory envelope as the kernel reports it in
+/// `/proc/self/status`: current resident set (`VmRSS`), its high-water mark
+/// (`VmHWM`, the figure an OOM post-mortem needs and `statm` cannot give), and
+/// swapped-out bytes (`VmSwap`). Each `None` when absent or unreadable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcMemory {
+    pub rss_bytes: Option<u64>,
+    pub peak_rss_bytes: Option<u64>,
+    pub swap_bytes: Option<u64>,
+}
+
+/// One `kB` field (`VmRSS:   1234 kB`) of a `/proc/<pid>/status` text, in bytes.
+pub fn parse_proc_status_kib(status: &str, field: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix(field)?.strip_prefix(':')?;
+        let mut it = rest.split_whitespace();
+        let n: u64 = it.next()?.parse().ok()?;
+        match it.next() {
+            Some("kB") | None => Some(n.saturating_mul(1024)),
+            Some(_) => None,
+        }
+    })
+}
+
+/// [`ProcMemory`] from a `/proc/<pid>/status` text.
+pub fn parse_proc_memory(status: &str) -> ProcMemory {
+    ProcMemory {
+        rss_bytes: parse_proc_status_kib(status, "VmRSS"),
+        peak_rss_bytes: parse_proc_status_kib(status, "VmHWM"),
+        swap_bytes: parse_proc_status_kib(status, "VmSwap"),
+    }
+}
+
+/// Read this process's [`ProcMemory`]. All-`None` when `/proc` is masked.
+pub fn proc_memory() -> ProcMemory {
+    match crate::read_proc_string("/proc/self/status") {
+        Ok(s) => parse_proc_memory(&s),
+        Err(e) => {
+            if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) {
+                crate::note_advisory_err("read /proc/self/status", &e);
+            }
+            ProcMemory::default()
+        }
+    }
+}
+
+/// Out-of-memory counters of this process's cgroup (v2 `memory.events`):
+/// `oom` is how often the limit was hit with reclaim failing, `oom_kill` how
+/// many processes the kernel killed for it. A process cannot record its own
+/// OOM kill, but a successor — or a sibling server in the same cgroup — can
+/// read it here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CgroupOom {
+    pub oom: u64,
+    pub oom_kill: u64,
+}
+
+/// Parse a cgroup-v2 `memory.events` text.
+pub fn parse_memory_events(text: &str) -> Option<CgroupOom> {
+    let mut out = CgroupOom::default();
+    let mut seen = false;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        match (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) {
+            (Some("oom"), Some(v)) => {
+                out.oom = v;
+                seen = true;
+            }
+            (Some("oom_kill"), Some(v)) => {
+                out.oom_kill = v;
+                seen = true;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some(out)
+}
+
+/// The cgroup-v2 directory of this process from a `/proc/self/cgroup` text
+/// (the `0::<path>` line), under `/sys/fs/cgroup`.
+pub fn cgroup_v2_dir(proc_cgroup: &str) -> Option<std::path::PathBuf> {
+    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    Some(std::path::Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/')))
+}
+
+/// This process's cgroup OOM counters, or `None` without cgroup v2.
+pub fn cgroup_oom() -> Option<CgroupOom> {
+    let cg = crate::read_proc_string("/proc/self/cgroup").ok()?;
+    let dir = cgroup_v2_dir(&cg)?;
+    let text = crate::read_proc_string(dir.join("memory.events")).ok()?;
+    parse_memory_events(&text)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proc_status_fields_parse_to_bytes() {
+        let s = "Name:\tperegrine\nVmPeak:\t  900 kB\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\nVmSwap:\t       0 kB\n";
+        let m = super::parse_proc_memory(s);
+        assert_eq!(m.rss_bytes, Some(1024 * 1024));
+        assert_eq!(m.peak_rss_bytes, Some(2048 * 1024));
+        assert_eq!(m.swap_bytes, Some(0));
+        // A prefix of another field name must not match (VmRSS vs VmRSSx).
+        assert_eq!(super::parse_proc_status_kib("VmRSSx: 5 kB\n", "VmRSS"), None);
+        assert_eq!(super::parse_proc_memory("Name: x\n"), super::ProcMemory::default());
+    }
+
+    #[test]
+    fn this_process_reports_a_peak_at_least_its_current_rss() {
+        let m = super::proc_memory();
+        if let (Some(rss), Some(peak)) = (m.rss_bytes, m.peak_rss_bytes) {
+            assert!(rss > 0 && peak >= rss, "rss {rss} peak {peak}");
+        }
+    }
+
+    #[test]
+    fn memory_events_and_cgroup_paths_parse() {
+        let ev = "low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\noom_group_kill 0\n";
+        assert_eq!(super::parse_memory_events(ev), Some(super::CgroupOom { oom: 3, oom_kill: 2 }));
+        assert_eq!(super::parse_memory_events("low 0\n"), None);
+        assert_eq!(
+            super::cgroup_v2_dir("12:cpu:/x\n0::/user.slice/app.scope\n"),
+            Some(std::path::PathBuf::from("/sys/fs/cgroup/user.slice/app.scope"))
+        );
+        assert_eq!(super::cgroup_v2_dir("0::/\n"), Some(std::path::PathBuf::from("/sys/fs/cgroup/")));
+        assert_eq!(super::cgroup_v2_dir("3:memory:/legacy\n"), None);
+    }
     /// The mask arithmetic in `narrow_to_full_pages` is only correct for a
     /// power-of-two page, and every caller of `page_size` assumes a sane floor.
     /// Both are properties of the value, not of this box, so assert them rather

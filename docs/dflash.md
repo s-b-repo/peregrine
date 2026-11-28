@@ -17,6 +17,18 @@ importantly — what could not be taken and why, in the style of
 Read [speculative decoding alternatives](speculative-decoding-alternatives.md)
 first for the economics every row below is scored against.
 
+## Nina integration
+
+Omni can use a compatible DFlash serving runtime through an OpenAI-compatible
+endpoint. The published Qwen3.5-4B pair is a reference deployment with its
+own target and draft. Nina's native NCM path uses level-conditioned code
+prediction, geometric scoring, and latent vector updates in Unifur. It needs
+a separately trained concept-code draft and a matched target verification
+path. Benchmark a draft against identical target-only settings before
+enabling it. Keep request-local hidden features in the inference runtime and
+workspace memory in Subnext.
+[Reference pair](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash)
+
 ## Summary
 
 | Taken from | peregrine | Status |

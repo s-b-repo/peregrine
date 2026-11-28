@@ -1,0 +1,852 @@
+//! `--nina-modules STORE`: serve a Nina expert-module store (one shared base
+//! plus one plug-in expert per language or security field) through the
+//! OpenAI dialect.
+//!
+//! Model ids select the expert: `nina/auto` (or `nina`) lets the Unifur
+//! classifier pick per request, `nina/<box>/<key>` (`nina/coding/rust`,
+//! `nina/cybersecurity/web_security`) names it. A request may also carry the
+//! extension fields `domain` (`box/key[,box/key...]` or `auto`) and
+//! `domain_files` (file names the request is about, used as routing
+//! evidence). Unknown fields are ignored by OpenAI-compatible servers, so a
+//! plain client keeps working.
+//!
+//! Each request runs the Unifur decoder (`dblocks nina chat --modules STORE
+//! --json`), which composes base + the selected expert(s) only, decodes, and
+//! reports which store and expert served. The response carries that record
+//! in a top-level `nina_modules` object (on a stream: in the closing chunk),
+//! which OpenAI clients ignore. A decoder that reports a different
+//! `manifest.json` digest than the one read at startup is refused: the store
+//! changed under the server.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{rejection::JsonRejection, DefaultBodyLimit, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use peregrine_core::Error;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+use crate::omni::{canonical_path, run_worker};
+use crate::{bind, chunk_event, chunk_payload, http, seed, shutdown_signal, unix_seconds};
+use crate::{ApiError, Args, ChatRequest, ModelCard, ModelList};
+
+const MAX_INPUT_BYTES: usize = 16_384;
+const MAX_BODY_BYTES: usize = 4 * MAX_INPUT_BYTES + 8192;
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DOMAIN_FILES: usize = 8;
+const MAX_DOMAIN_FILE_BYTES: usize = 512;
+/// The decoder's own per-request generation ceiling (`nina chat`).
+const DECODER_MAX_NEW: usize = 1024;
+const DEADLINE: Duration = Duration::from_secs(115);
+/// The model-id prefix of this mode.
+pub(crate) const PREFIX: &str = "nina";
+
+/// The store and the decoder this server hands requests to.
+pub(crate) struct NinaModules {
+    store: PathBuf,
+    decoder: PathBuf,
+    root: PathBuf,
+    threshold: Option<f64>,
+    manifest_sha256: String,
+    base_digest: String,
+    /// Contract domain (`coding/js_ts`) -> expert digest.
+    experts: BTreeMap<String, String>,
+    /// Registry spelling (`coding/jsts`) -> contract domain.
+    aliases: BTreeMap<String, String>,
+    context: usize,
+    max_tokens: usize,
+    permits: Semaphore,
+}
+
+/// What a request resolved to: the `--domain` the decoder receives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Resolved {
+    pub domain: String,
+}
+
+impl NinaModules {
+    /// Read the store's `manifest.json` (bounded) and pin its sha256.
+    pub(crate) fn load(
+        store: &Path,
+        decoder: &Path,
+        root: PathBuf,
+        threshold: Option<f64>,
+        max_tokens: usize,
+        max_batch: usize,
+    ) -> Result<Self, Error> {
+        let store = canonical_path(store, "Nina module store")?;
+        let decoder = canonical_path(decoder, "Nina decoder (dblocks)")?;
+        if let Some(t) = threshold {
+            if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+                return Err(Error::Format(format!(
+                    "--nina-threshold must be in [0, 1], got {t}"
+                )));
+            }
+        }
+        let path = store.join("manifest.json");
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            Error::Format(format!("Nina module manifest '{}': {e}", path.display()))
+        })?;
+        if meta.len() > MAX_MANIFEST_BYTES {
+            return Err(Error::Format(format!(
+                "{} exceeds {MAX_MANIFEST_BYTES} bytes",
+                path.display()
+            )));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| Error::Format(format!("reading '{}': {e}", path.display())))?;
+        let manifest: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Format(format!("parsing '{}': {e}", path.display())))?;
+        let base_digest = manifest["base_digest"]
+            .as_str()
+            .ok_or_else(|| Error::Format("module manifest has no base_digest".into()))?
+            .to_string();
+        let context = manifest["student_config"]["context"]
+            .as_u64()
+            .and_then(|c| usize::try_from(c).ok())
+            .filter(|c| *c > 1)
+            .ok_or_else(|| Error::Format("module manifest has no student_config.context".into()))?;
+        let mut experts = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
+        for domain in manifest["domains"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let group = domain["module"]["group"].as_str().unwrap_or("");
+            let key = domain["module"]["key"].as_str().unwrap_or("");
+            let contract = domain["contract_domain"].as_str().filter(|c| !c.is_empty());
+            let contract = contract.map_or_else(|| format!("{group}/{key}"), str::to_string);
+            let digest = domain["module_digest"].as_str().unwrap_or("").to_string();
+            if !valid_domain_part(&contract) || digest.is_empty() {
+                return Err(Error::Format(format!(
+                    "module manifest lists an invalid expert {contract:?}"
+                )));
+            }
+            aliases.insert(format!("{group}/{key}"), contract.clone());
+            experts.insert(contract, digest);
+        }
+        std::fs::create_dir_all(&root).map_err(|e| {
+            Error::Format(format!(
+                "creating the Nina log root '{}': {e}",
+                root.display()
+            ))
+        })?;
+        Ok(Self {
+            store,
+            decoder,
+            root,
+            threshold,
+            manifest_sha256: peregrine_core::sha256::sha256_hex(&bytes),
+            base_digest,
+            experts,
+            aliases,
+            context,
+            max_tokens,
+            permits: Semaphore::new(max_batch),
+        })
+    }
+
+    /// `/v1/models` ids: `nina/auto`, then one per stored expert.
+    pub(crate) fn model_ids(&self) -> Vec<String> {
+        std::iter::once(format!("{PREFIX}/auto"))
+            .chain(self.experts.keys().map(|d| format!("{PREFIX}/{d}")))
+            .collect()
+    }
+
+    /// The stored expert a `box/key` names (contract or registry spelling).
+    fn expert(&self, text: &str) -> Option<&str> {
+        if let Some((name, _)) = self.experts.get_key_value(text) {
+            return Some(name.as_str());
+        }
+        self.aliases.get(text).map(String::as_str)
+    }
+
+    /// Resolve the model id and the `domain` extension field into the
+    /// decoder's `--domain`. An explicit model and a different explicit
+    /// `domain` conflict; `auto` in either place defers to the other.
+    pub(crate) fn resolve(&self, model: &str, domain: Option<&str>) -> Result<Resolved, ApiError> {
+        let from_model = match model {
+            PREFIX => None,
+            _ => match model.strip_prefix("nina/") {
+                Some("auto") => None,
+                Some(rest) => Some(self.expert(rest).map(str::to_string).ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "invalid_request_error",
+                        format!(
+                            "unknown Nina expert model {model:?}; this store serves {}",
+                            self.model_ids().join(", ")
+                        ),
+                    )
+                })?),
+                None => {
+                    return Err(ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "invalid_request_error",
+                        format!(
+                            "unknown model {model:?}; this server serves {}",
+                            self.model_ids().join(", ")
+                        ),
+                    ))
+                }
+            },
+        };
+        let from_field = match domain.map(str::trim) {
+            None | Some("") | Some("auto") => None,
+            Some(list) => {
+                let mut names = Vec::new();
+                for part in list.split(',') {
+                    let part = part.trim();
+                    let name = self.expert(part).ok_or_else(|| {
+                        ApiError::bad_request(format!(
+                            "domain {part:?} is not an expert of this store (it holds {})",
+                            self.experts.keys().cloned().collect::<Vec<_>>().join(", ")
+                        ))
+                    })?;
+                    if !names.iter().any(|n: &String| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+                Some(names.join(","))
+            }
+        };
+        let domain = match (from_model, from_field) {
+            (Some(a), Some(b)) if a != b => {
+                return Err(ApiError::bad_request(format!(
+                    "model {model:?} names expert {a} but the domain field asks for {b}"
+                )))
+            }
+            (Some(a), _) => a,
+            (None, Some(b)) => b,
+            (None, None) => "auto".to_string(),
+        };
+        Ok(Resolved { domain })
+    }
+
+    /// The decoder's argument vector for one request (no shell involved;
+    /// every value is one argument, and free text uses `--flag=value`).
+    pub(crate) fn decoder_args(
+        &self,
+        resolved: &Resolved,
+        files: &[String],
+        prompt: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "nina".to_string(),
+            "chat".to_string(),
+            format!("--modules={}", self.store.display()),
+            format!("--root={}", self.root.display()),
+            "--json".to_string(),
+            format!("--domain={}", resolved.domain),
+            format!("--max-new-tokens={limit}"),
+        ];
+        if let Some(t) = self.threshold {
+            args.push(format!("--route-threshold={t}"));
+        }
+        for file in files {
+            args.push(format!("--domain-file={file}"));
+        }
+        args.push(format!("--prompt={prompt}"));
+        args
+    }
+
+    /// Run the decoder and check its report against the pinned store.
+    async fn complete(
+        &self,
+        resolved: &Resolved,
+        files: &[String],
+        prompt: &str,
+        requested: Option<usize>,
+    ) -> Result<Value, ApiError> {
+        let limit = requested
+            .unwrap_or(self.max_tokens)
+            .min(self.max_tokens)
+            .min(DECODER_MAX_NEW);
+        // BOS + the prompt bytes + the generated tokens must fit the window.
+        if prompt.len() + 1 + limit > self.context {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                format!(
+                    "the prompt is {} bytes; with {limit} new tokens it needs {} of the store's {}-token window",
+                    prompt.len(),
+                    prompt.len() + 1 + limit,
+                    self.context
+                ),
+            ));
+        }
+        let permit = self.permits.try_acquire().map_err(|error| {
+            peregrine_io::note_advisory_err("Nina decoder admission", &error);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "all Nina decoders are busy",
+            )
+        })?;
+        let mut decoder = Command::new(&self.decoder);
+        decoder
+            .args(self.decoder_args(resolved, files, prompt, limit))
+            .kill_on_drop(true)
+            .env_remove("PEREGRINE_API_KEY");
+        let output = tokio::time::timeout(DEADLINE, run_worker(&mut decoder, None))
+            .await
+            .map_err(|error| {
+                peregrine_io::note_advisory_err("Nina decoder", &error);
+                ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout_error",
+                    "Peregrine exceeded its inference deadline",
+                )
+            })?
+            .map_err(|error| {
+                eprintln!("peregrine-serve: Nina decoder: {error}");
+                ApiError::internal("Peregrine could not start the Nina decoder")
+            })?;
+        drop(permit);
+        if !output.status.success() {
+            let detail: String = String::from_utf8_lossy(&output.stderr)
+                .chars()
+                .take(512)
+                .collect();
+            eprintln!(
+                "peregrine-serve: Nina decoder exited {}: {}",
+                output.status,
+                detail.trim()
+            );
+            return Err(ApiError::internal("Peregrine's Nina decoder failed"));
+        }
+        self.check_report(&output.stdout)
+    }
+
+    /// Parse the decoder's one JSON line and refuse a report from another
+    /// store.
+    pub(crate) fn check_report(&self, stdout: &[u8]) -> Result<Value, ApiError> {
+        let report: Value = serde_json::from_slice(stdout)
+            .map_err(|error| ApiError::internal(format!("invalid Nina decoder report: {error}")))?;
+        if report["schema"] != "nina-chat/1"
+            || !report["answer"].is_string()
+            || !report["served_by"].is_object()
+        {
+            return Err(ApiError::internal(
+                "the Nina decoder report is not nina-chat/1",
+            ));
+        }
+        let served = &report["served_by"];
+        if served["manifest_sha256"].as_str() != Some(self.manifest_sha256.as_str())
+            || served["base_digest"].as_str() != Some(self.base_digest.as_str())
+        {
+            return Err(ApiError::internal(
+                "the Nina module store changed since Peregrine started; restart Peregrine with its current store",
+            ));
+        }
+        for expert in served["experts"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            let domain = expert["contract_domain"].as_str().unwrap_or("");
+            if self.experts.get(domain).map(String::as_str) != expert["module_digest"].as_str() {
+                return Err(ApiError::internal(format!(
+                    "the Nina decoder served expert {domain:?} with a digest this server did not load"
+                )));
+            }
+        }
+        Ok(report)
+    }
+
+    fn info(&self) -> Value {
+        json!({
+            "object": "peregrine.info",
+            "backend": "nina-modules",
+            "models": self.model_ids(),
+            "store": {
+                "manifest_sha256": self.manifest_sha256,
+                "base_digest": self.base_digest,
+                "experts": self.experts,
+                "context": self.context,
+                "threshold": self.threshold,
+            },
+            "build": crate::build_info().to_json(),
+            "resources": crate::envelope::process_resources_json(),
+        })
+    }
+}
+
+/// A domain id: `box/key`, lowercase letters, digits, `_` and `-`.
+fn valid_domain_part(text: &str) -> bool {
+    let mut parts = text.split('/');
+    let ok = |p: Option<&str>| {
+        p.is_some_and(|p| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+    };
+    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+#[derive(Deserialize)]
+struct Request {
+    model: String,
+    /// Extension: `box/key[,box/key...]` or `auto`.
+    #[serde(default)]
+    domain: Option<String>,
+    /// Extension: file names the request is about (routing evidence).
+    #[serde(default)]
+    domain_files: Vec<String>,
+    #[serde(flatten)]
+    chat: ChatRequest,
+}
+
+impl Request {
+    /// One user message, optionally after one system message (prepended).
+    fn prompt(&self) -> Result<String, ApiError> {
+        if self
+            .chat
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty())
+        {
+            return Err(ApiError::bad_request(
+                "Nina module serving does not take tools",
+            ));
+        }
+        let messages = self.chat.messages.as_slice();
+        let (system, user) = match messages {
+            [user] => (None, user),
+            [system, user] if system.role == "system" => (Some(system.text()), user),
+            _ => return Err(ApiError::bad_request(
+                "Nina module serving takes one user message, optionally after one system message",
+            )),
+        };
+        if user.role != "user"
+            || user
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty())
+        {
+            return Err(ApiError::bad_request(
+                "the last message must be a plain user message",
+            ));
+        }
+        let text = match system {
+            Some(system) if !system.trim().is_empty() => {
+                format!("{}\n\n{}", system.trim(), user.text())
+            }
+            _ => user.text(),
+        };
+        if text.trim().is_empty() || text.len() > MAX_INPUT_BYTES || text.contains('\0') {
+            return Err(ApiError::bad_request(format!(
+                "the prompt must be nonempty UTF-8 of at most {MAX_INPUT_BYTES} bytes without NUL"
+            )));
+        }
+        Ok(text)
+    }
+
+    fn files(&self) -> Result<Vec<String>, ApiError> {
+        if self.domain_files.len() > MAX_DOMAIN_FILES
+            || self.domain_files.iter().any(|f| {
+                f.is_empty() || f.len() > MAX_DOMAIN_FILE_BYTES || f.chars().any(char::is_control)
+            })
+        {
+            return Err(ApiError::bad_request(format!(
+                "domain_files takes at most {MAX_DOMAIN_FILES} names of 1..={MAX_DOMAIN_FILE_BYTES} bytes without control characters"
+            )));
+        }
+        Ok(self.domain_files.clone())
+    }
+}
+
+/// The OpenAI response, with the serving record in `nina_modules`.
+pub(crate) fn response_body(model: &str, report: &Value, id: &str, created: u64) -> Value {
+    let prompt_tokens = report["prompt_tokens"].as_u64().unwrap_or(0);
+    let completion_tokens = report["answer_tokens"].as_u64().unwrap_or(0);
+    json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": report["answer"]},
+            "finish_reason": report["finish"].as_str().unwrap_or("stop"),
+        }],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        },
+        "nina_modules": provenance(report),
+    })
+}
+
+fn provenance(report: &Value) -> Value {
+    let mut served = report["served_by"].clone();
+    if let Some(object) = served.as_object_mut() {
+        object.insert("context".into(), report["context"].clone());
+    }
+    served
+}
+
+async fn completions(
+    State(nina): State<Arc<NinaModules>>,
+    body: Result<Json<Request>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    let request = http::json_body(body)?;
+    let resolved = nina.resolve(&request.model, request.domain.as_deref())?;
+    let prompt = request.prompt()?;
+    let files = request.files()?;
+    let requested = request.chat.token_limit()?;
+    let report = nina.complete(&resolved, &files, &prompt, requested).await?;
+    let id = format!("chatcmpl-{}", seed());
+    let created = unix_seconds();
+    if request.chat.stream {
+        let text = report["answer"].as_str().unwrap_or("").to_string();
+        let finish = report["finish"].as_str().unwrap_or("stop");
+        let mut closing = chunk_payload(&id, &request.model, created, None, None, Some(finish));
+        closing["nina_modules"] = provenance(&report);
+        let events = [
+            chunk_event(&id, &request.model, created, None, Some("assistant"), None),
+            chunk_event(&id, &request.model, created, Some(&text), None, None),
+            Event::default().data(closing.to_string()),
+            Event::default().data("[DONE]"),
+        ];
+        return Ok(Sse::new(tokio_stream::iter(
+            events.map(Ok::<_, std::convert::Infallible>),
+        ))
+        .into_response());
+    }
+    Ok(Json(response_body(&request.model, &report, &id, created)).into_response())
+}
+
+async fn models(State(nina): State<Arc<NinaModules>>) -> Json<ModelList> {
+    Json(ModelList {
+        object: "list",
+        data: nina
+            .model_ids()
+            .into_iter()
+            .map(|id| ModelCard {
+                id,
+                object: "model",
+                owned_by: "nina",
+            })
+            .collect(),
+    })
+}
+
+async fn health(State(nina): State<Arc<NinaModules>>) -> Json<Value> {
+    Json(json!({"status": "ok", "backend": "nina-modules", "experts": nina.experts.len()}))
+}
+
+async fn info(State(nina): State<Arc<NinaModules>>) -> Json<Value> {
+    Json(nina.info())
+}
+
+/// Serve the store until shutdown.
+pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !(1..=64).contains(&args.max_batch) {
+        return Err(Error::Format(
+            "Nina module serving requires --max-batch between 1 and 64".into(),
+        )
+        .into());
+    }
+    let decoder = args.nina_decoder.as_deref().ok_or_else(|| {
+        Error::Format("--nina-modules needs --nina-decoder (the Unifur dblocks binary)".into())
+    })?;
+    let root = args
+        .nina_root
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("peregrine-nina-{}", args.port)));
+    let nina = NinaModules::load(
+        store,
+        decoder,
+        root,
+        args.nina_threshold,
+        args.max_tokens,
+        args.max_batch,
+    )?;
+    eprintln!(
+        "peregrine-serve: Nina module store {} (manifest sha256 {}, {} expert(s))",
+        nina.store.display(),
+        nina.manifest_sha256,
+        nina.experts.len()
+    );
+    let api_key = args.api_key.as_deref().map(Arc::<str>::from);
+    let app = Router::new()
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(completions))
+        .route_layer(middleware::from_fn_with_state(api_key, http::authorize))
+        .route("/health", get(health))
+        .route("/info", get(info))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(Arc::new(nina));
+    let listener = bind(&args.host, args.port).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({
+                "format_version": 1,
+                "base_digest": "b".repeat(64),
+                "student_config": {"context": 64},
+                "domains": [
+                    {"module": {"group": "coding", "key": "jsts"}, "contract_domain": "coding/js_ts", "module_digest": "1".repeat(64)},
+                    {"module": {"group": "coding", "key": "rust"}, "contract_domain": "coding/rust", "module_digest": "2".repeat(64)},
+                    {"module": {"group": "cybersecurity", "key": "web_security"}, "contract_domain": "cybersecurity/web_security", "module_digest": "3".repeat(64)},
+                ],
+            })
+            .to_string(),
+        )
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "peregrine-nina-modules-{name}-{}",
+            std::process::id()
+        ))
+    }
+
+    fn loaded(
+        name: &str,
+        decoder: &Path,
+    ) -> Result<(PathBuf, NinaModules), Box<dyn std::error::Error>> {
+        let dir = scratch(name);
+        store(&dir.join("store"))?;
+        let nina = NinaModules::load(
+            &dir.join("store"),
+            decoder,
+            dir.join("root"),
+            Some(0.6),
+            16,
+            2,
+        )?;
+        Ok((dir, nina))
+    }
+
+    fn status(result: Result<Resolved, ApiError>) -> Option<StatusCode> {
+        result.err().map(|e| e.status)
+    }
+
+    #[test]
+    fn model_ids_and_domains_resolve_to_the_decoder_domain(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, nina) = loaded("resolve", Path::new("/bin/sh"))?;
+        assert_eq!(
+            nina.model_ids(),
+            [
+                "nina/auto",
+                "nina/coding/js_ts",
+                "nina/coding/rust",
+                "nina/cybersecurity/web_security"
+            ]
+        );
+        let domain =
+            |model: &str, field: Option<&str>| nina.resolve(model, field).map(|r| r.domain);
+        assert_eq!(domain("nina/auto", None).ok().as_deref(), Some("auto"));
+        assert_eq!(domain("nina", None).ok().as_deref(), Some("auto"));
+        assert_eq!(
+            domain("nina/coding/rust", None).ok().as_deref(),
+            Some("coding/rust")
+        );
+        assert_eq!(
+            domain("nina/coding/jsts", None).ok().as_deref(),
+            Some("coding/js_ts"),
+            "registry spelling"
+        );
+        assert_eq!(
+            domain("nina/auto", Some("cybersecurity/web_security"))
+                .ok()
+                .as_deref(),
+            Some("cybersecurity/web_security")
+        );
+        assert_eq!(
+            domain("nina/coding/rust", Some("auto")).ok().as_deref(),
+            Some("coding/rust")
+        );
+        assert_eq!(
+            domain("nina/coding/rust", Some("coding/rust"))
+                .ok()
+                .as_deref(),
+            Some("coding/rust")
+        );
+        assert_eq!(
+            status(nina.resolve("nina/coding/go", None)),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            status(nina.resolve("gpt-4o", None)),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            status(nina.resolve("nina/auto", Some("coding/go"))),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            status(nina.resolve("nina/coding/rust", Some("cybersecurity/web_security"))),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn requests_take_one_user_message_and_bounded_file_hints(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let request: Request = serde_json::from_value(json!({
+            "model": "nina/auto",
+            "domain_files": ["src/main.rs"],
+            "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "fix it"}],
+        }))?;
+        assert_eq!(
+            request.prompt().ok().as_deref(),
+            Some("Be brief.\n\nfix it")
+        );
+        assert_eq!(request.files().ok(), Some(vec!["src/main.rs".to_string()]));
+        let history: Request = serde_json::from_value(json!({
+            "model": "nina/auto",
+            "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}],
+        }))?;
+        assert!(history.prompt().is_err());
+        let control: Request = serde_json::from_value(json!({
+            "model": "nina/auto", "domain_files": ["a\nb"], "messages": [{"role": "user", "content": "x"}],
+        }))?;
+        assert!(control.files().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_arguments_keep_free_text_in_one_argument() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, nina) = loaded("args", Path::new("/bin/sh"))?;
+        let args = nina.decoder_args(
+            &Resolved {
+                domain: "auto".into(),
+            },
+            &["--root=/etc".to_string()],
+            "--json --modules /x",
+            8,
+        );
+        assert_eq!(&args[..2], ["nina", "chat"]);
+        assert!(args.contains(&"--domain=auto".to_string()));
+        assert!(args.contains(&"--route-threshold=0.6".to_string()));
+        assert!(args.contains(&"--domain-file=--root=/etc".to_string()));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("--prompt=--json --modules /x")
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn report(nina: &NinaModules, digest: &str) -> Value {
+        json!({
+            "schema": "nina-chat/1",
+            "answer": "ok",
+            "answer_tokens": 2,
+            "prompt_tokens": 9,
+            "finish": "stop",
+            "context": {"source": "none (bare prompt)", "hits": 0},
+            "served_by": {
+                "manifest_sha256": nina.manifest_sha256,
+                "base_digest": nina.base_digest,
+                "experts": [{"contract_domain": "coding/rust", "module_digest": digest}],
+                "selection": {"mode": "explicit"},
+            },
+        })
+    }
+
+    #[test]
+    fn reports_from_another_store_or_expert_are_refused() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (dir, nina) = loaded("report", Path::new("/bin/sh"))?;
+        let good = report(&nina, &"2".repeat(64));
+        let checked = nina
+            .check_report(good.to_string().as_bytes())
+            .map_err(|e| e.message)?;
+        let body = response_body("nina/coding/rust", &checked, "chatcmpl-1", 7);
+        assert_eq!(body["choices"][0]["message"]["content"], "ok");
+        assert_eq!(body["usage"]["total_tokens"], 11);
+        assert_eq!(
+            body["nina_modules"]["experts"][0]["contract_domain"],
+            "coding/rust"
+        );
+        assert_eq!(body["nina_modules"]["context"]["hits"], 0);
+        let wrong_expert = report(&nina, &"9".repeat(64));
+        assert!(nina
+            .check_report(wrong_expert.to_string().as_bytes())
+            .is_err());
+        let mut wrong_store = good.clone();
+        wrong_store["served_by"]["manifest_sha256"] = json!("0".repeat(64));
+        assert!(nina
+            .check_report(wrong_store.to_string().as_bytes())
+            .is_err());
+        assert!(nina.check_report(b"not json").is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_fake_decoder_is_run_with_the_resolved_domain(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = scratch("fake");
+        std::fs::create_dir_all(&dir)?;
+        let manifest_sha = {
+            store(&dir.join("store"))?;
+            peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("store/manifest.json"))?)
+        };
+        // The fake decoder echoes its arguments inside a valid report.
+        let script = dir.join("dblocks");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '{{\"schema\":\"nina-chat/1\",\"answer\":\"%s\",\"answer_tokens\":1,\"prompt_tokens\":3,\"finish\":\"stop\",\"served_by\":{{\"manifest_sha256\":\"{manifest_sha}\",\"base_digest\":\"{}\",\"experts\":[]}}}}' \"$6\"\n",
+                "b".repeat(64)
+            ),
+        )?;
+        let chmod = std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(&script)
+            .status()?;
+        assert!(chmod.success());
+        let nina = NinaModules::load(&dir.join("store"), &script, dir.join("root"), None, 16, 1)?;
+        let resolved = nina
+            .resolve("nina/coding/rust", None)
+            .map_err(|e| e.message)?;
+        let report = nina
+            .complete(&resolved, &[], "hello", Some(4))
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(report["answer"], "--domain=coding/rust");
+        let too_long = nina
+            .complete(&resolved, &[], &"x".repeat(60), Some(8))
+            .await;
+        assert_eq!(
+            too_long.err().map(|e| e.status),
+            Some(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
