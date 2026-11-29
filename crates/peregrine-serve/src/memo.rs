@@ -103,6 +103,11 @@ impl ResponseMemo {
         self.max_entries > 0 && self.max_bytes > 0
     }
 
+    /// `(max_entries, max_bytes)` — reported in the inference profile.
+    pub fn limits(&self) -> (usize, usize) {
+        (self.max_entries, self.max_bytes)
+    }
+
     /// The stored completion for `key`, if there is one. Refreshes its recency.
     pub fn get(&mut self, key: &MemoKey) -> Option<Vec<u32>> {
         if !self.enabled() {

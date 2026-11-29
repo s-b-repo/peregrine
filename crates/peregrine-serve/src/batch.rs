@@ -246,19 +246,21 @@ impl PrefixStore {
     /// the after-restart case and the conversation-continued-across-restart
     /// case. A disk hit is promoted into memory, so each checkpoint is read at
     /// most once per process and every later request takes the cheap path.
-    fn lookup(&mut self, prompt: &[i32]) -> Option<(SeqKv, usize)> {
+    /// The third element says which tier served the hit (per-request
+    /// attribution); it changes nothing about the lookup itself.
+    fn lookup(&mut self, prompt: &[i32]) -> Option<(SeqKv, usize, ReuseSource)> {
         let mem_n = self.mem.best_match(prompt).map_or(0, |(_, n)| n);
         if let Some(disk) = &mut self.disk {
             if disk.best_match_len(prompt) > mem_n {
                 if let Some((kv, n)) = disk.load_longest(prompt) {
                     if n > mem_n {
                         self.mem.insert(&prompt[..n], &kv);
-                        return Some((kv, n));
+                        return Some((kv, n, ReuseSource::KvStore));
                     }
                 }
             }
         }
-        self.mem.lookup(prompt)
+        self.mem.lookup(prompt).map(|(kv, n)| (kv, n, ReuseSource::PrefixCache))
     }
 
     /// Every insert is offered to the disk first (its own floor, trim, and
@@ -333,6 +335,52 @@ pub struct EngineRequest {
     /// Selects per-class prefetch-breadth overrides on the model
     /// (`COLI_PREFETCH_WARM_PATHS_<CLASS>`). `TokenClass::Prose` == base policy.
     pub class: peregrine_model::TokenClass,
+    /// Optional per-request attribution sink. When present the engine records,
+    /// at admission, which reuse path seeded this request's KV (in-memory
+    /// prefix cache or the disk KV store) and how many prompt positions it
+    /// covered. `None` — the default for every historical caller — costs
+    /// nothing and changes nothing.
+    pub attribution: Option<std::sync::Arc<RequestAttribution>>,
+}
+
+/// Which tier answered a prefix lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReuseSource {
+    /// The in-memory prefix cache (`COLI_PREFIX_CACHE_MB`).
+    PrefixCache,
+    /// A checkpoint restored from disk (`COLI_KV_STORE_DIR`).
+    KvStore,
+}
+
+/// What the engine did for one request, written by the engine thread at
+/// admission and read by the handler after the request finishes. Atomics
+/// rather than a message so the token protocol (`EngineOut`) is unchanged.
+#[derive(Debug, Default)]
+pub struct RequestAttribution {
+    /// The engine admitted the request (it was not dropped before prefill).
+    pub admitted: std::sync::atomic::AtomicBool,
+    /// Prompt positions whose KV came from the in-memory prefix cache.
+    pub prefix_cache_tokens: std::sync::atomic::AtomicUsize,
+    /// Prompt positions whose KV was restored from the disk KV store.
+    pub kvstore_tokens: std::sync::atomic::AtomicUsize,
+}
+
+impl RequestAttribution {
+    fn record(&self, hit: Option<(ReuseSource, usize)>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        match hit {
+            Some((ReuseSource::PrefixCache, n)) => self.prefix_cache_tokens.store(n, Relaxed),
+            Some((ReuseSource::KvStore, n)) => self.kvstore_tokens.store(n, Relaxed),
+            None => {}
+        }
+        self.admitted.store(true, Relaxed);
+    }
+
+    /// `(admitted, prefix_cache_tokens, kvstore_tokens)`.
+    pub fn snapshot(&self) -> (bool, usize, usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.admitted.load(Relaxed), self.prefix_cache_tokens.load(Relaxed), self.kvstore_tokens.load(Relaxed))
+    }
 }
 
 /// The inference result is complete only after an explicit terminal message.
@@ -612,7 +660,7 @@ struct EngineShared {
 /// override fields on this struct instead; the parser functions keep their
 /// documentation and defaults and are called exactly once, from [`Self::from_env`].
 #[derive(Clone, Copy)]
-struct EngineKnobs {
+pub(crate) struct EngineKnobs {
     /// `COLI_FUSE_PREFILL` — see [`fuse_prefill`].
     fuse_prefill: bool,
     /// `COLI_PREFILL_CHUNK_DIV` — see [`prefill_chunk_div`].
@@ -648,8 +696,42 @@ struct EngineKnobs {
 }
 
 impl EngineKnobs {
+    /// The resolved knobs as the inference profile reported on `/info` and in
+    /// per-response attribution. A description only — nothing reads it back.
+    pub(crate) fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "fuse_prefill": self.fuse_prefill,
+            "prefill_chunk_div": self.prefill_chunk_div,
+            "prefix_cache_mb": self.prefix_cache_budget >> 20,
+            "batch_sla_ms": self.batch_sla_ms,
+            "draft_depth": self.draft_depth,
+            "draft_sampled": self.draft_sampled,
+            "draft_ngram": self.draft_ngram,
+            "draft_tree": self.draft_tree,
+            "spec_conf": self.spec_conf,
+            "spec_gdn": self.spec_gdn,
+            "spec_union_max": self.spec_union_max,
+            "max_batch_rows": self.max_batch_rows,
+            "queue_depth": self.queue_depth_cap,
+            "adaptive_window": self.adaptive_window_ratio,
+            "kv_budget_mb": self.kv_budget_bytes >> 20,
+        })
+    }
+
+    /// These knobs with the in-memory prefix cache budget replaced (bytes;
+    /// `0` disables it). The parity canary's on/off switch.
+    pub(crate) fn with_prefix_cache(mut self, bytes: usize) -> EngineKnobs {
+        self.prefix_cache_budget = bytes;
+        self
+    }
+
+    /// The prefix cache budget in bytes.
+    pub(crate) fn prefix_cache_bytes(&self) -> usize {
+        self.prefix_cache_budget
+    }
+
     /// The one place the engine reads its environment.
-    fn from_env() -> EngineKnobs {
+    pub(crate) fn from_env() -> EngineKnobs {
         EngineKnobs {
             fuse_prefill: fuse_prefill(),
             prefill_chunk_div: prefill_chunk_div(),
@@ -682,7 +764,7 @@ pub fn spawn(model: Model, max_batch: usize) -> Result<(EngineHandle, JoinHandle
 /// [`spawn`] with the knobs supplied by the caller — production hands it
 /// [`EngineKnobs::from_env`]; tests hand it a struct with the fields under test
 /// overridden, so no test ever mutates the process environment.
-fn spawn_with_knobs(
+pub(crate) fn spawn_with_knobs(
     model: Model,
     max_batch: usize,
     knobs: EngineKnobs,
@@ -2612,10 +2694,13 @@ fn admit_pending(
     // chat template (system prompt, few-shot examples) is prefilled once rather
     // than once per request. `None` — including whenever the cache is off —
     // reproduces the historical cold start exactly.
-    let (seq, pos) = match prefix.lookup(&req.prompt) {
-        Some((kv, n)) => (kv, n),
-        None => (SeqKv::new(&model.cfg), 0),
+    let (seq, pos, hit) = match prefix.lookup(&req.prompt) {
+        Some((kv, n, src)) => (kv, n, Some((src, n))),
+        None => (SeqKv::new(&model.cfg), 0, None),
     };
+    if let Some(a) = &req.attribution {
+        a.record(hit);
+    }
     pending.push_back(Prefilling {
         class: req.class,
         seq,
@@ -2923,6 +3008,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 },
                 rx,
             )
@@ -3024,6 +3110,7 @@ mod tests {
                         out: tx,
                         priority: Priority::Normal,
                         class: peregrine_model::TokenClass::Prose,
+                        attribution: None,
                     },
                 },
                 &mut prefix,
@@ -3105,6 +3192,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
+                attribution: None,
             })?;
             rxs.push(rx);
         }
@@ -3156,6 +3244,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
+                attribution: None,
             })?;
             rxs.push(rx);
         }
@@ -3406,6 +3495,7 @@ mod tests {
             out: tx,
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
+            attribution: None,
         })?;
         let mut rx = rx;
         let mut produced = 0usize;
@@ -3466,6 +3556,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 })?;
                 rxs.push(rx);
             }
@@ -3575,6 +3666,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 })?;
                 rxs.push(rx);
             }
@@ -3638,6 +3730,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
+                attribution: None,
             })?;
             rxs.push(rx);
         }
@@ -3725,6 +3818,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class,
+                attribution: None,
             })?;
             rxs.push(rx);
         }
@@ -3801,6 +3895,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
+                attribution: None,
             })?;
             rxs.push(rx);
         }
@@ -3882,6 +3977,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 })?;
                 rxs.push(rx);
             }
@@ -3957,6 +4053,7 @@ mod tests {
             out: tx,
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
+            attribution: None,
         })?;
         let mut got = Vec::new();
         while let Some(msg) = rx.blocking_recv() {
@@ -4004,6 +4101,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 })?;
                 rxs.push(rx);
             }
@@ -4080,6 +4178,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 })?;
                 rxs.push(rx);
             }
@@ -4148,6 +4247,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
+                attribution: None,
             })?;
             drop(handle);
             let mut toks = Vec::new();
@@ -4212,6 +4312,7 @@ mod tests {
                 out: tx,
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
+                attribution: None,
             })?;
             drop(handle);
             let mut toks = Vec::new();
@@ -4294,6 +4395,7 @@ mod tests {
                     out: tx,
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
                 })?;
                 rxs.push(rx);
             }
@@ -4339,7 +4441,7 @@ mod tests {
 
         let (handle, join) = spawn(Model::load(&dir)?, 8)?;
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineOut>();
-        handle.submit(EngineRequest { prompt: prompt.clone(), max_new: n, sampler: Sampler::new(0.0, 0.9, 1), out: tx, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose })?;
+        handle.submit(EngineRequest { prompt: prompt.clone(), max_new: n, sampler: Sampler::new(0.0, 0.9, 1), out: tx, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose, attribution: None })?;
         let mut got = Vec::new();
         while let Some(msg) = rx.blocking_recv() {
             match msg {
@@ -4376,6 +4478,7 @@ mod tests {
             out: slow_tx,
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
+            attribution: None,
         })?;
 
         // A second stream submitted behind it must still run to completion.
@@ -4387,6 +4490,7 @@ mod tests {
             out: fast_tx,
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
+            attribution: None,
         })?;
         let mut fast = Vec::new();
         while let Some(msg) = fast_rx.blocking_recv() {
@@ -4425,7 +4529,7 @@ mod tests {
         let (handle, join) = spawn(Model::load(&dir)?, 4)?;
 
         let (tx1, mut rx1) = mpsc::unbounded_channel::<EngineOut>();
-        handle.submit(EngineRequest { prompt: vec![2, 5, 1], max_new: 3, sampler: Sampler::new(0.0, 0.9, 1), out: tx1, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose })?;
+        handle.submit(EngineRequest { prompt: vec![2, 5, 1], max_new: 3, sampler: Sampler::new(0.0, 0.9, 1), out: tx1, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose, attribution: None })?;
         let mut n1 = 0;
         let mut limited = false;
         while let Some(msg) = rx1.blocking_recv() {
@@ -4439,7 +4543,7 @@ mod tests {
         assert!(limited, "the stream must report the token cap explicitly");
 
         let (tx2, mut rx2) = mpsc::unbounded_channel::<EngineOut>();
-        handle.submit(EngineRequest { prompt: vec![], max_new: 5, sampler: Sampler::new(0.0, 0.9, 1), out: tx2, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose })?;
+        handle.submit(EngineRequest { prompt: vec![], max_new: 5, sampler: Sampler::new(0.0, 0.9, 1), out: tx2, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose, attribution: None })?;
         let mut n2 = 0;
         while let Some(msg) = rx2.blocking_recv() {
             if let EngineOut::Token(_) = msg {

@@ -446,7 +446,7 @@ impl Suite {
     }
 }
 
-async fn run_worker(worker: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
+pub(super) async fn run_worker(worker: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
     use std::io::Error as IoError;
 
     let stdin_mode = if input.is_some() { Stdio::piped() } else { Stdio::null() };
@@ -529,6 +529,28 @@ fn decode_reply(model: &str, output: Output) -> Result<ModelReply, ApiError> {
 
 async fn health(State(suite): State<Arc<Suite>>) -> Json<Value> {
     Json(json!({"status": "ok", "backend": "omni", "models": suite.models.len()}))
+}
+
+/// `GET /info` — the suite's routes, the registered Nina chat checkpoint
+/// identity, this binary's build provenance and the process's memory
+/// envelope. Unauthenticated like `/health`; no paths.
+async fn info(State(suite): State<Arc<Suite>>) -> Json<Value> {
+    let models: Vec<Value> = suite
+        .models
+        .iter()
+        .map(|(id, route)| json!({"id": id, "family": route.family(), "accepts_history": route.accepts_history()}))
+        .collect();
+    Json(json!({
+        "object": "peregrine.info",
+        "backend": "omni",
+        "models": models,
+        "conversations": suite.conversations,
+        "chat_checkpoint": suite.chat.as_ref().map(|c| json!({
+            "generator_sha256": c.sha256, "generator_step": c.step, "context": c.context,
+        })),
+        "build": crate::build_info().to_json(),
+        "resources": crate::envelope::process_resources_json(),
+    }))
 }
 
 async fn models(State(suite): State<Arc<Suite>>) -> Result<Json<ModelList>, ApiError> {
@@ -656,6 +678,7 @@ pub(super) async fn serve(args: &Args, root: &Path) -> Result<(), Box<dyn std::e
         .route("/v1/chat/completions", post(completions))
         .route_layer(middleware::from_fn_with_state(api_key, http::authorize))
         .route("/health", get(health))
+        .route("/info", get(info))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::new(suite));
     let listener = bind(&args.host, args.port).await?;
@@ -665,7 +688,7 @@ pub(super) async fn serve(args: &Args, root: &Path) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-fn canonical_path(path: &Path, label: &str) -> Result<PathBuf, Error> {
+pub(super) fn canonical_path(path: &Path, label: &str) -> Result<PathBuf, Error> {
     path.canonicalize()
         .map_err(|error| Error::Format(format!("{label} '{}': {error}", path.display())))
 }

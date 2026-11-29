@@ -298,7 +298,7 @@ impl KvSessionStore {
         }
     }
 
-    fn open(dir: &Path, model: &Model, cap_bytes: u64, trim: usize, align: usize, sync: bool) -> Result<KvSessionStore, Error> {
+    pub(crate) fn open(dir: &Path, model: &Model, cap_bytes: u64, trim: usize, align: usize, sync: bool) -> Result<KvSessionStore, Error> {
         std::fs::create_dir_all(dir).ctx(|| format!("create {}", dir.display()))?;
         let ctx = WriterCtx {
             dir: dir.to_path_buf(),

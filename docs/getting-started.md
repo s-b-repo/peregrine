@@ -60,9 +60,15 @@ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}'
 ```
 
-Note: the HTTP server also needs `<model-dir>/tokenizer.json` (a BPE
-HuggingFace `tokenizer.json` — SentencePiece models are rejected at boot).
-The tiny `build` model has none, so use the stdio engine with it.
+Note: the HTTP server also needs `<model-dir>/tokenizer.json`. ByteLevel BPE
+files load through the vendored gigatoken engine; other formats that Hugging
+Face Tokenizers can read load through it instead (see
+[tokenizer](tokenizer.md)). The tiny `build` model has none, so use the stdio
+engine with it.
+
+The same binary can also front an Omni suite bundle (`--omni-suite`) or a Nina
+expert-module store (`--nina-modules` with `--nina-decoder`); see
+[Serving](serving.md#serve-the-trained-nina-and-triskele-models).
 
 ## Real models
 
@@ -108,7 +114,7 @@ cargo run --release -p peregrine-serve -- --model /path/to/model \
 | Symptom | Likely cause / fix |
 |---|---|
 | `peregrine: usage: …` | missing positional args — see the [CLI reference](cli-peregrine.md) |
-| `tokenizer: gigatoken can't load this model's tokenizer.json …` | SentencePiece/non-BPE tokenizer — unsupported by design ([why](tokenizer.md)) |
+| `tokenizer.json: … (gigatoken: …)` at boot | neither gigatoken nor Hugging Face Tokenizers could load the file; both errors are in the message ([tokenizer](tokenizer.md)) |
 | `[peregrine] compressed checkpoint detected — disabling expert streaming` | zstd-compressed tensors force resident mode; keep experts uncompressed to stream |
 | `this engine requires n_group=1 (GLM-5.2)` | the model config uses grouped routing — unsupported |
 | Advisory failures seem swallowed | set `COLI_DEBUG=1` to surface them on stderr |

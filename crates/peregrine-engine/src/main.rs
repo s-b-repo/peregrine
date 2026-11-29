@@ -90,11 +90,18 @@ fn run() -> Result<(), Error> {
     // what the PCIe link negotiated — the three facts that most often explain a
     // number nobody can reproduce. Suppressed for `build`, which writes a tiny
     // fixture and has no machine-dependent behavior worth annotating.
-    if args.get(1).map(String::as_str) != Some("build") {
+    if !matches!(args.get(1).map(String::as_str), Some("build") | Some("build-info")) {
         eprintln!("{}", peregrine_model::startup_banner());
     }
     install_moe_engine();
     match args.get(1).map(String::as_str) {
+        // `build-info`: this binary's build provenance (git revision, dirty
+        // flag, source-diff digest, rustc, flags) as JSON on stdout.
+        Some("build-info") => {
+            let info = peregrine_core::build_info!().to_json();
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
         Some("demo") => run_demo(),
         // `bench [B ...]`: aggregate decode-throughput sweep over batch sizes,
         // driving forward_step_batched on COLI_MODEL. Shows the batching

@@ -16,10 +16,15 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod batch;
+mod envelope;
 mod http;
+mod identity;
 mod kvstore;
 mod memo;
+mod nina_modules;
 mod omni;
+mod parity;
+mod status;
 mod tok;
 mod tools;
 
@@ -60,6 +65,22 @@ struct Args {
     /// A Subnext store for the suite's evidence routes.
     #[arg(long, requires = "omni_suite")]
     context_store: Option<PathBuf>,
+    /// Serve a Nina expert-module store (shared base + per-language and
+    /// per-security-field experts) through the Unifur decoder. Model ids:
+    /// `nina/auto`, `nina/<box>/<key>`; see docs/serving.md.
+    #[arg(long, value_name = "STORE", conflicts_with_all = ["omni_suite", "model"])]
+    nina_modules: Option<PathBuf>,
+    /// The Unifur `dblocks` binary that composes and decodes (required with --nina-modules).
+    #[arg(long, value_name = "PATH", requires = "nina_modules")]
+    nina_decoder: Option<PathBuf>,
+    /// Directory for the decoder's chained chat log and stop marker.
+    /// Defaults to `peregrine-nina-<port>` in the temp directory.
+    #[arg(long, value_name = "DIR", requires = "nina_modules")]
+    nina_root: Option<PathBuf>,
+    /// Auto-routing confidence below which the shared base serves alone
+    /// (the decoder's default, 0.55, when unset).
+    #[arg(long, value_name = "P", requires = "nina_modules")]
+    nina_threshold: Option<f64>,
     /// Bind host (default localhost for safety).
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -91,6 +112,49 @@ struct Args {
     /// `<model>/tokenizer.json`; no model weights are loaded.
     #[arg(long, value_name = "TEXT_FILE", conflicts_with = "omni_suite")]
     bench_tokenizer: Option<PathBuf>,
+    /// Refuse to start unless the model matches this serving manifest
+    /// (weights, config, tokenizer, dtype signature, context; see
+    /// docs/serving.md). Without it, startup is unchanged.
+    #[arg(long, value_name = "MANIFEST_JSON", conflicts_with = "omni_suite")]
+    serving_manifest: Option<PathBuf>,
+    /// Hash the model directory (full weight digests) into a serving manifest
+    /// at this path and exit. Loads no weights into the engine.
+    #[arg(long, value_name = "MANIFEST_JSON", conflicts_with = "omni_suite")]
+    write_serving_manifest: Option<PathBuf>,
+    /// Add a `peregrine` attribution object (model identity, inference profile,
+    /// memo/prefix-cache/KV-store reuse) to every completion, `identity` to
+    /// /health and `resources` to /metrics. Per request: `X-Peregrine-Attribution: 1`.
+    #[arg(long)]
+    attribution: bool,
+    /// Admit at most N requests into the engine at once (memo hits excluded).
+    #[arg(long, value_name = "N")]
+    max_concurrent: Option<usize>,
+    /// Refuse new requests (503) while resident memory is at or above this many MiB.
+    #[arg(long, value_name = "MIB")]
+    memory_budget_mb: Option<u64>,
+    /// How long a request over --max-concurrent waits for a slot before a 503.
+    #[arg(long, value_name = "MS", default_value_t = 0)]
+    admission_wait_ms: u64,
+    /// Write a durable lifecycle status record with a heartbeat to this path.
+    #[arg(long, value_name = "PATH")]
+    status_file: Option<PathBuf>,
+    /// Heartbeat period for --status-file.
+    #[arg(long, value_name = "SECS", default_value_t = 10)]
+    status_interval_secs: u64,
+    /// Print the derived lifecycle state of a status file as JSON and exit.
+    #[arg(long, value_name = "PATH")]
+    read_status: Option<PathBuf>,
+    /// Print this binary's build provenance as JSON and exit.
+    #[arg(long)]
+    build_info: bool,
+    /// Run the runtime parity canary on --model (greedy output with every KV,
+    /// prefix-cache, KV-store and memo path on and off), print JSON, and exit
+    /// non-zero on any divergence.
+    #[arg(long, conflicts_with = "omni_suite")]
+    parity_canary: bool,
+    /// Tokens generated per prompt by --parity-canary.
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    parity_tokens: usize,
 }
 
 /// Shared, cloneable server state.
@@ -113,6 +177,50 @@ struct Inner {
     /// for GLM's `[gMASK]<sop>` markup. Captured at load from the model's arch
     /// before it moves into the engine thread; selects `build_prompt`'s dialect.
     chatml_prompt: bool,
+    /// Admission budgets and refusal accounting (`--max-concurrent`,
+    /// `--memory-budget-mb`). Admits everything when neither is set.
+    envelope: Arc<envelope::Envelope>,
+    /// Identity, build and profile facts for `/info` and attribution.
+    info: ServerInfo,
+}
+
+/// What this server is: reported on `/info`, in `--attribution` fields and in
+/// the status file.
+struct ServerInfo {
+    model_dir: PathBuf,
+    /// Model identity JSON. Computed at startup when a feature needs it
+    /// (manifest, attribution, status file), otherwise on the first `/info`.
+    identity: tokio::sync::OnceCell<serde_json::Value>,
+    /// The verified manifest's `{path_sha256, verified}` summary, if any.
+    manifest: Option<serde_json::Value>,
+    /// Server-wide inference profile (threads, cache modes, engine knobs).
+    profile: serde_json::Value,
+    /// `--status-file` run id, if any.
+    run_id: Option<String>,
+    started: std::time::Instant,
+}
+
+impl ServerInfo {
+    /// The identity JSON, computing it (without hashing weights) on first use.
+    async fn identity(&self, model_id: &str) -> serde_json::Value {
+        self.identity
+            .get_or_init(|| async {
+                let dir = self.model_dir.clone();
+                let id = model_id.to_string();
+                match tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&dir, false)).await {
+                    Ok(Ok(ident)) => ident.to_json(&id),
+                    Ok(Err(e)) => serde_json::json!({"id": id, "error": e.to_string()}),
+                    Err(e) => serde_json::json!({"id": id, "error": e.to_string()}),
+                }
+            })
+            .await
+            .clone()
+    }
+}
+
+/// This binary's build provenance.
+fn build_info() -> peregrine_core::provenance::BuildInfo {
+    peregrine_core::build_info!()
 }
 
 // ---- OpenAI request/response shapes ----
@@ -225,10 +333,16 @@ struct ApiError {
     status: StatusCode,
     message: String,
     kind: &'static str,
+    /// Seconds for a `Retry-After` header; only resource-envelope refusals set it.
+    retry_after: Option<u32>,
 }
 impl ApiError {
     fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> ApiError {
-        ApiError { status, kind, message: message.into() }
+        ApiError { status, kind, message: message.into(), retry_after: None }
+    }
+    /// A resource-envelope refusal: 503 with `Retry-After`.
+    fn refused(r: &envelope::Refusal) -> ApiError {
+        ApiError { retry_after: Some(1), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", r.message()) }
     }
     fn bad_request(m: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", m)
@@ -242,7 +356,12 @@ impl IntoResponse for ApiError {
         let body = serde_json::json!({
             "error": { "message": self.message, "type": self.kind }
         });
-        (self.status, Json(body)).into_response()
+        match self.retry_after {
+            None => (self.status, Json(body)).into_response(),
+            Some(secs) => {
+                (self.status, [(axum::http::header::RETRY_AFTER, secs.to_string())], Json(body)).into_response()
+            }
+        }
     }
 }
 impl From<Error> for ApiError {
@@ -417,6 +536,7 @@ fn submit_request(
     sampling: Sampling,
     priority: Priority,
     class: peregrine_model::TokenClass,
+    attribution: Option<Arc<batch::RequestAttribution>>,
 ) -> Result<mpsc::UnboundedReceiver<EngineOut>, ApiError> {
     // Unbounded on purpose: the engine thread emits into this channel for every
     // active sequence, so a bounded channel lets one connected-but-not-reading
@@ -429,16 +549,15 @@ fn submit_request(
     state
         .inner
         .engine
-        .submit(EngineRequest { prompt, max_new, sampler, out: tx, priority, class })
+        .submit(EngineRequest { prompt, max_new, sampler, out: tx, priority, class, attribution })
         .map_err(|r| match r {
             // Backpressure, not failure: the backlog is at COLI_QUEUE_DEPTH and
             // the honest answer is "retry", not a queue that grows until the
             // client times out anyway.
-            batch::SubmitRefused::Full => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                "engine queue is full; retry later",
-            ),
+            batch::SubmitRefused::Full => {
+                state.inner.envelope.refused_engine_queue.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "engine queue is full; retry later")
+            }
             batch::SubmitRefused::Down(m) => ApiError::internal(format!("batch engine is not running: {m}")),
         })?;
     Ok(rx)
@@ -496,6 +615,7 @@ async fn resolve_params(state: &AppState, req: &ChatRequest) -> Result<(Vec<u32>
 async fn encode_prompt(state: &AppState, req: &ChatRequest) -> Result<(String, Vec<u32>), ApiError> {
     let permit = Arc::clone(&state.inner.encode_slots).try_acquire_owned().map_err(|error| {
         peregrine_io::note_advisory_err("tokenizer admission", &error);
+        state.inner.envelope.refused_tokenizer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "tokenizer is busy")
     })?;
     let prompt = build_prompt(&req.messages, active_tools(req), state.inner.chatml_prompt);
@@ -535,14 +655,93 @@ fn header_utf8(v: &axum::http::HeaderValue) -> Option<&str> {
 
 async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let (hits, misses, entries, bytes) = state.inner.memo.lock().stats();
-    Json(serde_json::json!({
+    let mut v = serde_json::json!({
         "status": "ok",
         "tokenizer": state.inner.tokenizer.name(),
         // Response-memo counters. `hits` are requests answered without entering the
         // model at all, so this is the one rate on this endpoint that describes work
         // *not* done. Zeroes when COLI_MEMO_ENTRIES/COLI_MEMO_MB disable it.
         "memo": { "hits": hits, "misses": misses, "entries": entries, "bytes": bytes }
+    });
+    // `--attribution` only: the default body stays exactly the documented one.
+    if state.inner.args.attribution {
+        v["identity"] = state.inner.info.identity(&state.inner.model_id).await;
+        v["build"] = build_info().summary_json();
+    }
+    Json(v)
+}
+
+/// `GET /info` — what is being served and with what: model identity (config,
+/// tokenizer and weight digests, dtype signature, context), manifest
+/// verification, build provenance, the server-wide inference profile and the
+/// resource envelope (current/peak RSS, cgroup OOM counters, admission and
+/// refusal counts). Unauthenticated like `/health`: digests and counters only,
+/// no paths and no request content.
+async fn info(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let inner = &state.inner;
+    let (hits, misses, entries, bytes) = inner.memo.lock().stats();
+    Json(serde_json::json!({
+        "object": "peregrine.info",
+        "backend": "native",
+        "model": inner.info.identity(&inner.model_id).await,
+        "manifest": inner.info.manifest,
+        "build": build_info().to_json(),
+        "profile": inner.info.profile,
+        "resources": inner.envelope.resources_json(),
+        "memo": { "hits": hits, "misses": misses, "entries": entries, "bytes": bytes },
+        "status_run_id": inner.info.run_id,
+        "uptime_s": inner.info.started.elapsed().as_secs(),
     }))
+}
+
+/// Whether this request asked for attribution (`X-Peregrine-Attribution`).
+fn wants_attribution(headers: &HeaderMap) -> bool {
+    matches!(
+        headers.get("x-peregrine-attribution").and_then(header_utf8).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+/// Per-response attribution (`--attribution` / `X-Peregrine-Attribution`):
+/// which model and build answered, under which inference profile, and
+/// whether the memo, the prefix cache or the disk KV store did part of the work.
+struct AttributionCtx {
+    model: serde_json::Value,
+    profile: serde_json::Value,
+    sampling: Sampling,
+    max_new: usize,
+    prompt_tokens: usize,
+}
+
+impl AttributionCtx {
+    fn render(&self, served_from: &str, sink: Option<&batch::RequestAttribution>) -> serde_json::Value {
+        let (admitted, prefix, kvstore) = sink.map_or((false, 0, 0), |s| s.snapshot());
+        let greedy = self.sampling.temperature == 0.0;
+        let memo_hit = served_from == "memo";
+        serde_json::json!({
+            "served_from": served_from,
+            "model": self.model,
+            "build": build_info().summary_json(),
+            "profile": {
+                "sampling": {
+                    "temperature": self.sampling.temperature,
+                    "top_p": self.sampling.top_p,
+                    "top_k": self.sampling.top_k,
+                    "max_new": self.max_new,
+                    "greedy": greedy,
+                    "seed": if greedy { serde_json::Value::Null } else { serde_json::json!("clock") },
+                },
+                "server": self.profile,
+            },
+            "cache": {
+                "memo_hit": memo_hit,
+                "prefix_cache_tokens": prefix,
+                "kvstore_tokens": kvstore,
+                "prompt_tokens": self.prompt_tokens,
+                "prefilled_tokens": if memo_hit || !admitted { 0 } else { self.prompt_tokens.saturating_sub(prefix + kvstore) },
+            },
+        })
+    }
 }
 
 /// `GET /metrics` — the engine's live telemetry.
@@ -576,7 +775,7 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
             "cpu_bytes": l.cpu_bytes,
         })
     };
-    Json(serde_json::json!({
+    let mut v = serde_json::json!({
         "steps": t.steps,
         "active": t.active,
         "pending": t.pending,
@@ -697,7 +896,13 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
             "graph_uncacheable": t.runtime.gpu.graph_uncacheable,
         },
         "memo": { "hits": hits, "misses": misses, "entries": entries, "bytes": bytes },
-    }))
+    });
+    // `--attribution` only: current and peak RSS (VmHWM), cgroup OOM counters,
+    // and admission/refusal counts. The default scrape is unchanged.
+    if state.inner.args.attribution {
+        v["resources"] = state.inner.envelope.resources_json();
+    }
+    Json(v)
 }
 
 async fn list_models(State(state): State<AppState>) -> Result<Json<ModelList>, ApiError> {
@@ -722,6 +927,19 @@ async fn chat_completions(
     let completion_id = format!("chatcmpl-{}", seed());
     let created = unix_seconds();
     let prompt_tokens = ids.len();
+    // Attribution is opt-in (`--attribution` or the request header); without it
+    // every response below is byte-for-byte the historical one.
+    let attribution = if state.inner.args.attribution || wants_attribution(&headers) {
+        Some(Arc::new(AttributionCtx {
+            model: state.inner.info.identity(&model_id).await,
+            profile: state.inner.info.profile.clone(),
+            sampling,
+            max_new,
+            prompt_tokens,
+        }))
+    } else {
+        None
+    };
 
     // Response memo. Only greedy requests are eligible (see `MemoKey::eligible`), and
     // the key is the complete request semantics, so a one-token or one-option change
@@ -752,16 +970,22 @@ async fn chat_completions(
                 created,
                 prompt_tokens,
             };
+            let attr = attribution.as_ref().map(|a| a.render("memo", None));
             return tokio::task::spawn_blocking(move || {
                 let reason = if out_ids.len() == max_new { FinishReason::Length } else { FinishReason::Stop };
-                memo_response(stream, &tool_defs, &replay_tok, &out_ids, &frame, reason)
+                memo_response(stream, &tool_defs, &replay_tok, &out_ids, &frame, reason, attr)
             })
             .await
             .map_err(|e| ApiError::internal(format!("memo replay task: {e}")))?;
         }
     }
 
-    let mut rx = submit_request(&state, &ids, max_new, sampling, priority, class)?;
+    // The resource envelope: a concurrency slot and memory headroom, or a
+    // clear 503 now rather than an OOM later. Admits everything when no
+    // budget is configured. Held until the response is complete.
+    let ticket = state.inner.envelope.admit().await.map_err(|r| ApiError::refused(&r))?;
+    let sink = attribution.as_ref().map(|_| Arc::new(batch::RequestAttribution::default()));
+    let mut rx = submit_request(&state, &ids, max_new, sampling, priority, class, sink.clone())?;
 
     if req.stream {
         // SSE: an async task decodes engine token ids into text deltas and pushes
@@ -857,12 +1081,16 @@ async fn chat_completions(
                 hung_up = hung_up || sse_tx.send(Ok(tool_call_chunk_event(&cid, &mid, created, call))).await.is_err();
             }
             let finish = if emitted_calls > 0 { "tool_calls" } else { reason.as_str() };
+            let attr = attribution.as_ref().map(|a| a.render("engine", sink.as_deref()));
             if hung_up
-                || sse_tx.send(Ok(chunk_event(&cid, &mid, created, None, None, Some(finish)))).await.is_err()
+                || sse_tx.send(Ok(finish_event(&cid, &mid, created, finish, attr))).await.is_err()
                 || sse_tx.send(Ok(Event::default().data("[DONE]"))).await.is_err()
             {
                 peregrine_core::note_advisory_err("SSE stream tail", &"client disconnected before [DONE]");
             }
+            // The envelope slot lives exactly as long as the generation (an
+            // early return above releases it the same way, by drop).
+            drop(ticket);
         });
         let stream = ReceiverStream::new(sse_rx);
         Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
@@ -883,13 +1111,18 @@ async fn chat_completions(
         .await
         .map_err(|e| ApiError::internal(format!("decode task: {e}")))?
         .map_err(ApiError::from)?;
+        drop(ticket);
         let (text, calls) = split_output(&text, active_tools(&req));
         let n_out = out_ids.len();
         if let Some(key) = memo_key {
             state.inner.memo.lock().insert(key, out_ids);
         }
         let frame = CompletionFrame { completion_id, model_id, created, prompt_tokens };
-        Ok(Json(json_completion(&text, &calls, &frame, n_out, reason)).into_response())
+        let mut body = json_completion(&text, &calls, &frame, n_out, reason);
+        if let Some(a) = &attribution {
+            body["peregrine"] = a.render("engine", sink.as_deref());
+        }
+        Ok(Json(body).into_response())
     }
 }
 
@@ -997,12 +1230,17 @@ fn memo_response(
     out_ids: &[u32],
     frame: &CompletionFrame,
     reason: FinishReason,
+    attribution: Option<serde_json::Value>,
 ) -> Result<Response, ApiError> {
     let (completion_id, model_id) = (frame.completion_id.as_str(), frame.model_id.as_str());
     let created = frame.created;
     if !stream {
         let (text, calls) = split_output(&tk(tokenizer.decode(out_ids))?, tool_defs);
-        return Ok(Json(json_completion(&text, &calls, frame, out_ids.len(), reason)).into_response());
+        let mut body = json_completion(&text, &calls, frame, out_ids.len(), reason);
+        if let Some(a) = attribution {
+            body["peregrine"] = a;
+        }
+        return Ok(Json(body).into_response());
     }
     let mut events: Vec<Result<Event, std::convert::Infallible>> =
         vec![Ok(chunk_event(completion_id, model_id, created, None, Some("assistant"), None))];
@@ -1041,7 +1279,7 @@ fn memo_response(
         events.push(Ok(tool_call_chunk_event(completion_id, model_id, created, call)));
     }
     let finish = if emitted_calls > 0 { "tool_calls" } else { reason.as_str() };
-    events.push(Ok(chunk_event(completion_id, model_id, created, None, None, Some(finish))));
+    events.push(Ok(finish_event(completion_id, model_id, created, finish, attribution)));
     events.push(Ok(Event::default().data("[DONE]")));
     Ok(Sse::new(tokio_stream::iter(events)).keep_alive(KeepAlive::default()).into_response())
 }
@@ -1080,6 +1318,27 @@ fn chunk_event(
     role: Option<&str>,
     finish: Option<&str>,
 ) -> Event {
+    Event::default().data(chunk_payload(id, model_id, created, delta, role, finish).to_string())
+}
+
+/// The closing chunk. With `attribution` it carries one extra top-level
+/// `peregrine` field; without it, it is exactly `chunk_event`'s finish chunk.
+fn finish_event(id: &str, model_id: &str, created: u64, finish: &str, attribution: Option<serde_json::Value>) -> Event {
+    let mut payload = chunk_payload(id, model_id, created, None, None, Some(finish));
+    if let Some(a) = attribution {
+        payload["peregrine"] = a;
+    }
+    Event::default().data(payload.to_string())
+}
+
+fn chunk_payload(
+    id: &str,
+    model_id: &str,
+    created: u64,
+    delta: Option<&str>,
+    role: Option<&str>,
+    finish: Option<&str>,
+) -> serde_json::Value {
     let mut delta_obj = serde_json::Map::new();
     if let Some(r) = role {
         delta_obj.insert("role".into(), serde_json::json!(r));
@@ -1087,14 +1346,13 @@ fn chunk_event(
     if let Some(d) = delta {
         delta_obj.insert("content".into(), serde_json::json!(d));
     }
-    let payload = serde_json::json!({
+    serde_json::json!({
         "id": id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model_id,
         "choices": [{ "index": 0, "delta": serde_json::Value::Object(delta_obj), "finish_reason": finish }]
-    });
-    Event::default().data(payload.to_string())
+    })
 }
 
 /// A streaming chunk carrying one whole tool call.
@@ -1314,7 +1572,16 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = Args::parse();
+    let args = Args::parse();
+    // Report-and-exit modes that need no model.
+    if args.build_info {
+        println!("{}", serde_json::to_string_pretty(&build_info().to_json())?);
+        return Ok(());
+    }
+    if let Some(path) = &args.read_status {
+        println!("{}", serde_json::to_string_pretty(&status::describe(path)?)?);
+        return Ok(());
+    }
     if args.max_tokens == 0 || args.max_prompt_tokens == 0 || args.max_batch == 0 {
         Args::command()
             .error(clap::error::ErrorKind::ValueValidation, "token limits and batch size must be positive")
@@ -1322,6 +1589,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(bundle) = &args.omni_suite {
         return omni::serve(&args, bundle).await;
+    }
+    if let Some(store) = &args.nina_modules {
+        return nina_modules::serve(&args, store).await;
     }
     let Some(dir) = args
         .model
@@ -1335,6 +1605,140 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .exit();
     };
+    // `--status-file`: a durable lifecycle record with a heartbeat. Claimed
+    // before anything heavy so a failure to load is recorded as `failed`.
+    let status = match &args.status_file {
+        Some(path) => Some(Arc::new(status::StatusHandle::start(
+            path,
+            std::time::Duration::from_secs(args.status_interval_secs.max(1)),
+        )?)),
+        None => None,
+    };
+    let result = serve_native(args, dir, status.clone()).await;
+    if let Some(s) = &status {
+        s.finish(match &result {
+            Ok(None) => Ok(()),
+            Ok(Some(problem)) => Err(problem.clone()),
+            Err(e) => Err(e.to_string()),
+        });
+    }
+    result.map(|_| ())
+}
+
+/// The KV dtype the engine runs with (`COLI_KV_DTYPE`), lowercase.
+fn kv_dtype_name() -> String {
+    format!("{:?}", peregrine_model::kv_dtype()).to_ascii_lowercase()
+}
+
+/// The compute pool width as `peregrine-par` resolves it: `COLI_PAR_THREADS`,
+/// else `min(cores, 16)`.
+fn par_threads() -> (usize, &'static str) {
+    match std::env::var("COLI_PAR_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1) {
+        Some(n) => (n, "COLI_PAR_THREADS"),
+        None => (std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(4), "default"),
+    }
+}
+
+/// The server-wide inference profile: everything outside a request that can
+/// change how (or whether) its answer is computed.
+fn server_profile(
+    args: &Args,
+    knobs: &batch::EngineKnobs,
+    prefix_cachable: bool,
+    memo: &memo::ResponseMemo,
+    tokenizer: &str,
+) -> serde_json::Value {
+    let (threads, threads_from) = par_threads();
+    let (memo_entries, memo_bytes) = memo.limits();
+    let kv_store = std::env::var("COLI_KV_STORE_DIR").is_ok_and(|d| !d.trim().is_empty());
+    serde_json::json!({
+        "max_batch": args.max_batch,
+        "max_tokens": args.max_tokens,
+        "max_prompt_tokens": args.max_prompt_tokens,
+        "par_threads": threads,
+        "par_threads_from": threads_from,
+        "kv_dtype": kv_dtype_name(),
+        "prefix_cache": prefix_cachable && knobs.prefix_cache_bytes() > 0,
+        "kv_store": prefix_cachable && kv_store,
+        "memo": {"enabled": memo.enabled(), "max_entries": memo_entries, "max_bytes": memo_bytes},
+        "moe_engine": peregrine_model::concurrent::moe_engine_name(),
+        "qwen_think": matches!(std::env::var("COLI_QWEN_THINK").as_deref(), Ok("1") | Ok("true")),
+        "tokenizer": tokenizer,
+        "engine": knobs.describe(),
+    })
+}
+
+/// `--write-serving-manifest`: hash the model directory and pin it.
+fn write_manifest(dir: &std::path::Path, out: &std::path::Path, model_id: &str, args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!("peregrine-serve: hashing {} for a serving manifest (reads every weight byte)", dir.display());
+    let t0 = std::time::Instant::now();
+    let id = identity::ModelIdentity::compute(dir, true)?;
+    let secs = t0.elapsed().as_secs_f64();
+    let served = identity::Served {
+        model_id: model_id.to_string(),
+        max_prompt_tokens: args.max_prompt_tokens,
+        max_tokens: args.max_tokens,
+        kv_dtype: kv_dtype_name(),
+    };
+    let manifest = id.to_manifest(model_id, &served)?;
+    peregrine_core::durable::write_atomic(out, &serde_json::to_vec_pretty(&manifest)?)?;
+    eprintln!(
+        "peregrine-serve: wrote serving manifest {} ({} shard(s), {} weight bytes, weights sha256 {}; \
+         hashed in {secs:.1} s, {:.1} MB/s)",
+        out.display(),
+        id.shards.len(),
+        id.weight_bytes(),
+        id.weights_sha256.as_deref().unwrap_or("?"),
+        id.weight_bytes() as f64 / 1e6 / secs.max(1e-9)
+    );
+    Ok(())
+}
+
+/// `--parity-canary`: run every reuse path on the model and report.
+async fn run_parity_canary(dir: &std::path::Path, tokens: usize) -> Result<(), Box<dyn std::error::Error>> {
+    let d = dir.to_path_buf();
+    let report = tokio::task::spawn_blocking(move || -> Result<parity::ParityReport, Error> {
+        let vocab = peregrine_core::Cfg::load(&d)?.vocab as usize;
+        let scratch = std::env::temp_dir().join(format!("peregrine_parity_{}", std::process::id()));
+        std::fs::create_dir_all(&scratch)?;
+        let report = parity::run(&d, &parity::default_prompts(vocab), tokens, &scratch);
+        if let Err(e) = std::fs::remove_dir_all(&scratch) {
+            peregrine_core::note_advisory_err("parity scratch cleanup", &e);
+        }
+        report
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+    if !report.passed() {
+        return Err(format!("parity canary: {} divergence(s)", report.divergences.len()).into());
+    }
+    Ok(())
+}
+
+/// The native server's routes. `/health`, `/metrics` and `/info` are
+/// unauthenticated; everything under `/v1` checks the API key.
+fn build_router(state: AppState, api_key: Option<Arc<str>>) -> Router {
+    Router::new()
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/debug/tokenize", post(debug_tokenize))
+        .route_layer(middleware::from_fn_with_state(api_key, http::authorize))
+        .route("/health", get(health))
+        .route("/metrics", get(metrics))
+        .route("/info", get(info))
+        .with_state(state)
+}
+
+/// Native single-model serving. `Ok(Some(problem))` is a run that ended
+/// without an error exit but not cleanly (the engine thread panicked or did
+/// not drain) — the status file records it as `failed`; the exit code is the
+/// historical `0`.
+async fn serve_native(
+    mut args: Args,
+    dir: PathBuf,
+    status: Option<Arc<status::StatusHandle>>,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    use peregrine_core::lifecycle::RunState;
     // Cap glibc arenas before the model spawns its worker pools, so the server no
     // longer needs `MALLOC_ARENA_MAX=2` in the environment to keep RSS flat.
     peregrine_model::cap_malloc_arenas();
@@ -1344,7 +1748,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // exit — no model weights loaded, so it runs anywhere tokenizer.json does.
     if let Some(file) = &args.bench_tokenizer {
         bench_tokenizer(&dir, file)?;
-        return Ok(());
+        return Ok(None);
+    }
+    let model_id = args.model_id.take().unwrap_or_else(|| {
+        dir.file_name().map_or_else(|| "peregrine".into(), |name| name.to_string_lossy().into_owned())
+    });
+    if let Some(out) = &args.write_serving_manifest {
+        write_manifest(&dir, out, &model_id, &args)?;
+        return Ok(None);
+    }
+    if args.parity_canary {
+        run_parity_canary(&dir, args.parity_tokens.max(1)).await?;
+        return Ok(None);
+    }
+    // Parsed before the weights load, so a malformed manifest fails fast.
+    let manifest = args.serving_manifest.as_deref().map(identity::Manifest::load).transpose()?;
+    if let Some(s) = &status {
+        s.set(RunState::Loading);
     }
     let mut model = Model::load(&dir)?;
     // `COLI_PREDICT_SOURCE`: force a specific prefetch predictor. The stdio binary
@@ -1360,15 +1780,105 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tokenizer = TokenBackend::load(&dir).map_err(|e| format!("tokenizer: {e}"))?;
     // Capture the prompt dialect before the model moves into the engine thread.
     let chatml_prompt = model.uses_chatml_prompt();
+    let prefix_cachable = model.prefix_cachable();
 
+    // Identity: verified against the manifest when one is supplied (refusing
+    // to start on any difference), computed cheaply when a feature reports it,
+    // and otherwise left for the first `/info` request.
+    let served = identity::Served {
+        model_id: model_id.clone(),
+        max_prompt_tokens: args.max_prompt_tokens,
+        max_tokens: args.max_tokens,
+        kv_dtype: kv_dtype_name(),
+    };
+    let mut identity_json = None;
+    let mut manifest_summary = None;
+    if let (Some(m), Some(path)) = (&manifest, &args.serving_manifest) {
+        if let Some(s) = &status {
+            s.set(RunState::Verifying);
+        }
+        let hash = m.needs_weight_hashes();
+        if hash {
+            eprintln!("peregrine-serve: verifying serving manifest {} (hashing weights in full)", path.display());
+        }
+        let d = dir.clone();
+        let t0 = std::time::Instant::now();
+        let id = tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&d, hash)).await??;
+        // Measured read+hash throughput of the installed media — the figure
+        // that decides whether full digests are affordable at every start.
+        let hash_seconds = t0.elapsed().as_secs_f64();
+        let hashed_bytes = if hash { id.weight_bytes() } else { 0 };
+        let mut problems = m.verify(&id, &served);
+        // What was hashed must be what the engine opened.
+        let loaded: std::collections::BTreeSet<String> =
+            model.checkpoint_shards().map(|(p, _)| identity::shard_name(&dir, p)).collect();
+        let hashed: std::collections::BTreeSet<String> = id.shards.iter().map(|s| s.file.clone()).collect();
+        if loaded != hashed {
+            problems.push(format!("the engine opened shards {loaded:?} but identity resolved {hashed:?}"));
+        }
+        if !problems.is_empty() {
+            return Err(identity::mismatch_error(path, &problems).into());
+        }
+        eprintln!(
+            "peregrine-serve: serving manifest {} verified ({} shard(s), weights identified by {}, manifest sha256 {}; \
+             {:.1} s, {:.1} MB/s hashed)",
+            path.display(),
+            id.shards.len(),
+            id.weights_mode(),
+            m.sha256,
+            hash_seconds,
+            hashed_bytes as f64 / 1e6 / hash_seconds.max(1e-9)
+        );
+        manifest_summary = Some(serde_json::json!({
+            "verified": true,
+            "sha256": m.sha256,
+            "weights_identified_by": id.weights_mode(),
+            "hash_seconds": hash_seconds,
+            "hashed_bytes": hashed_bytes,
+        }));
+        identity_json = Some(id.to_json(&model_id));
+    } else if args.attribution || status.is_some() {
+        let d = dir.clone();
+        match tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&d, false)).await {
+            Ok(Ok(id)) => identity_json = Some(id.to_json(&model_id)),
+            Ok(Err(e)) => peregrine_core::note_advisory_err("model identity", &e),
+            Err(e) => peregrine_core::note_advisory_err("model identity task", &e),
+        }
+    }
+
+    let knobs = batch::EngineKnobs::from_env();
+    let memo = memo::ResponseMemo::from_env();
+    let profile = server_profile(&args, &knobs, prefix_cachable, &memo, tokenizer.name());
     // One engine thread owns the model and continuously batches all requests.
     let (engine, engine_join) = batch::spawn(model, args.max_batch)?;
 
     let listener = bind(&args.host, args.port).await?;
     let api_key = args.api_key.take().map(Arc::<str>::from);
-    let model_id = args.model_id.take().unwrap_or_else(|| {
-        dir.file_name().map_or_else(|| "peregrine".into(), |name| name.to_string_lossy().into_owned())
-    });
+    let envelope = Arc::new(envelope::Envelope::new(args.max_concurrent, args.memory_budget_mb, args.admission_wait_ms));
+    if let (Some(budget), Some(rss)) = (args.memory_budget_mb, peregrine_io::mem::proc_memory().rss_bytes) {
+        if rss >= budget.saturating_mul(1 << 20) {
+            eprintln!(
+                "peregrine-serve: resident set after load is {} MiB, already at or above --memory-budget-mb {budget}; \
+                 only one request at a time will be admitted",
+                rss >> 20
+            );
+        }
+    }
+    if let Some(s) = &status {
+        s.attach_envelope(Arc::clone(&envelope));
+        s.set_extra("model", identity_json.clone().unwrap_or_else(|| serde_json::json!({"id": model_id})));
+        s.set_extra("manifest", manifest_summary.clone().unwrap_or(serde_json::Value::Null));
+        s.set_extra("build", build_info().summary_json());
+        s.set_extra("listen", serde_json::json!(listener.local_addr().map(|a| a.to_string()).ok()));
+    }
+    let server_info = ServerInfo {
+        model_dir: dir.clone(),
+        identity: tokio::sync::OnceCell::new_with(identity_json),
+        manifest: manifest_summary,
+        profile,
+        run_id: status.as_ref().map(|s| s.run_id()),
+        started: std::time::Instant::now(),
+    };
     let state = AppState {
         inner: Arc::new(Inner {
             engine,
@@ -1376,22 +1886,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             encode_slots: Arc::new(Semaphore::new(args.max_batch.clamp(4, 64))),
             model_id,
             args,
-            memo: parking_lot::Mutex::new(memo::ResponseMemo::from_env()),
+            memo: parking_lot::Mutex::new(memo),
             chatml_prompt,
+            envelope,
+            info: server_info,
         }),
     };
 
-    let app = Router::new()
-        .route("/v1/models", get(list_models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/debug/tokenize", post(debug_tokenize))
-        .route_layer(middleware::from_fn_with_state(api_key, http::authorize))
-        .route("/health", get(health))
-        .route("/metrics", get(metrics))
-        .with_state(state);
+    let app = build_router(state, api_key);
 
+    if let Some(s) = &status {
+        s.set(RunState::Ready);
+    }
+    let drain_status = status.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            if let Some(s) = drain_status {
+                s.set(RunState::Draining);
+            }
+        })
         .await?;
 
     // Wait for the engine thread to drain before returning from `main`.
@@ -1424,21 +1938,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     });
-    match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
-        Ok(true) => {}
-        Ok(false) => eprintln!("peregrine-serve: batch engine thread panicked"),
+    let problem = match done_rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(true) => None,
+        Ok(false) => {
+            eprintln!("peregrine-serve: batch engine thread panicked");
+            Some("batch engine thread panicked".to_string())
+        }
         // Timeout and Disconnected mean different things and get different words:
         // the first is a slow drain, the second is a watchdog that died before
         // reporting — which would otherwise look like a clean shutdown.
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => eprintln!(
-            "peregrine-serve: batch engine still busy after 30s; \
-             route_stats.json and the [ecache]/[prefetch] counters may be incomplete"
-        ),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            eprintln!("peregrine-serve: engine join watchdog exited without reporting")
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            eprintln!(
+                "peregrine-serve: batch engine still busy after 30s; \
+                 route_stats.json and the [ecache]/[prefetch] counters may be incomplete"
+            );
+            Some("batch engine still busy after 30s".to_string())
         }
-    }
-    Ok(())
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("peregrine-serve: engine join watchdog exited without reporting");
+            Some("engine join watchdog exited without reporting".to_string())
+        }
+    };
+    Ok(problem)
 }
 
 #[cfg(test)]
@@ -1681,6 +2202,278 @@ mod tests {
         assert_eq!(text, "here you go", "trimmed, and no markup");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments["command"], json!("ls"), "declared string stays a string");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod serving_identity_tests {
+    //! The serving-identity, attribution and envelope contracts, driven
+    //! through the real router on a tiny synthetic model (never real weights)
+    //! with the committed GPT-2 tokenizer fixture.
+
+    use super::*;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn model_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let d = std::env::temp_dir().join(format!("peregrine_serve_id_{}_{}", std::process::id(), tag));
+        if d.exists() {
+            std::fs::remove_dir_all(&d)?;
+        }
+        peregrine_model::testkit::build_tiny_model(&d)?;
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
+        std::fs::copy(fixture, d.join("tokenizer.json"))?;
+        Ok(d)
+    }
+
+    /// One HTTP/1.1 exchange over a plain socket: `(status, head, body)`.
+    fn http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(u16, String, String), Box<dyn std::error::Error>> {
+        let mut s = std::net::TcpStream::connect(addr)?;
+        let payload = match body {
+            Some(b) => b.to_string(),
+            None => String::new(),
+        };
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(&payload);
+        s.write_all(req.as_bytes())?;
+        let mut raw = String::new();
+        s.read_to_string(&mut raw)?;
+        let (head, body) = raw.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
+        let status = head.split_whitespace().nth(1).ok_or("no status")?.parse()?;
+        Ok((status, head.to_string(), body.to_string()))
+    }
+
+    fn json_body(body: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_str(body.trim())?)
+    }
+
+    /// Build the native app state exactly as `serve_native` does.
+    fn state_for(dir: &std::path::Path, args: Args) -> Result<(AppState, std::thread::JoinHandle<()>), Box<dyn std::error::Error>> {
+        let model = Model::load(dir)?;
+        let tokenizer = TokenBackend::load(dir)?;
+        let knobs = batch::EngineKnobs::from_env();
+        let memo = memo::ResponseMemo::new(8, 1 << 20);
+        let profile = server_profile(&args, &knobs, model.prefix_cachable(), &memo, tokenizer.name());
+        let chatml_prompt = model.uses_chatml_prompt();
+        let (engine, join) = batch::spawn(model, 4)?;
+        let envelope = Arc::new(envelope::Envelope::new(args.max_concurrent, args.memory_budget_mb, 0));
+        let state = AppState {
+            inner: Arc::new(Inner {
+                engine,
+                tokenizer: Arc::new(tokenizer),
+                encode_slots: Arc::new(Semaphore::new(4)),
+                model_id: "tiny".into(),
+                args,
+                memo: parking_lot::Mutex::new(memo),
+                chatml_prompt,
+                envelope,
+                info: ServerInfo {
+                    model_dir: dir.to_path_buf(),
+                    identity: tokio::sync::OnceCell::new(),
+                    manifest: None,
+                    profile,
+                    run_id: None,
+                    started: std::time::Instant::now(),
+                },
+            }),
+        };
+        Ok((state, join))
+    }
+
+    #[test]
+    fn identity_and_attribution_appear_only_when_asked_for() -> TestResult {
+        let dir = model_dir("http")?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let args = Args::try_parse_from(["peregrine-serve", "--model", "unused", "--max-concurrent", "3", "--max-tokens", "8"])?;
+        let (state, join) = state_for(&dir, args)?;
+        let app = build_router(state, None);
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let addr = listener.local_addr()?;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = rt.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    if stop_rx.await.is_err() {
+                        peregrine_core::note_advisory_err("test server", &"stop sender dropped");
+                    }
+                })
+                .await
+        });
+
+        // Default /health and /metrics keep their documented shape.
+        let (code, _, body) = http(addr, "GET", "/health", &[], None)?;
+        assert_eq!(code, 200);
+        let health = json_body(&body)?;
+        let keys: Vec<&str> = health.as_object().map_or_else(Vec::new, |o| o.keys().map(String::as_str).collect());
+        assert_eq!(keys, ["memo", "status", "tokenizer"], "default /health is unchanged: {health}");
+        let (_, _, body) = http(addr, "GET", "/metrics", &[], None)?;
+        assert!(json_body(&body)?.get("resources").is_none(), "default /metrics is unchanged");
+
+        // /info: identity digests reproducible with sha256sum, build, envelope.
+        let (code, _, body) = http(addr, "GET", "/info", &[], None)?;
+        assert_eq!(code, 200);
+        let info = json_body(&body)?;
+        let cfg_sha = peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("config.json"))?);
+        let tok_sha = peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("tokenizer.json"))?);
+        assert_eq!(info["model"]["config_sha256"], json!(cfg_sha));
+        assert_eq!(info["model"]["tokenizer_sha256"], json!(tok_sha));
+        assert_eq!(info["model"]["prompt_format"], json!("glm"));
+        assert_eq!(info["build"]["package"], json!("peregrine-serve"));
+        assert!(info["build"].get("git_revision").is_some() && info["build"].get("rustc").is_some());
+        assert_eq!(info["resources"]["admission"]["max_concurrent"], json!(3));
+        assert!(info["resources"]["peak_rss_bytes"].as_u64().is_some_and(|b| b > 0), "{info}");
+        assert_eq!(info["profile"]["max_tokens"], json!(8));
+
+        // A plain completion carries no attribution.
+        let req = json!({"messages": [{"role": "user", "content": "hello there"}], "max_tokens": 4});
+        let (code, _, body) = http(addr, "POST", "/v1/chat/completions", &[], Some(&req))?;
+        assert_eq!(code, 200, "{body}");
+        let plain = json_body(&body)?;
+        assert!(plain.get("peregrine").is_none(), "no attribution unless asked: {plain}");
+
+        // The same greedy request with the header: answered by the memo, and says so.
+        let attr = [("X-Peregrine-Attribution", "1")];
+        let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&req))?;
+        let memo_hit = json_body(&body)?;
+        assert_eq!(memo_hit["choices"], plain["choices"], "attribution adds a field, never changes content");
+        let p = &memo_hit["peregrine"];
+        assert_eq!(p["served_from"], json!("memo"), "{memo_hit}");
+        assert_eq!(p["cache"]["memo_hit"], json!(true));
+        assert_eq!(p["model"]["config_sha256"], json!(cfg_sha));
+        assert_eq!(p["profile"]["sampling"]["greedy"], json!(true));
+        assert_eq!(p["profile"]["sampling"]["max_new"], json!(4));
+        assert!(p["profile"]["server"]["par_threads"].as_u64().is_some_and(|n| n >= 1));
+        assert!(p["build"].get("git_dirty").is_some());
+
+        // A long prompt twice with different budgets: the memo misses (the key
+        // includes max_tokens) and the engine's prefix cache serves the head.
+        let long = "the quick brown fox jumps over the lazy dog ".repeat(12);
+        let first = json!({"messages": [{"role": "user", "content": long}], "max_tokens": 2});
+        let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&first))?;
+        let a = json_body(&body)?;
+        assert_eq!(a["peregrine"]["served_from"], json!("engine"), "{a}");
+        let prompt_tokens = a["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
+        assert!(prompt_tokens > 64, "the prompt must clear the prefix cache's floor: {prompt_tokens}");
+        assert_eq!(a["peregrine"]["cache"]["prefilled_tokens"], json!(prompt_tokens), "a cold first request prefills everything");
+        let second = json!({"messages": [{"role": "user", "content": long}], "max_tokens": 3});
+        let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&second))?;
+        let b = json_body(&body)?;
+        let reused = b["peregrine"]["cache"]["prefix_cache_tokens"].as_u64().unwrap_or(0);
+        assert!(reused > 0, "the prefix cache answered part of the prompt: {b}");
+        assert_eq!(b["peregrine"]["cache"]["prefilled_tokens"], json!(prompt_tokens - reused));
+        assert_eq!(b["peregrine"]["served_from"], json!("engine"));
+
+        // Streaming: the closing chunk carries it, and only with the header.
+        let stream_req = json!({"messages": [{"role": "user", "content": "stream me"}], "max_tokens": 3, "stream": true});
+        let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&stream_req))?;
+        assert!(body.contains("\"peregrine\"") && body.contains("[DONE]"), "{body}");
+        let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &[], Some(&stream_req))?;
+        assert!(!body.contains("\"peregrine\"") && body.contains("[DONE]"), "{body}");
+
+        // Every admitted request released its slot.
+        let (_, _, body) = http(addr, "GET", "/info", &[], None)?;
+        let after = json_body(&body)?;
+        assert_eq!(after["resources"]["admission"]["in_flight"], json!(0));
+        assert!(after["resources"]["admission"]["admitted"].as_u64().is_some_and(|n| n >= 4), "{after}");
+
+        if stop_tx.send(()).is_err() {
+            return Err("server already stopped".into());
+        }
+        rt.block_on(server)??;
+        drop(rt);
+        if join.join().is_err() {
+            return Err("engine thread panicked".into());
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_finish_chunk_is_byte_identical_without_attribution() {
+        let with_none = finish_event("chatcmpl-1", "m", 7, "stop", None);
+        let historical = chunk_event("chatcmpl-1", "m", 7, None, None, Some("stop"));
+        assert_eq!(format!("{with_none:?}"), format!("{historical:?}"));
+        let with = finish_event("chatcmpl-1", "m", 7, "stop", Some(json!({"served_from": "engine"})));
+        assert!(format!("{with:?}").contains("served_from"));
+    }
+
+    #[test]
+    fn an_envelope_refusal_is_a_503_with_retry_after() {
+        let r = ApiError::refused(&envelope::Refusal::Concurrency { limit: 2, waited_ms: 0 }).into_response();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
+        // Every other error keeps its historical headers.
+        let plain = ApiError::bad_request("x").into_response();
+        assert!(plain.headers().get(axum::http::header::RETRY_AFTER).is_none());
+    }
+
+    #[test]
+    fn a_mismatched_manifest_refuses_to_start_and_the_status_file_says_failed() -> TestResult {
+        let dir = model_dir("manifest")?;
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work)?;
+        let manifest = work.join("serving.json");
+        let status_path = work.join("status.json");
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let d = dir.to_string_lossy().into_owned();
+        let m = manifest.to_string_lossy().into_owned();
+
+        // Pin the bundle.
+        let args = Args::try_parse_from(["peregrine-serve", "--model", &d, "--write-serving-manifest", &m])?;
+        assert!(matches!(rt.block_on(serve_native(args, dir.clone(), None)), Ok(None)));
+        let pinned: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
+        assert_eq!(pinned["schema"], json!(identity::MANIFEST_SCHEMA));
+        assert!(pinned["weights"][0]["sha256"].is_string());
+
+        // The intact bundle passes verification (and then fails only to bind,
+        // because the port is taken — proving the gate let it through).
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = taken.local_addr()?.port().to_string();
+        let args = Args::try_parse_from(["peregrine-serve", "--model", &d, "--serving-manifest", &m, "--port", &port])?;
+        let err = match rt.block_on(serve_native(args, dir.clone(), None)) {
+            Err(e) => e.to_string(),
+            Ok(_) => String::from("started"),
+        };
+        assert!(
+            !err.contains("serving manifest") && err.to_ascii_lowercase().contains("in use"),
+            "verification must pass and only the bind fail: {err}"
+        );
+
+        // A swapped tokenizer: refused, with the reason, and recorded as failed.
+        let mut tok = std::fs::read(dir.join("tokenizer.json"))?;
+        tok.push(b' ');
+        std::fs::write(dir.join("tokenizer.json"), tok)?;
+        let args = Args::try_parse_from(["peregrine-serve", "--model", &d, "--serving-manifest", &m, "--port", &port])?;
+        let status = Arc::new(status::StatusHandle::start(&status_path, std::time::Duration::from_secs(5))?);
+        let result = rt.block_on(serve_native(args, dir.clone(), Some(Arc::clone(&status))));
+        let err = match &result {
+            Err(e) => e.to_string(),
+            Ok(_) => String::from("started"),
+        };
+        assert!(err.contains("refusing to start") && err.contains("tokenizer.json sha256"), "{err}");
+        status.finish(result.map(|_| ()).map_err(|e| e.to_string()));
+        let rec = status::describe(&status_path)?;
+        assert_eq!(rec["derived_state"], json!("failed"));
+        assert!(rec["record"]["error"].as_str().is_some_and(|e| e.contains("tokenizer.json sha256")), "{rec}");
+        drop(taken);
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

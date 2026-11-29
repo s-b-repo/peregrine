@@ -30,7 +30,8 @@ The full docs wiki lives in [**docs/**](docs/README.md):
 
 - **Using it** — [getting started](docs/getting-started.md) ·
   [`peregrine` CLI + stdio protocol](docs/cli-peregrine.md) ·
-  [HTTP serving](docs/serving.md) · [layout tools](docs/layout-tools.md) ·
+  [HTTP serving](docs/serving.md) (native checkpoints, Omni suite bundles and
+  Nina expert-module stores) · [layout tools](docs/layout-tools.md) ·
   [configuration (all env knobs)](docs/configuration.md) ·
   [model format & artifacts](docs/model-format.md) ·
   [benchmarks](docs/benchmarks.md)
@@ -211,6 +212,22 @@ cargo run --release -p peregrine-serve -- --model /path/to/model --port 8080
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}'
 
+# the same API in front of an Omni suite bundle (trained Nina/TRISKELE
+# checkpoints) or a Nina expert-module store (one shared base plus plug-in
+# experts; model ids nina/auto and nina/<box>/<key>), each mutually exclusive
+# with --model:
+cargo run --release -p peregrine-serve -- --omni-suite /path/to/bundle --port 8080
+cargo run --release -p peregrine-serve -- --nina-modules /path/to/store \
+    --nina-decoder /path/to/dblocks --port 8080
+
+# opt-in serving identity: hash a checkpoint into a manifest, then refuse to
+# start on any mismatch; print the binary's build provenance
+cargo run --release -p peregrine-serve -- --model /path/to/model \
+    --write-serving-manifest model.serving.json
+cargo run --release -p peregrine-serve -- --model /path/to/model \
+    --serving-manifest model.serving.json
+cargo run --release -p peregrine-serve -- --build-info
+
 # aggregate decode-throughput sweep over batch sizes (the batching amortization):
 COLI_MODEL=/path/to/model cargo run --release --bin peregrine -- bench 1 4 16
 
@@ -231,6 +248,12 @@ cargo run --release -p peregrine-serve -- --model /path/to/model \
 `Model::load` accepts any real int4/int8 container model directory in the GLM-5.2
 weight-naming scheme (`model.layers.N.self_attn.*`, `mlp.experts.M.*`, …). The
 `COLI_MODEL` env var name is kept from colibrì for drop-in compatibility.
+
+The native server reports `--model-id`, which defaults to the checkpoint
+directory name; it does not check the request's `model` field. The Omni-suite
+and Nina module-store modes do: they answer an unknown model id with `404`.
+Flags, limits and the `nina_modules` provenance object are documented in
+[docs/serving.md](docs/serving.md).
 
 ### Tuning knobs (env)
 
