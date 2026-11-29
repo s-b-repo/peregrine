@@ -10,6 +10,7 @@ an NVIDIA host to enable the GPU lane (runtime opt-in via `COLI_GPU`).
 
 ```
 peregrine demo
+peregrine build-info                                   (build provenance as JSON)
 peregrine build <dir>
 peregrine bench [B ...]                                (model from COLI_MODEL)
 peregrine build-automaton <model-dir> [corpus-len]
@@ -26,6 +27,15 @@ peregrine <model-dir>                                  serve mode (stdio protoco
 Self-contained end-to-end smoke test: builds a tiny synthetic model in a temp
 directory, loads it, greedy-generates 8 tokens from a fixed prompt, prints the
 result, and deletes the temp dir. Needs no model, no GPU, no network.
+
+### `build-info`
+
+Prints this binary's build provenance as JSON on stdout and exits: git
+revision, dirty flag, `source_diff_sha256`, an untracked-file digest, the
+`Cargo.lock` digest, `rustc -V`, and the build profile, target, features and
+rustflags. Values read `null` when git or the repository was absent at build
+time. `peregrine-serve --build-info` prints the same record; see
+[Serving → Build provenance](serving.md#build-provenance).
 
 ### `build <dir>`
 

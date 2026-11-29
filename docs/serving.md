@@ -53,6 +53,20 @@ Use `--context-store` to point the evidence models at an indexed Subnext store.
 selects a different Omni executable. In this mode `--max-batch` sets the
 maximum number of simultaneous Omni workers.
 
+| Flag | Default | Notes |
+|---|---|---|
+| `--omni-suite <bundle>` | unset | serve the bundle's trained checkpoints; conflicts with `--model` |
+| `--suite-artifacts <dir>` | `<bundle>/artifacts` | artifact root (chat bundle, `runtime/dblocks`, references) |
+| `--omni-bin <path>` | `runtime/omni` under the artifact root | Omni executable |
+| `--context-store <dir>` | unset | indexed Subnext store for the evidence routes |
+
+`--max-batch` must be between 1 and 64 here. Requests are not queued: when
+every worker is busy the server answers `503 overloaded_error`. Input is
+limited to 16 KiB of UTF-8 text without NUL, an unknown model id is a `404`,
+and a request that runs past the 115-second inference deadline gets
+`504 timeout_error`. `--api-key` protects `/v1/*`; `/health` and `/info` stay
+open.
+
 ## Serve a Nina expert-module store
 
 A Nina module store (`manifest.json`, `base/`, `experts/<box>/<key>/`, exported
@@ -122,6 +136,27 @@ requested tokens gets a `413`.
 | `--nina-decoder <dblocks>` | **required** with `--nina-modules` | the Unifur CLI that composes and decodes |
 | `--nina-root <dir>` | `$TMPDIR/peregrine-nina-<port>` | chained chat log and operator stop marker |
 | `--nina-threshold <p>` | `0.55` (Unifur's) | auto-routing confidence below which the base serves alone |
+
+Limits in this mode:
+
+- `--max-batch` (1 to 64) is the number of decoder processes that may run at
+  once. Requests are not queued: when all are busy the server answers
+  `503 overloaded_error`.
+- The prompt must be non-empty UTF-8 of at most 16 KiB without NUL, and
+  `domain_files` takes at most 8 names of up to 512 bytes each, without
+  control characters.
+- Generation is capped at the smallest of the request's budget,
+  `--max-tokens` and the decoder's own 1024-token ceiling.
+- A decoder run that passes the 115-second deadline is killed and the request
+  gets `504 timeout_error`. An unknown model id is a `404` that lists the ids
+  this store serves.
+- `--api-key` protects `/v1/*`; `/health` and `/info` stay open. The decoder
+  process does not inherit `PEREGRINE_API_KEY`.
+
+Building the store and the `dblocks` decoder is Unifur's side. Peregrine's
+unit tests drive this mode with a fake decoder script, so check a new store
+with one real request and confirm that `nina_modules.experts` names the
+expert you expected.
 
 ## CLI flags
 

@@ -29,6 +29,11 @@ enabling it. Keep request-local hidden features in the inference runtime and
 workspace memory in Subnext.
 [Reference pair](https://huggingface.co/z-lab/Qwen3.5-4B-DFlash)
 
+Size the native target's training worker from a measured memory and
+throughput profile, then measure the draft's training cost and concurrent
+serving footprint separately. Unifur's guide records the tested CPU worker
+capacity and the full 4B target budget. [Nina training resources](https://github.com/s-b-repo/unifur/blob/main/docs/Training-Guide.md#training-resources)
+
 ## Summary
 
 | Taken from | peregrine | Status |
