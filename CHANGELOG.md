@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file by [Release Please].
 
+## [0.1.5](https://github.com/s-b-repo/peregrine/compare/v0.1.4...v0.1.5) (2026-11-29)
+
+
+### Features
+
+* **serve:** serve Nina expert module stores and report serving identity ([e288661](https://github.com/s-b-repo/peregrine/commit/e288661fe73a78e38d2900f9036b0da0aae2fb1e))
+
 ## [0.1.4](https://github.com/s-b-repo/peregrine/compare/v0.1.3...v0.1.4) (2026-11-27)
 
 ### Features
