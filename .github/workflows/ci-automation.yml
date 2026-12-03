@@ -24,7 +24,7 @@ jobs:
         run: cargo +stable clippy --workspace --all-targets --locked
         continue-on-error: true
       - name: Install coverage tool
-        uses: taiki-e/install-action@e825cea3ae7859bea8ac6c1c1ecde4d7699f05b6 # v2.62.18
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
         continue-on-error: true
