@@ -50,7 +50,14 @@ impl AtomicFile {
             name.push(format!(".{}.{serial}", std::process::id()));
             let temp = PathBuf::from(name);
             match options.open(&temp) {
-                Ok(file) => return Ok(Self { target: target.to_path_buf(), temp, file, committed: false }),
+                Ok(file) => {
+                    return Ok(Self {
+                        target: target.to_path_buf(),
+                        temp,
+                        file,
+                        committed: false,
+                    })
+                }
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error).ctx(|| format!("create {}", temp.display())),
             }
@@ -131,7 +138,10 @@ fn sync_parent_dir(path: &Path) {
             let synced = match peregrine_io::Reactor::new(1) {
                 Ok(mut r) => r.fsync(f.as_raw_fd()),
                 Err(e) => {
-                    crate::note_advisory_err("io_uring unavailable for directory fsync (using fsync)", &e);
+                    crate::note_advisory_err(
+                        "io_uring unavailable for directory fsync (using fsync)",
+                        &e,
+                    );
                     f.sync_all()
                 }
             };
@@ -151,7 +161,8 @@ mod tests {
     use std::io::Write;
 
     fn tmpdir(tag: &str) -> Result<std::path::PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_durable_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_durable_{}_{}", std::process::id(), tag));
         if let Err(e) = std::fs::remove_dir_all(&d) {
             if e.kind() != std::io::ErrorKind::NotFound {
                 return Err(e.into());
@@ -171,7 +182,10 @@ mod tests {
         write_atomic(&p, b"{\"v\":2,\"more\":true}")?;
         assert_eq!(std::fs::read(&p)?, b"{\"v\":2,\"more\":true}");
         // ...and never leaves the temp file behind for the next reader to find.
-        assert!(!temp_sibling(&p)?.exists(), "temp file must be renamed away");
+        assert!(
+            !temp_sibling(&p)?.exists(),
+            "temp file must be renamed away"
+        );
         // Collect fallibly: a directory entry that fails to stat is an error
         // worth surfacing, not an entry to silently skip (which could make the
         // count assertion below pass or fail for the wrong reason).

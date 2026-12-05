@@ -94,10 +94,22 @@ impl QtInfo {
         // was therefore misdetected (and then failed to load).
         let Some(nb) = st.uncompressed_nbytes(name) else {
             // absent weight → treat as runtime-quantized full precision
-            return QtInfo { fmt: QtFmt::F32, o, i, gs: 0, scale_count: 0 };
+            return QtInfo {
+                fmt: QtFmt::F32,
+                o,
+                i,
+                gs: 0,
+                scale_count: 0,
+            };
         };
         if !st.has(&scale_name) {
-            return QtInfo { fmt: QtFmt::F32, o, i, gs: 0, scale_count: 0 };
+            return QtInfo {
+                fmt: QtFmt::F32,
+                o,
+                i,
+                gs: 0,
+                scale_count: 0,
+            };
         }
         // Scale count straight from the tensor's element count — independent of
         // both compression and the scale dtype's byte width.
@@ -142,7 +154,13 @@ impl QtInfo {
             // Deliberately not "assume int2": an unrecognized size means the
             // caller's (o, i) disagrees with the file, or the tensor is
             // truncated. Guessing produced 2-bit garbage that loaded cleanly.
-            return QtInfo { fmt: QtFmt::Unknown, o, i, gs: 0, scale_count: 0 };
+            return QtInfo {
+                fmt: QtFmt::Unknown,
+                o,
+                i,
+                gs: 0,
+                scale_count: 0,
+            };
         };
         let mut gs = 0;
         if fmt == QtFmt::Int4 {
@@ -161,7 +179,13 @@ impl QtInfo {
         if matches!(fmt, QtFmt::Int3G64 | QtFmt::Int2G64) {
             gs = 64;
         }
-        QtInfo { fmt, o, i, gs, scale_count }
+        QtInfo {
+            fmt,
+            o,
+            i,
+            gs,
+            scale_count,
+        }
     }
 }
 
@@ -205,16 +229,51 @@ mod tests {
             &dir,
             &[
                 // per-row int4: O scales
-                Blob { name: "w4", dtype: "U8", shape: vec![o, i / 2], bytes: vec![0u8; packed4] },
-                Blob { name: "w4.qs", dtype: "F32", shape: vec![o], bytes: vec![0u8; (o * 4) as usize] },
+                Blob {
+                    name: "w4",
+                    dtype: "U8",
+                    shape: vec![o, i / 2],
+                    bytes: vec![0u8; packed4],
+                },
+                Blob {
+                    name: "w4.qs",
+                    dtype: "F32",
+                    shape: vec![o],
+                    bytes: vec![0u8; (o * 4) as usize],
+                },
                 // grouped int4: gs=16 → ng=2 → O*ng = 4 scales
-                Blob { name: "wg", dtype: "U8", shape: vec![o, i / 2], bytes: vec![0u8; packed4] },
-                Blob { name: "wg.qs", dtype: "F32", shape: vec![o * 2], bytes: vec![0u8; (o * 2 * 4) as usize] },
+                Blob {
+                    name: "wg",
+                    dtype: "U8",
+                    shape: vec![o, i / 2],
+                    bytes: vec![0u8; packed4],
+                },
+                Blob {
+                    name: "wg.qs",
+                    dtype: "F32",
+                    shape: vec![o * 2],
+                    bytes: vec![0u8; (o * 2 * 4) as usize],
+                },
                 // int8
-                Blob { name: "w8", dtype: "U8", shape: vec![o, i], bytes: vec![0u8; int8] },
-                Blob { name: "w8.qs", dtype: "F32", shape: vec![o], bytes: vec![0u8; (o * 4) as usize] },
+                Blob {
+                    name: "w8",
+                    dtype: "U8",
+                    shape: vec![o, i],
+                    bytes: vec![0u8; int8],
+                },
+                Blob {
+                    name: "w8.qs",
+                    dtype: "F32",
+                    shape: vec![o],
+                    bytes: vec![0u8; (o * 4) as usize],
+                },
                 // full precision (no .qs)
-                Blob { name: "wf", dtype: "F32", shape: vec![o, i], bytes: vec![0u8; (o * i * 4) as usize] },
+                Blob {
+                    name: "wf",
+                    dtype: "F32",
+                    shape: vec![o, i],
+                    bytes: vec![0u8; (o * i * 4) as usize],
+                },
             ],
         )?;
         let st = SafeTensors::open(&dir)?;
@@ -232,7 +291,8 @@ mod tests {
     }
 
     #[test]
-    fn int2_and_int2_g64_have_identical_byte_counts_and_are_told_apart_by_scales() -> Result<(), Error> {
+    fn int2_and_int2_g64_have_identical_byte_counts_and_are_told_apart_by_scales(
+    ) -> Result<(), Error> {
         // The hazard this format introduces. At I=128 a grouped-2-bit tensor is
         // o*ceil(128/64)*16 = 32*o bytes and per-row int2 is o*ceil(128/4) =
         // 32*o bytes — the *same*. Byte count cannot discriminate, and reading a
@@ -243,16 +303,35 @@ mod tests {
         let (o, i) = (4i64, 128i64);
         let ng = (i + 63) / 64;
         let payload = (o * (i / 4)) as usize;
-        assert_eq!(payload, (o * ng * 16) as usize, "the collision this test exists for");
+        assert_eq!(
+            payload,
+            (o * ng * 16) as usize,
+            "the collision this test exists for"
+        );
         let dir = tmpdir("i2g");
         write_safetensors(
             &dir,
             &[
                 // per-row int2: exactly O scales
-                Blob { name: "wr", dtype: "U8", shape: vec![o, i / 4], bytes: vec![0u8; payload] },
-                Blob { name: "wr.qs", dtype: "F32", shape: vec![o], bytes: vec![0u8; (o * 4) as usize] },
+                Blob {
+                    name: "wr",
+                    dtype: "U8",
+                    shape: vec![o, i / 4],
+                    bytes: vec![0u8; payload],
+                },
+                Blob {
+                    name: "wr.qs",
+                    dtype: "F32",
+                    shape: vec![o],
+                    bytes: vec![0u8; (o * 4) as usize],
+                },
                 // int2-g64: 2 f32 per group per row, interleaved [scale, zero]
-                Blob { name: "wg", dtype: "U8", shape: vec![o, i / 4], bytes: vec![0u8; payload] },
+                Blob {
+                    name: "wg",
+                    dtype: "U8",
+                    shape: vec![o, i / 4],
+                    bytes: vec![0u8; payload],
+                },
                 Blob {
                     name: "wg.qs",
                     dtype: "F32",
@@ -263,7 +342,11 @@ mod tests {
         )?;
         let st = SafeTensors::open(&dir)?;
 
-        assert_eq!(QtInfo::detect(&st, "wr", o, i).fmt, QtFmt::Int2, "O scales => per-row");
+        assert_eq!(
+            QtInfo::detect(&st, "wr", o, i).fmt,
+            QtFmt::Int2,
+            "O scales => per-row"
+        );
         let g = QtInfo::detect(&st, "wg", o, i);
         assert_eq!(g.fmt, QtFmt::Int2G64, "2*O*ng scales => grouped affine");
         assert_eq!(g.gs, 64);
@@ -281,12 +364,21 @@ mod tests {
         let (o, i) = (3i64, 100i64);
         let ng = (i + 63) / 64; // 2
         let payload = (o * ng * 16) as usize;
-        assert_ne!(payload, (o * ((i + 3) / 4)) as usize, "ragged widths must not collide");
+        assert_ne!(
+            payload,
+            (o * ((i + 3) / 4)) as usize,
+            "ragged widths must not collide"
+        );
         let dir = tmpdir("i2g_ragged");
         write_safetensors(
             &dir,
             &[
-                Blob { name: "w", dtype: "U8", shape: vec![o, ng * 16], bytes: vec![0u8; payload] },
+                Blob {
+                    name: "w",
+                    dtype: "U8",
+                    shape: vec![o, ng * 16],
+                    bytes: vec![0u8; payload],
+                },
                 Blob {
                     name: "w.qs",
                     dtype: "F32",
@@ -319,14 +411,22 @@ mod tests {
         crate::pack::write_safetensors(
             &dir,
             &[
-                crate::pack::Blob::new("w4", "U8", vec![o, i / 2], w).with_compression(crate::Compression::Zstd),
+                crate::pack::Blob::new("w4", "U8", vec![o, i / 2], w)
+                    .with_compression(crate::Compression::Zstd),
                 crate::pack::Blob::new("w4.qs", "F32", vec![o], scales),
             ],
         )?;
         let st = SafeTensors::open(&dir)?;
-        assert!(st.nbytes("w4") < st.uncompressed_nbytes("w4"), "the payload must really be compressed");
+        assert!(
+            st.nbytes("w4") < st.uncompressed_nbytes("w4"),
+            "the payload must really be compressed"
+        );
         let info = QtInfo::detect(&st, "w4", o, i);
-        assert_eq!(info.fmt, QtFmt::Int4, "a compressed int4 weight is still an int4 weight");
+        assert_eq!(
+            info.fmt,
+            QtFmt::Int4,
+            "a compressed int4 weight is still an int4 weight"
+        );
         assert_eq!(info.scale_count, o);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -342,8 +442,18 @@ mod tests {
             &dir,
             &[
                 // 100 bytes matches none of int8 (256), int4 (128), int2 (64).
-                Blob { name: "w", dtype: "U8", shape: vec![100], bytes: vec![0u8; 100] },
-                Blob { name: "w.qs", dtype: "F32", shape: vec![o], bytes: vec![0u8; (o * 4) as usize] },
+                Blob {
+                    name: "w",
+                    dtype: "U8",
+                    shape: vec![100],
+                    bytes: vec![0u8; 100],
+                },
+                Blob {
+                    name: "w.qs",
+                    dtype: "F32",
+                    shape: vec![o],
+                    bytes: vec![0u8; (o * 4) as usize],
+                },
             ],
         )?;
         let st = SafeTensors::open(&dir)?;

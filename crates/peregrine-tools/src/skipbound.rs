@@ -82,7 +82,9 @@ impl Bounds {
     pub fn from_json(v: &serde_json::Value) -> Result<Bounds, Error> {
         let version = v.get("version").and_then(|n| n.as_u64());
         if version != Some(1) {
-            return Err(Error::Format(format!("bounds sidecar: unsupported version {version:?}")));
+            return Err(Error::Format(format!(
+                "bounds sidecar: unsupported version {version:?}"
+            )));
         }
         let rows = v
             .get("experts")
@@ -95,7 +97,9 @@ impl Bounds {
                 row.get("expert").and_then(|x| x.as_u64()),
                 row.get("c").and_then(|x| x.as_f64()),
             ) else {
-                return Err(Error::Format(format!("bounds sidecar: malformed row {i}: {row}")));
+                return Err(Error::Format(format!(
+                    "bounds sidecar: malformed row {i}: {row}"
+                )));
             };
             b.c.insert((l as usize, e as usize), c);
         }
@@ -126,18 +130,32 @@ fn frobenius(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<f64, Er
         // An f32 tensor: read it directly rather than pretending it is packed.
         let mut dense = vec![0f32; o * i];
         st.read_f32(name, &mut dense)?;
-        return Ok(dense.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>().sqrt());
+        return Ok(dense
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt());
     };
     let mut q = vec![0u8; o * row_bytes];
     st.read_raw(name, &mut q)?;
     let mut scale = vec![0f32; info.scale_count.max(0) as usize];
     st.read_f32(&format!("{name}.qs"), &mut scale)?;
-    let view = QtView { fmt: info.fmt, o, i, gs: info.gs as usize, q: &q, scale: &scale };
+    let view = QtView {
+        fmt: info.fmt,
+        o,
+        i,
+        gs: info.gs as usize,
+        q: &q,
+        scale: &scale,
+    };
     let mut row = vec![0f32; i];
     let mut acc = 0.0f64;
     for r in 0..o {
         view.dequant_row_into(r, &mut row);
-        acc += row.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
+        acc += row
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>();
     }
     Ok(acc.sqrt())
 }
@@ -155,8 +173,14 @@ pub fn compute_bounds(indir: &std::path::Path) -> Result<Bounds, Error> {
     for l in cfg.first_dense as usize..cfg.n_layers as usize {
         for e in 0..cfg.n_experts as usize {
             let p = |s: &str| format!("model.layers.{l}.mlp.experts.{e}.{s}");
-            let (g, u, d) = (p("gate_proj.weight"), p("up_proj.weight"), p("down_proj.weight"));
-            let have = [&g, &u, &d].iter().all(|n| st.tensors().iter().any(|t| &&t.name == n));
+            let (g, u, d) = (
+                p("gate_proj.weight"),
+                p("up_proj.weight"),
+                p("down_proj.weight"),
+            );
+            let have = [&g, &u, &d]
+                .iter()
+                .all(|n| st.tensors().iter().any(|t| &&t.name == n));
             if !have {
                 continue;
             }
@@ -167,7 +191,10 @@ pub fn compute_bounds(indir: &std::path::Path) -> Result<Bounds, Error> {
         }
     }
     if out.c.is_empty() {
-        return Err(Error::Format(format!("{}: no routed experts found", indir.display())));
+        return Err(Error::Format(format!(
+            "{}: no routed experts found",
+            indir.display()
+        )));
     }
     Ok(out)
 }
@@ -226,7 +253,13 @@ impl Tightness {
         );
         for (k, t) in THRESHOLDS.iter().enumerate() {
             let (b, g) = (self.fraction(k) * 100.0, self.fraction_gate_only(k) * 100.0);
-            s.push_str(&format!("{:>9.4}% {:>11.2}% {:>11.2}% {:>13.2}%\n", t * 100.0, b, g, b - g));
+            s.push_str(&format!(
+                "{:>9.4}% {:>11.2}% {:>11.2}% {:>13.2}%\n",
+                t * 100.0,
+                b,
+                g,
+                b - g
+            ));
         }
         if self.positions_unbounded > 0 {
             s.push_str(&format!(
@@ -302,7 +335,10 @@ pub fn measure(bounds: &Bounds, frames: &[Frame]) -> Tightness {
             .collect();
         let scored: Vec<f64> = pairs.iter().map(|p| p.0).collect();
         let gate_max = pairs.iter().map(|p| p.1).fold(0.0f64, f64::max);
-        let Some(&max) = scored.iter().max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)) else {
+        let Some(&max) = scored
+            .iter()
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        else {
             t.positions_unbounded += 1;
             continue;
         };
@@ -352,13 +388,18 @@ pub fn measure(bounds: &Bounds, frames: &[Frame]) -> Tightness {
 pub fn load_frames(path: &std::path::Path) -> Result<Vec<Frame>, Error> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Error::Format(format!("read trace {}: {e}", path.display())))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::Format(format!("parse trace {}: {e}", path.display())))?;
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::Format(format!("parse trace {}: {e}", path.display())))?;
     let arr = match v.get("frames").and_then(|f| f.as_array()) {
         Some(f) => f.clone(),
         None => match v.as_array() {
             Some(f) => f.clone(),
-            None => return Err(Error::Format(format!("trace {}: expected frames", path.display()))),
+            None => {
+                return Err(Error::Format(format!(
+                    "trace {}: expected frames",
+                    path.display()
+                )))
+            }
         },
     };
     let mut out = Vec::with_capacity(arr.len());
@@ -369,24 +410,43 @@ pub fn load_frames(path: &std::path::Path) -> Result<Vec<Frame>, Error> {
         if let Some(pos_layers) = f.as_array() {
             for (layer, ids) in pos_layers.iter().enumerate() {
                 let Some(ids) = ids.as_array() else { continue };
-                let ids: Vec<i32> = ids.iter().filter_map(|e| e.as_i64()).map(|e| e as i32).collect();
+                let ids: Vec<i32> = ids
+                    .iter()
+                    .filter_map(|e| e.as_i64())
+                    .map(|e| e as i32)
+                    .collect();
                 if !ids.is_empty() {
                     out.push((layer, ids, Vec::new()));
                 }
             }
             continue;
         }
-        let Some(layer) = f.get("layer").and_then(|l| l.as_u64()) else { continue };
-        let Some(experts) = f.get("experts").and_then(|e| e.as_array()) else { continue };
-        let ids: Vec<i32> = experts.iter().filter_map(|e| e.as_i64()).map(|e| e as i32).collect();
+        let Some(layer) = f.get("layer").and_then(|l| l.as_u64()) else {
+            continue;
+        };
+        let Some(experts) = f.get("experts").and_then(|e| e.as_array()) else {
+            continue;
+        };
+        let ids: Vec<i32> = experts
+            .iter()
+            .filter_map(|e| e.as_i64())
+            .map(|e| e as i32)
+            .collect();
         let weights: Vec<f32> = match f.get("weights").and_then(|w| w.as_array()) {
-            Some(w) => w.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect(),
+            Some(w) => w
+                .iter()
+                .filter_map(|x| x.as_f64())
+                .map(|x| x as f32)
+                .collect(),
             None => Vec::new(),
         };
         out.push((layer as usize, ids, weights));
     }
     if out.is_empty() {
-        return Err(Error::Format(format!("trace {}: no usable frames", path.display())));
+        return Err(Error::Format(format!(
+            "trace {}: no usable frames",
+            path.display()
+        )));
     }
     Ok(out)
 }
@@ -416,7 +476,10 @@ mod tests {
         if let Some(rows) = v.get_mut("experts").and_then(|e| e.as_array_mut()) {
             rows.push(serde_json::json!({ "layer": 1, "expert": "not-a-number", "c": 0.5 }));
         }
-        assert!(Bounds::from_json(&v).is_err(), "a malformed row must fail the load");
+        assert!(
+            Bounds::from_json(&v).is_err(),
+            "a malformed row must fail the load"
+        );
         // Version and emptiness are hard errors too.
         assert!(Bounds::from_json(&serde_json::json!({"version": 2, "experts": []})).is_err());
         assert!(Bounds::from_json(&serde_json::json!({"version": 1, "experts": []})).is_err());
@@ -446,7 +509,10 @@ mod tests {
             "layer = array index, empty layers skipped, no weights in this shape"
         );
         // The object form keeps working alongside it.
-        std::fs::write(&path, r#"{"frames":[{"layer":0,"experts":[7],"weights":[0.5]}]}"#)?;
+        std::fs::write(
+            &path,
+            r#"{"frames":[{"layer":0,"experts":[7],"weights":[0.5]}]}"#,
+        )?;
         let frames = load_frames(&path)?;
         assert_eq!(frames, vec![(0usize, vec![7], vec![0.5])]);
         std::fs::remove_dir_all(&dir)?;
@@ -473,10 +539,16 @@ mod tests {
         assert_eq!(n, corpus.len(), "one frame per forward");
 
         let frames = load_frames(&trace_path)?;
-        assert!(!frames.is_empty(), "the reader must parse its own producer's output");
+        assert!(
+            !frames.is_empty(),
+            "the reader must parse its own producer's output"
+        );
         let bounds = compute_bounds(&dir)?;
         let t = measure(&bounds, &frames);
-        assert!(t.routed > 0, "bounded routed experts must be examined, got {t:?}");
+        assert!(
+            t.routed > 0,
+            "bounded routed experts must be examined, got {t:?}"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -490,9 +562,21 @@ mod tests {
         let frames = vec![(0usize, vec![0, 1, 2, 3], vec![0.25, 0.25, 0.25, 0.25])];
         let t = measure(&b, &frames);
         assert_eq!(t.routed, 4);
-        assert_eq!(t.skippable, vec![0, 0, 0, 0], "identical bounds are never relatively small");
-        assert_eq!(t.skippable_gate_only, vec![0, 0, 0, 0], "and equal gates say nothing either");
-        assert!(t.verdict().contains("Do not touch the read path"), "{}", t.verdict());
+        assert_eq!(
+            t.skippable,
+            vec![0, 0, 0, 0],
+            "identical bounds are never relatively small"
+        );
+        assert_eq!(
+            t.skippable_gate_only,
+            vec![0, 0, 0, 0],
+            "and equal gates say nothing either"
+        );
+        assert!(
+            t.verdict().contains("Do not touch the read path"),
+            "{}",
+            t.verdict()
+        );
     }
 
     #[test]
@@ -504,7 +588,11 @@ mod tests {
         let t = measure(&b, &frames);
         assert_eq!(t.routed, 4);
         // thresholds: 0.01%, 0.1%, 1%, 5%
-        assert_eq!(t.skippable, vec![1, 1, 1, 2], "expert 3 everywhere; expert 2 only at 5%");
+        assert_eq!(
+            t.skippable,
+            vec![1, 1, 1, 2],
+            "expert 3 everywhere; expert 2 only at 5%"
+        );
         assert!((t.fraction(3) - 0.5).abs() < 1e-12);
         assert!(t.verdict().contains("worth pursuing"), "{}", t.verdict());
     }
@@ -519,7 +607,10 @@ mod tests {
         let heavy = measure(&b, &[(0usize, vec![0, 1], vec![1.0, 1.0])]);
         assert_eq!(heavy.skippable[3], 0, "equal gates, nothing skippable");
         let skewed = measure(&b, &[(0usize, vec![0, 1], vec![1.0, 1e-5])]);
-        assert_eq!(skewed.skippable[3], 1, "a negligible gate makes the same expert skippable");
+        assert_eq!(
+            skewed.skippable[3], 1,
+            "a negligible gate makes the same expert skippable"
+        );
     }
 
     #[test]
@@ -529,7 +620,10 @@ mod tests {
         let b = bounds_of(&[(0, 0, 1.0)]);
         // Expert 7 has no entry: it is excluded from the scored set entirely.
         let t = measure(&b, &[(0usize, vec![0, 7], vec![1.0, 1.0])]);
-        assert_eq!(t.routed, 1, "the unbounded expert is not counted as examined");
+        assert_eq!(
+            t.routed, 1,
+            "the unbounded expert is not counted as examined"
+        );
         assert_eq!(t.skippable[3], 0, "and certainly not counted as skippable");
         // A position where *nothing* is bounded is reported, not silently dropped.
         let t = measure(&b, &[(0usize, vec![7, 8], vec![1.0, 1.0])]);
@@ -543,7 +637,10 @@ mod tests {
         // truncation). Reading it as expert 0 would score a real expert against
         // a position that never routed it.
         let b = bounds_of(&[(0, 0, 1.0), (0, 1, 1e-9)]);
-        let t = measure(&b, &[(0usize, vec![0, 1, -1, -1], vec![1.0, 1.0, 0.0, 0.0])]);
+        let t = measure(
+            &b,
+            &[(0usize, vec![0, 1, -1, -1], vec![1.0, 1.0, 0.0, 0.0])],
+        );
         assert_eq!(t.routed, 2);
     }
 
@@ -579,11 +676,23 @@ mod tests {
             positions_unbounded: 0,
         };
         let v = t.verdict();
-        assert!(v.contains("adds nothing the gate weight does not already say"), "{v}");
-        assert!(v.contains("COLI_ROUTE_MIN_SHARE"), "it must name the knob that already does this");
-        assert!(!v.contains("worth pursuing"), "30% skippable must not read as a win when 29.5% was free");
+        assert!(
+            v.contains("adds nothing the gate weight does not already say"),
+            "{v}"
+        );
+        assert!(
+            v.contains("COLI_ROUTE_MIN_SHARE"),
+            "it must name the knob that already does this"
+        );
+        assert!(
+            !v.contains("worth pursuing"),
+            "30% skippable must not read as a win when 29.5% was free"
+        );
         // …and a bound that genuinely adds margin is still graded on its own.
-        let t = Tightness { skippable_gate_only: vec![0, 0, 0, 50], ..t };
+        let t = Tightness {
+            skippable_gate_only: vec![0, 0, 0, 50],
+            ..t
+        };
         assert!(t.verdict().contains("worth pursuing"), "{}", t.verdict());
     }
 
@@ -595,7 +704,10 @@ mod tests {
         let b = bounds_of(&[(3, 7, 2.5)]);
         let j = b.to_json();
         let s = serde_json::to_string(&j).map_err(|e| Error::Format(e.to_string()))?;
-        assert!(s.contains("||x||^2"), "the formula must travel with the numbers");
+        assert!(
+            s.contains("||x||^2"),
+            "the formula must travel with the numbers"
+        );
         assert!(s.contains("W_down"));
         assert!(s.contains("\"layer\":3"));
         assert!(s.contains("\"expert\":7"));
@@ -607,7 +719,9 @@ mod tests {
     /// otherwise — a test that wrote to a fixed path would race the suite.
     #[test]
     fn emit_fixture_for_manual_runs() -> Result<(), Error> {
-        let Ok(dir) = std::env::var("PEREGRINE_FIXTURE_DIR") else { return Ok(()) };
+        let Ok(dir) = std::env::var("PEREGRINE_FIXTURE_DIR") else {
+            return Ok(());
+        };
         peregrine_model::testkit::build_tiny_model(std::path::Path::new(&dir))?;
         Ok(())
     }
@@ -624,8 +738,15 @@ mod tests {
         let cfg = Cfg::load(&dir)?;
         let b = compute_bounds(&dir)?;
         let sparse = (cfg.n_layers - cfg.first_dense) as usize;
-        assert_eq!(b.c.len(), sparse * cfg.n_experts as usize, "one bound per routed expert");
-        assert!(b.c.values().all(|c| c.is_finite() && *c > 0.0), "a bound of zero would license a wrong skip");
+        assert_eq!(
+            b.c.len(),
+            sparse * cfg.n_experts as usize,
+            "one bound per routed expert"
+        );
+        assert!(
+            b.c.values().all(|c| c.is_finite() && *c > 0.0),
+            "a bound of zero would license a wrong skip"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

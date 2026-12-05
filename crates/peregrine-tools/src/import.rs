@@ -27,10 +27,10 @@
 
 use peregrine_core::config::Cfg;
 use peregrine_core::pack::{quant_i4, quant_i8};
-use peregrine_core::Dtype;
-use std::collections::{BTreeMap, BTreeSet};
 use peregrine_core::safetensors::SafeTensors;
+use peregrine_core::Dtype;
 use peregrine_core::{Context, Error};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::requant::ShardWriter;
@@ -109,19 +109,19 @@ pub fn classify(name: &str) -> Result<Family, Error> {
     }
     match name {
         // Both stems: hybrid (language_model) and classic dense.
-        "model.language_model.embed_tokens.weight" | "model.embed_tokens.weight" => Ok(Family::Int8Embed),
+        "model.language_model.embed_tokens.weight" | "model.embed_tokens.weight" => {
+            Ok(Family::Int8Embed)
+        }
         "model.language_model.norm.weight" | "model.norm.weight" => Ok(Family::Float),
         // Untied on this family (tie_word_embeddings false).
         "lm_head.weight" => Ok(Family::Int4),
         // The MTP head's own pieces outside its full-attn-shaped layer.
         "mtp.fc.weight" => Ok(Family::Int4),
-        "mtp.norm.weight" | "mtp.pre_fc_norm_embedding.weight" | "mtp.pre_fc_norm_hidden.weight" => {
-            Ok(Family::Float)
-        }
+        "mtp.norm.weight"
+        | "mtp.pre_fc_norm_embedding.weight"
+        | "mtp.pre_fc_norm_hidden.weight" => Ok(Family::Float),
         // DFlash2 / speculative decoding tensors (projection matrices → int4)
-        "fc.weight" |
-        "hidden_norm.weight" |
-        "norm.weight" => Ok(Family::Float),
+        "fc.weight" | "hidden_norm.weight" | "norm.weight" => Ok(Family::Float),
         // mask token embedding (if present)
         "mask_token_embed.weight" => Ok(Family::Int8Embed),
         _ => Err(Error::Format(format!(
@@ -278,7 +278,10 @@ fn qwen4_rename(name: &str) -> String {
 }
 
 fn qwen4_contract(cfg: &Cfg) -> Result<BTreeMap<String, (Qwen4Tensor, Vec<i64>)>, Error> {
-    let q = cfg.qwen4.as_ref().ok_or_else(|| Error::Format("qwen4_exp: missing validated Qwen4Cfg".into()))?;
+    let q = cfg
+        .qwen4
+        .as_ref()
+        .ok_or_else(|| Error::Format("qwen4_exp: missing validated Qwen4Cfg".into()))?;
     let mut tensors = BTreeMap::new();
     let mut add = |name: String, family, shape: Vec<i64>| {
         tensors.insert(name, (family, shape));
@@ -287,49 +290,104 @@ fn qwen4_contract(cfg: &Cfg) -> Result<BTreeMap<String, (Qwen4Tensor, Vec<i64>)>
     let int4 = Qwen4Tensor::Dense(Family::Int4);
     let d = cfg.hidden;
     let hc = q.hc_count * d;
-    add("model.embed_tokens.weight".into(), Qwen4Tensor::Dense(Family::Int8Embed), vec![cfg.vocab, d]);
+    add(
+        "model.embed_tokens.weight".into(),
+        Qwen4Tensor::Dense(Family::Int8Embed),
+        vec![cfg.vocab, d],
+    );
     add("lm_head.weight".into(), int4, vec![cfg.vocab, d]);
     for layer in 0..cfg.n_layers {
         let p = |s: &str| format!("model.layers.{layer}.{s}");
         add(p("mlp.gate.weight"), f32, vec![cfg.n_experts, d]);
         add(p("mlp.shared_expert_gate.weight"), f32, vec![1, d]);
-        add(p("mlp.experts.gate_up_proj"), Qwen4Tensor::GateUp, vec![cfg.n_experts, 2 * cfg.moe_inter, d]);
-        add(p("mlp.experts.down_proj"), Qwen4Tensor::Down, vec![cfg.n_experts, d, cfg.moe_inter]);
+        add(
+            p("mlp.experts.gate_up_proj"),
+            Qwen4Tensor::GateUp,
+            vec![cfg.n_experts, 2 * cfg.moe_inter, d],
+        );
+        add(
+            p("mlp.experts.down_proj"),
+            Qwen4Tensor::Down,
+            vec![cfg.n_experts, d, cfg.moe_inter],
+        );
         for proj in ["gate", "up", "down"] {
-            let shape = if proj == "down" { vec![d, cfg.dense_inter] } else { vec![cfg.dense_inter, d] };
-            add(p(&format!("mlp.shared_experts.{proj}_proj.weight")), int4, shape);
+            let shape = if proj == "down" {
+                vec![d, cfg.dense_inter]
+            } else {
+                vec![cfg.dense_inter, d]
+            };
+            add(
+                p(&format!("mlp.shared_experts.{proj}_proj.weight")),
+                int4,
+                shape,
+            );
         }
         if cfg.full_attn[layer as usize] {
-            let qsa = q.qsa.as_ref().ok_or_else(|| Error::Format("qwen4_exp: missing validated QSA config".into()))?;
+            let qsa = q
+                .qsa
+                .as_ref()
+                .ok_or_else(|| Error::Format("qwen4_exp: missing validated QSA config".into()))?;
             for (proj, rows, cols) in [
                 ("q", 2 * cfg.n_heads * cfg.head_dim, d),
                 ("k", cfg.n_kv_heads * cfg.head_dim, d),
                 ("v", cfg.n_kv_heads * cfg.head_dim, d),
                 ("o", d, cfg.n_heads * cfg.head_dim),
             ] {
-                add(p(&format!("self_attn.{proj}_proj.weight")), int4, vec![rows, cols]);
+                add(
+                    p(&format!("self_attn.{proj}_proj.weight")),
+                    int4,
+                    vec![rows, cols],
+                );
             }
             for norm in ["q_norm", "k_norm"] {
-                add(p(&format!("self_attn.{norm}.weight")), f32, vec![cfg.head_dim]);
+                add(
+                    p(&format!("self_attn.{norm}.weight")),
+                    f32,
+                    vec![cfg.head_dim],
+                );
             }
-            add(p("self_attn.indexer.index_qk_proj.weight"), f32, vec![(qsa.n_heads + 1) * qsa.head_dim, d]);
+            add(
+                p("self_attn.indexer.index_qk_proj.weight"),
+                f32,
+                vec![(qsa.n_heads + 1) * qsa.head_dim, d],
+            );
             for norm in ["q_layernorm", "k_layernorm"] {
-                add(p(&format!("self_attn.indexer.{norm}.weight")), f32, vec![qsa.head_dim]);
+                add(
+                    p(&format!("self_attn.indexer.{norm}.weight")),
+                    f32,
+                    vec![qsa.head_dim],
+                );
             }
         } else {
             let k = cfg.lin_k_heads * cfg.lin_k_dim;
             let v = cfg.lin_v_heads * cfg.lin_v_dim;
-            add(p("linear_attn.in_proj_qkv.weight"), int4, vec![2 * k + v, d]);
+            add(
+                p("linear_attn.in_proj_qkv.weight"),
+                int4,
+                vec![2 * k + v, d],
+            );
             add(p("linear_attn.out_proj.weight"), int4, vec![d, v]);
             add(p("linear_attn.in_proj_z.weight"), f32, vec![v, d]);
             for proj in ["a", "b"] {
-                add(p(&format!("linear_attn.in_proj_{proj}.weight")), f32, vec![cfg.lin_v_heads, d]);
+                add(
+                    p(&format!("linear_attn.in_proj_{proj}.weight")),
+                    f32,
+                    vec![cfg.lin_v_heads, d],
+                );
             }
             for vector in ["A_log", "dt_bias"] {
-                add(p(&format!("linear_attn.{vector}")), f32, vec![cfg.lin_v_heads]);
+                add(
+                    p(&format!("linear_attn.{vector}")),
+                    f32,
+                    vec![cfg.lin_v_heads],
+                );
             }
             add(p("linear_attn.norm.weight"), f32, vec![cfg.lin_v_dim]);
-            add(p("linear_attn.conv1d.weight"), f32, vec![2 * k + v, 1, cfg.lin_conv_k]);
+            add(
+                p("linear_attn.conv1d.weight"),
+                f32,
+                vec![2 * k + v, 1, cfg.lin_conv_k],
+            );
         }
         if q.ple_layer_ids.contains(&(layer + 1)) {
             add(p("ple.key_proj.weight"), f32, vec![hc, q.ple_embed_dim]);
@@ -337,21 +395,37 @@ fn qwen4_contract(cfg: &Cfg) -> Result<BTreeMap<String, (Qwen4Tensor, Vec<i64>)>
             for norm in ["norm_key", "norm_query", "norm_conv"] {
                 add(p(&format!("ple.{norm}.weight")), f32, vec![hc]);
             }
-            add(p("ple.conv1d.weight"), f32, vec![hc, 1, q.ple_conv_kernel_size]);
+            add(
+                p("ple.conv1d.weight"),
+                f32,
+                vec![hc, 1, q.ple_conv_kernel_size],
+            );
         }
     }
     let mut residuals = vec!["model.hyper_connection_mixer".to_string()];
     for layer in 0..cfg.n_layers {
         for site in ["attn", "mlp"] {
             let prefix = format!("model.layers.{layer}.{site}_hyper_connection");
-            add(format!("{prefix}.block_inject_weight.weight"), f32, vec![q.hc_count, hc]);
+            add(
+                format!("{prefix}.block_inject_weight.weight"),
+                f32,
+                vec![q.hc_count, hc],
+            );
             residuals.push(prefix);
         }
     }
     for prefix in residuals {
         add(format!("{prefix}.hc_norm.weight"), f32, vec![hc]);
-        add(format!("{prefix}.input_mix_weight_down.weight"), f32, vec![q.hc_lowrank, hc]);
-        add(format!("{prefix}.input_mix_weight_up.weight"), f32, vec![hc, q.hc_lowrank]);
+        add(
+            format!("{prefix}.input_mix_weight_down.weight"),
+            f32,
+            vec![q.hc_lowrank, hc],
+        );
+        add(
+            format!("{prefix}.input_mix_weight_up.weight"),
+            f32,
+            vec![hc, q.hc_lowrank],
+        );
     }
     Ok(tensors)
 }
@@ -365,7 +439,10 @@ struct Qwen4Ple {
 }
 
 fn qwen4_ple_geometry(cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> {
-    let q = cfg.qwen4.as_ref().ok_or_else(|| Error::Format("qwen4_exp: missing PLE config".into()))?;
+    let q = cfg
+        .qwen4
+        .as_ref()
+        .ok_or_else(|| Error::Format("qwen4_exp: missing PLE config".into()))?;
     let heads = (q.ngram_size - 1) * q.heads_per_ngram;
     let mut prime = q.ngram_vocab_size_base - 1;
     let mut plans = Vec::new();
@@ -376,22 +453,30 @@ fn qwen4_ple_geometry(cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> {
         let mut total = 0i64;
         for _ in 0..heads {
             loop {
-                prime = prime.checked_add(1).ok_or_else(|| Error::Format("qwen4_exp: prime overflow".into()))?;
+                prime = prime
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Format("qwen4_exp: prime overflow".into()))?;
                 let mut divisor = 2;
                 while divisor <= prime / divisor && prime % divisor != 0 {
                     divisor += if divisor == 2 { 1 } else { 2 };
                 }
-                if divisor > prime / divisor { break; }
+                if divisor > prime / divisor {
+                    break;
+                }
             }
             offsets.push(total);
             sizes.push(prime);
-            total = total.checked_add(prime).ok_or_else(|| Error::Format("qwen4_exp: PLE rows overflow".into()))?;
+            total = total
+                .checked_add(prime)
+                .ok_or_else(|| Error::Format("qwen4_exp: PLE rows overflow".into()))?;
         }
-        let rows = total.checked_add(q.ngram_vocab_divisor - 1)
+        let rows = total
+            .checked_add(q.ngram_vocab_divisor - 1)
             .map(|v| v / q.ngram_vocab_divisor * q.ngram_vocab_divisor)
             .ok_or_else(|| Error::Format("qwen4_exp: padded PLE rows overflow".into()))?;
         let cols = q.ple_embed_dim / heads;
-        rows.checked_mul(cols).and_then(|v| v.checked_mul(4))
+        rows.checked_mul(cols)
+            .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| Error::Format("qwen4_exp: PLE byte size overflow".into()))?;
         let shard_rows = (rows + q.split_ngram_parts - 1) / q.split_ngram_parts;
         if (rows + shard_rows - 1) / shard_rows != q.split_ngram_parts {
@@ -399,19 +484,31 @@ fn qwen4_ple_geometry(cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> {
         }
         let bound = (i64::MAX / cfg.vocab / 2).max(1) as u64;
         let seed = (q.seed as u64).wrapping_add(10007u64.wrapping_mul(index as u64));
-        let multipliers = (0..q.ngram_size).map(|i| {
-            let mut value = seed.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(i as u64 + 1));
-            value = value.wrapping_add(0x9e3779b97f4a7c15);
-            value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-            value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
-            (2 * ((value ^ (value >> 31)) % bound) + 1) as i64
-        }).collect();
+        let multipliers = (0..q.ngram_size)
+            .map(|i| {
+                let mut value = seed.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(i as u64 + 1));
+                value = value.wrapping_add(0x9e3779b97f4a7c15);
+                value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+                (2 * ((value ^ (value >> 31)) % bound) + 1) as i64
+            })
+            .collect();
         plans.push(Qwen4Ple {
-            shards: (0..q.split_ngram_parts).map(|i| (format!("{prefix}.ngram_embedding.shard_{i}.weight"), shard_rows.min(rows - i * shard_rows))).collect(),
-            rows, cols,
-            buffers: vec![(format!("{prefix}.layer_multipliers"), multipliers),
+            shards: (0..q.split_ngram_parts)
+                .map(|i| {
+                    (
+                        format!("{prefix}.ngram_embedding.shard_{i}.weight"),
+                        shard_rows.min(rows - i * shard_rows),
+                    )
+                })
+                .collect(),
+            rows,
+            cols,
+            buffers: vec![
+                (format!("{prefix}.layer_multipliers"), multipliers),
                 (format!("{prefix}.ngram_heads_vocab_sizes"), sizes),
-                (format!("{prefix}.ngram_heads_offsets"), offsets)],
+                (format!("{prefix}.ngram_heads_offsets"), offsets),
+            ],
             prefix,
         });
     }
@@ -419,25 +516,48 @@ fn qwen4_ple_geometry(cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> {
 }
 
 fn qwen4_skip_mtp(name: &str) -> bool {
-    if matches!(name, "mtp.fc_embedding.weight" | "mtp.fc_hidden.weight"
-        | "mtp.pre_fc_norm_embedding.weight" | "mtp.pre_fc_norm_hidden.weight"
-        | "mtp.hyper_connection_mixer.hc_norm.weight"
-        | "mtp.hyper_connection_mixer.input_mix_weight_down.weight"
-        | "mtp.hyper_connection_mixer.input_mix_weight_up.weight") {
+    if matches!(
+        name,
+        "mtp.fc_embedding.weight"
+            | "mtp.fc_hidden.weight"
+            | "mtp.pre_fc_norm_embedding.weight"
+            | "mtp.pre_fc_norm_hidden.weight"
+            | "mtp.hyper_connection_mixer.hc_norm.weight"
+            | "mtp.hyper_connection_mixer.input_mix_weight_down.weight"
+            | "mtp.hyper_connection_mixer.input_mix_weight_up.weight"
+    ) {
         return true;
     }
-    let Some(suffix) = name.strip_prefix("mtp.layers.0.") else { return false; };
-    matches!(suffix,
-        "attn_hyper_connection.block_inject_weight.weight" | "attn_hyper_connection.hc_norm.weight"
-        | "attn_hyper_connection.input_mix_weight_down.weight" | "attn_hyper_connection.input_mix_weight_up.weight"
-        | "mlp_hyper_connection.block_inject_weight.weight" | "mlp_hyper_connection.hc_norm.weight"
-        | "mlp_hyper_connection.input_mix_weight_down.weight" | "mlp_hyper_connection.input_mix_weight_up.weight"
-        | "mlp.experts.down_proj" | "mlp.experts.gate_up_proj" | "mlp.gate.weight"
-        | "mlp.shared_expert.down_proj.weight" | "mlp.shared_expert.gate_proj.weight"
-        | "mlp.shared_expert.up_proj.weight" | "mlp.shared_expert_gate.weight"
-        | "self_attn.indexer.index_qk_proj.weight" | "self_attn.indexer.k_layernorm.weight"
-        | "self_attn.indexer.q_layernorm.weight" | "self_attn.k_norm.weight" | "self_attn.q_norm.weight"
-        | "self_attn.k_proj.weight" | "self_attn.q_proj.weight" | "self_attn.v_proj.weight" | "self_attn.o_proj.weight")
+    let Some(suffix) = name.strip_prefix("mtp.layers.0.") else {
+        return false;
+    };
+    matches!(
+        suffix,
+        "attn_hyper_connection.block_inject_weight.weight"
+            | "attn_hyper_connection.hc_norm.weight"
+            | "attn_hyper_connection.input_mix_weight_down.weight"
+            | "attn_hyper_connection.input_mix_weight_up.weight"
+            | "mlp_hyper_connection.block_inject_weight.weight"
+            | "mlp_hyper_connection.hc_norm.weight"
+            | "mlp_hyper_connection.input_mix_weight_down.weight"
+            | "mlp_hyper_connection.input_mix_weight_up.weight"
+            | "mlp.experts.down_proj"
+            | "mlp.experts.gate_up_proj"
+            | "mlp.gate.weight"
+            | "mlp.shared_expert.down_proj.weight"
+            | "mlp.shared_expert.gate_proj.weight"
+            | "mlp.shared_expert.up_proj.weight"
+            | "mlp.shared_expert_gate.weight"
+            | "self_attn.indexer.index_qk_proj.weight"
+            | "self_attn.indexer.k_layernorm.weight"
+            | "self_attn.indexer.q_layernorm.weight"
+            | "self_attn.k_norm.weight"
+            | "self_attn.q_norm.weight"
+            | "self_attn.k_proj.weight"
+            | "self_attn.q_proj.weight"
+            | "self_attn.v_proj.weight"
+            | "self_attn.o_proj.weight"
+    )
 }
 
 fn qwen4_preflight(st: &SafeTensors, cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> {
@@ -446,7 +566,13 @@ fn qwen4_preflight(st: &SafeTensors, cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> 
     let mut buffers = BTreeMap::new();
     for plan in &plans {
         for (name, rows) in &plan.shards {
-            expected.insert(name.clone(), (Qwen4Tensor::Dense(Family::Int8Embed), vec![*rows, plan.cols]));
+            expected.insert(
+                name.clone(),
+                (
+                    Qwen4Tensor::Dense(Family::Int8Embed),
+                    vec![*rows, plan.cols],
+                ),
+            );
         }
         for (name, values) in &plan.buffers {
             buffers.insert(name.clone(), values);
@@ -457,20 +583,32 @@ fn qwen4_preflight(st: &SafeTensors, cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> 
         if t.name.starts_with("model.visual.") {
             continue;
         }
-        if qwen4_skip_mtp(&t.name) { continue; }
+        if qwen4_skip_mtp(&t.name) {
+            continue;
+        }
         let name = qwen4_rename(&t.name);
         if !seen.insert(name.clone()) {
-            return Err(Error::Format(format!("qwen4_exp: rename collision for '{name}'")));
+            return Err(Error::Format(format!(
+                "qwen4_exp: rename collision for '{name}'"
+            )));
         }
         if let Some(values) = buffers.get(&name) {
-            if t.dtype != Dtype::I64 || t.shape != [values.len() as i64]
-                || t.compression != peregrine_core::compress::Compression::None || t.layout.is_some() {
-                return Err(Error::Format(format!("qwen4_exp: '{name}' requires native uncompressed I64 shape [{}]", values.len())));
+            if t.dtype != Dtype::I64
+                || t.shape != [values.len() as i64]
+                || t.compression != peregrine_core::compress::Compression::None
+                || t.layout.is_some()
+            {
+                return Err(Error::Format(format!(
+                    "qwen4_exp: '{name}' requires native uncompressed I64 shape [{}]",
+                    values.len()
+                )));
             }
             let mut actual = vec![0; values.len()];
             st.read_i64(&t.name, &mut actual)?;
             if actual != **values {
-                return Err(Error::Format(format!("qwen4_exp: '{name}' buffer mismatch: expected {values:?}, got {actual:?}")));
+                return Err(Error::Format(format!(
+                    "qwen4_exp: '{name}' buffer mismatch: expected {values:?}, got {actual:?}"
+                )));
             }
             continue;
         }
@@ -478,97 +616,181 @@ fn qwen4_preflight(st: &SafeTensors, cfg: &Cfg) -> Result<Vec<Qwen4Ple>, Error> 
             "'{}': not in the qwen4_exp import foundation contract; unknown tensors, MTP and ngram layouts are not skipped", t.name
         )))?;
         if &t.shape != shape {
-            return Err(Error::Format(format!("'{}': qwen4_exp expected shape {shape:?}, got {:?}", t.name, t.shape)));
+            return Err(Error::Format(format!(
+                "'{}': qwen4_exp expected shape {shape:?}, got {:?}",
+                t.name, t.shape
+            )));
         }
         if !matches!(t.dtype, Dtype::Bf16 | Dtype::F16 | Dtype::F32)
-            || t.compression != peregrine_core::compress::Compression::None || t.layout.is_some()
+            || t.compression != peregrine_core::compress::Compression::None
+            || t.layout.is_some()
         {
             return Err(Error::Format(format!("'{}': qwen4_exp requires uncompressed, native-layout BF16/F16/F32; packed and FP8 sources are unsupported", t.name)));
         }
     }
     for name in expected.keys() {
         if !seen.contains(name) {
-            return Err(Error::Format(format!("qwen4_exp: missing required tensor '{name}'; refusing incomplete conversion")));
+            return Err(Error::Format(format!(
+                "qwen4_exp: missing required tensor '{name}'; refusing incomplete conversion"
+            )));
         }
     }
-    let sources: BTreeMap<_, _> = st.tensors().iter().map(|t| (qwen4_rename(&t.name), t.name.clone())).collect();
+    let sources: BTreeMap<_, _> = st
+        .tensors()
+        .iter()
+        .map(|t| (qwen4_rename(&t.name), t.name.clone()))
+        .collect();
     for plan in &mut plans {
         for (name, _) in &mut plan.shards {
-            *name = sources.get(name).ok_or_else(|| Error::Format(format!("missing PLE shard {name}")))?.clone();
+            *name = sources
+                .get(name)
+                .ok_or_else(|| Error::Format(format!("missing PLE shard {name}")))?
+                .clone();
         }
     }
     Ok(plans)
 }
 
-fn qwen4_write_ple(st: &SafeTensors, plan: &Qwen4Ple, outdir: &Path, rep: &mut ImportReport) -> Result<(), Error> {
-    use crate::stwrite::{PieceMeta, write_streaming};
+fn qwen4_write_ple(
+    st: &SafeTensors,
+    plan: &Qwen4Ple,
+    outdir: &Path,
+    rep: &mut ImportReport,
+) -> Result<(), Error> {
+    use crate::stwrite::{write_streaming, PieceMeta};
     use std::io::{Seek, SeekFrom, Write};
     let name = format!("{}.ngram_embedding.weight", plan.prefix);
     let path = outdir.join(format!("model-ple-{}.safetensors", plan.prefix));
     let spool_path = path.with_extension("scales.part");
-    let mut spool = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&spool_path)?;
+    let mut spool = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&spool_path)?;
     std::fs::remove_file(&spool_path)?;
     let pieces = [
-        PieceMeta { name: name.clone(), dtype: "U8".into(), shape: vec![plan.rows, plan.cols], nbytes: (plan.rows * plan.cols) as u64, extra: vec![] },
-        PieceMeta { name: format!("{name}.qs"), dtype: "F32".into(), shape: vec![plan.rows], nbytes: plan.rows as u64 * 4, extra: vec![] },
+        PieceMeta {
+            name: name.clone(),
+            dtype: "U8".into(),
+            shape: vec![plan.rows, plan.cols],
+            nbytes: (plan.rows * plan.cols) as u64,
+            extra: vec![],
+        },
+        PieceMeta {
+            name: format!("{name}.qs"),
+            dtype: "F32".into(),
+            shape: vec![plan.rows],
+            nbytes: plan.rows as u64 * 4,
+            extra: vec![],
+        },
     ];
-    let result = write_streaming(&path, &[("peregrine.import.contract".into(), "qwen4-exp-ple-v1".into())], &pieces, |piece, output| {
-        if piece == 1 {
-            spool.seek(SeekFrom::Start(0))?;
-            std::io::copy(&mut spool, output)?;
-            return Ok(());
-        }
-        let chunk_rows = (262144 / plan.cols).max(1);
-        let mut dense = vec![0f32; (chunk_rows * plan.cols) as usize];
-        for (source, rows) in &plan.shards {
-            let mut row = 0;
-            while row < *rows {
-                let count = chunk_rows.min(rows - row);
-                let values = &mut dense[..(count * plan.cols) as usize];
-                st.read_slice_f32(source, row * plan.cols, count * plan.cols, values)?;
-                if values.iter().any(|v| !v.is_finite()) {
-                    return Err(Error::Format(format!("qwen4_exp: '{source}' non-finite PLE tensor")));
+    let result = write_streaming(
+        &path,
+        &[(
+            "peregrine.import.contract".into(),
+            "qwen4-exp-ple-v1".into(),
+        )],
+        &pieces,
+        |piece, output| {
+            if piece == 1 {
+                spool.seek(SeekFrom::Start(0))?;
+                std::io::copy(&mut spool, output)?;
+                return Ok(());
+            }
+            let chunk_rows = (262144 / plan.cols).max(1);
+            let mut dense = vec![0f32; (chunk_rows * plan.cols) as usize];
+            for (source, rows) in &plan.shards {
+                let mut row = 0;
+                while row < *rows {
+                    let count = chunk_rows.min(rows - row);
+                    let values = &mut dense[..(count * plan.cols) as usize];
+                    st.read_slice_f32(source, row * plan.cols, count * plan.cols, values)?;
+                    if values.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::Format(format!(
+                            "qwen4_exp: '{source}' non-finite PLE tensor"
+                        )));
+                    }
+                    let (packed, scales) = quant_i8(values, count as usize, plan.cols as usize);
+                    output.write_all(&packed)?;
+                    let bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    spool.write_all(&bytes)?;
+                    row += count;
                 }
-                let (packed, scales) = quant_i8(values, count as usize, plan.cols as usize);
-                output.write_all(&packed)?;
-                let bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                spool.write_all(&bytes)?;
-                row += count;
+            }
+            Ok(())
+        },
+    );
+    // A failed quantize leaves a half-written shard: delete it (a leftover
+    // `.part` would be re-opened as a valid shard by the next load) and then
+    // propagate the error. The delete's own failure is reported, not dropped.
+    if let Err(e) = result {
+        let part = path.with_extension("safetensors.part");
+        match std::fs::remove_file(&part) {
+            Ok(()) => {}
+            Err(io) if io.kind() == std::io::ErrorKind::NotFound => {}
+            Err(io) => {
+                peregrine_core::note_advisory_err(&format!("remove {}", part.display()), &io)
             }
         }
-        Ok(())
-    });
-    if result.is_err() { let _ = std::fs::remove_file(path.with_extension("safetensors.part")); }
-    result?;
+        return Err(e);
+    }
     rep.imported_int8 += 1;
     rep.bytes_out += pieces.iter().map(|p| p.nbytes).sum::<u64>();
     Ok(())
 }
 
 fn qwen4_write_experts(
-    st: &SafeTensors, name: &str, out_name: &str, cfg: &Cfg,
-    writer: &mut ShardWriter, rep: &mut ImportReport,
+    st: &SafeTensors,
+    name: &str,
+    out_name: &str,
+    cfg: &Cfg,
+    writer: &mut ShardWriter,
+    rep: &mut ImportReport,
 ) -> Result<(), Error> {
     let gate_up = out_name.ends_with(".gate_up_proj");
-    let suffix = if gate_up { ".gate_up_proj" } else { ".down_proj" };
-    let prefix = out_name.strip_suffix(suffix).ok_or_else(|| Error::Format(format!("qwen4_exp: invalid fused expert '{name}'")))?;
-    let (rows, cols) = if gate_up { (cfg.moe_inter, cfg.hidden) } else { (cfg.hidden, cfg.moe_inter) };
-    let count = rows.checked_mul(cols).ok_or_else(|| Error::Format(format!("'{name}': expert size overflow")))?;
-    let mut dense = vec![0f32; usize::try_from(count).map_err(|_| Error::Format(format!("'{name}': expert too large")))?];
+    let suffix = if gate_up {
+        ".gate_up_proj"
+    } else {
+        ".down_proj"
+    };
+    let prefix = out_name
+        .strip_suffix(suffix)
+        .ok_or_else(|| Error::Format(format!("qwen4_exp: invalid fused expert '{name}'")))?;
+    let (rows, cols) = if gate_up {
+        (cfg.moe_inter, cfg.hidden)
+    } else {
+        (cfg.hidden, cfg.moe_inter)
+    };
+    let count = rows
+        .checked_mul(cols)
+        .ok_or_else(|| Error::Format(format!("'{name}': expert size overflow")))?;
+    let mut dense = vec![
+        0f32;
+        usize::try_from(count).map_err(|e| Error::Format(format!(
+            "'{name}': expert too large ({e})"
+        )))?
+    ];
     let projections: &[&str] = if gate_up { &["gate", "up"] } else { &["down"] };
     for expert in 0..cfg.n_experts {
         for (part, projection) in projections.iter().enumerate() {
             let offset = (expert * projections.len() as i64 + part as i64) * count;
             st.read_slice_f32(name, offset, count, &mut dense)?;
             if dense.iter().any(|v| !v.is_finite()) {
-                return Err(Error::Format(format!("'{name}': non-finite expert {expert} {projection}")));
+                return Err(Error::Format(format!(
+                    "'{name}': non-finite expert {expert} {projection}"
+                )));
             }
             let (packed, scales) = quant_i4(&dense, rows as usize, cols as usize);
             let output = format!("{prefix}.{expert}.{projection}_proj.weight");
             rep.imported_int4 += 1;
             rep.bytes_out += (packed.len() + scales.len() * 4) as u64;
             writer.push(&output, "U8", vec![rows, (cols + 1) / 2], packed)?;
-            writer.push(&format!("{output}.qs"), "F32", vec![rows], scales.iter().flat_map(|v| v.to_le_bytes()).collect())?;
+            writer.push(
+                &format!("{output}.qs"),
+                "F32",
+                vec![rows],
+                scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            )?;
         }
     }
     Ok(())
@@ -601,7 +823,9 @@ fn read_dense_dequant(st: &SafeTensors, name: &str, shape: &[i64]) -> Result<Vec
         }
     };
     let (&[so, si], true) = (st_shape.as_slice(), st_shape.len() == 2) else {
-        return Err(Error::Format(format!("'{scale_name}': expected a 2-D block-scale tensor, got {st_shape:?}")));
+        return Err(Error::Format(format!(
+            "'{scale_name}': expected a 2-D block-scale tensor, got {st_shape:?}"
+        )));
     };
     let (so, si) = (so.max(1) as usize, si.max(1) as usize);
     let (br, bc) = (o.div_ceil(so), i.div_ceil(si));
@@ -640,41 +864,75 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
     // The contract is keyed on the checkpoint's own declaration, same rule as
     // `Cfg::from_json`: a glm5_next checkpoint takes the GLM-5.3 table (stem
     // rename + FP8 block dequant), everything else the Track C REV 2 table.
-    let cfg_bytes = std::fs::read(indir.join("config.json"))
-        .ctx(|| format!("{}: config.json (the import contract is keyed on model_type)", indir.display()))?;
+    let cfg_bytes = std::fs::read(indir.join("config.json")).ctx(|| {
+        format!(
+            "{}: config.json (the import contract is keyed on model_type)",
+            indir.display()
+        )
+    })?;
     let cfg_root: serde_json::Value = serde_json::from_slice(&cfg_bytes)?;
     let glm5next = cfg_root
         .get("model_type")
         .and_then(|v| v.as_str())
         .is_some_and(|t| t.starts_with("glm5_next"));
-    let qwen4 = if matches!(cfg_root.get("model_type").and_then(|v| v.as_str()), Some("qwen4_exp" | "qwen4_exp_text")) {
+    let qwen4 = if matches!(
+        cfg_root.get("model_type").and_then(|v| v.as_str()),
+        Some("qwen4_exp" | "qwen4_exp_text")
+    ) {
         Some(Cfg::from_json(&cfg_root)?)
     } else {
         None
     };
-    let st = SafeTensors::open(indir).ctx(|| if qwen4.is_some() {
-        "qwen4_exp source: requires native BF16/F16/F32 weights and I64 PLE buffers".into()
-    } else {
-        format!("open {}", indir.display())
+    let st = SafeTensors::open(indir).ctx(|| {
+        if qwen4.is_some() {
+            "qwen4_exp source: requires native BF16/F16/F32 weights and I64 PLE buffers".into()
+        } else {
+            format!("open {}", indir.display())
+        }
     })?;
-    let ple = qwen4.as_ref().map(|cfg| qwen4_preflight(&st, cfg)).transpose()?.unwrap_or_default();
+    let ple = qwen4
+        .as_ref()
+        .map(|cfg| qwen4_preflight(&st, cfg))
+        .transpose()?
+        .unwrap_or(Vec::new());
     if qwen4.is_some() && outdir.exists() && std::fs::read_dir(outdir)?.next().is_some() {
-        return Err(Error::Format("qwen4_exp: output directory must be empty".into()));
+        return Err(Error::Format(
+            "qwen4_exp: output directory must be empty".into(),
+        ));
     }
     std::fs::create_dir_all(outdir).ctx(|| format!("create {}", outdir.display()))?;
-    let contract = if qwen4.is_some() { "qwen4-exp-foundation" } else if glm5next { "glm5-next" } else { "track-c-rev2" };
-    let skipped_mtp: Vec<_> = st.tensors().iter().filter(|t| qwen4.is_some() && qwen4_skip_mtp(&t.name)).map(|t| t.name.clone()).collect();
+    let contract = if qwen4.is_some() {
+        "qwen4-exp-foundation"
+    } else if glm5next {
+        "glm5-next"
+    } else {
+        "track-c-rev2"
+    };
+    let skipped_mtp: Vec<_> = st
+        .tensors()
+        .iter()
+        .filter(|t| qwen4.is_some() && qwen4_skip_mtp(&t.name))
+        .map(|t| t.name.clone())
+        .collect();
     let mut w = ShardWriter::new(outdir, "model", shard_bytes).with_metadata(vec![
         ("peregrine.import.tool".into(), "peregrine-import-hf".into()),
         ("peregrine.import.contract".into(), contract.into()),
-        ("peregrine.import.source".into(), indir.display().to_string()),
-        ("peregrine.import.skipped_mtp".into(), serde_json::to_string(&skipped_mtp)?),
+        (
+            "peregrine.import.source".into(),
+            indir.display().to_string(),
+        ),
+        (
+            "peregrine.import.skipped_mtp".into(),
+            serde_json::to_string(&skipped_mtp)?,
+        ),
     ]);
     let mut rep = ImportReport::default();
     let mut ple_sources = BTreeSet::new();
     for plan in &ple {
         qwen4_write_ple(&st, plan, outdir, &mut rep)?;
-        for (name, _) in &plan.shards { ple_sources.insert(name.clone()); }
+        for (name, _) in &plan.shards {
+            ple_sources.insert(name.clone());
+        }
         for (name, values) in &plan.buffers {
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
             rep.bytes_out += bytes.len() as u64;
@@ -682,11 +940,17 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
             w.push(name, "I64", vec![values.len() as i64], bytes)?;
         }
     }
-    let ple_buffers: BTreeSet<_> = ple.iter().flat_map(|p| p.buffers.iter().map(|(name, _)| name.clone())).collect();
+    let ple_buffers: BTreeSet<_> = ple
+        .iter()
+        .flat_map(|p| p.buffers.iter().map(|(name, _)| name.clone()))
+        .collect();
     let qwen4_tensors = qwen4.as_ref().map(qwen4_contract).transpose()?;
 
-    let meta: Vec<(String, Vec<i64>)> =
-        st.tensors().iter().map(|t| (t.name.clone(), t.shape.clone())).collect();
+    let meta: Vec<(String, Vec<i64>)> = st
+        .tensors()
+        .iter()
+        .map(|t| (t.name.clone(), t.shape.clone()))
+        .collect();
     for (name, shape) in &meta {
         rep.tensors_total += 1;
         rep.bytes_in += st.uncompressed_nbytes(name).unwrap_or(0).max(0) as u64;
@@ -701,8 +965,12 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
                 continue;
             }
             let out_name = qwen4_rename(name);
-            if ple_sources.contains(name) || ple_buffers.contains(&out_name) { continue; }
-            let (kind, _) = contract.get(&out_name).ok_or_else(|| Error::Format(format!("qwen4_exp: unplanned tensor '{name}'")))?;
+            if ple_sources.contains(name) || ple_buffers.contains(&out_name) {
+                continue;
+            }
+            let (kind, _) = contract
+                .get(&out_name)
+                .ok_or_else(|| Error::Format(format!("qwen4_exp: unplanned tensor '{name}'")))?;
             match kind {
                 Qwen4Tensor::Dense(family) => (*family, out_name),
                 Qwen4Tensor::GateUp | Qwen4Tensor::Down => {
@@ -735,7 +1003,9 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
         // exactly, and `read_dense_dequant` folds FP8 block scales back in.
         let dense = read_dense_dequant(&st, name, shape)?;
         if qwen4.is_some() && dense.iter().any(|v| !v.is_finite()) {
-            return Err(Error::Format(format!("'{name}': qwen4_exp non-finite tensor")));
+            return Err(Error::Format(format!(
+                "'{name}': qwen4_exp non-finite tensor"
+            )));
         }
         match family {
             Family::Int4 | Family::Int8Embed => {
@@ -757,7 +1027,12 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
                 rep.bytes_out += (q.len() + s.len() * 4) as u64;
                 w.push(&out_name, "U8", vec![o as i64, out_cols], q)?;
                 let s_bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-                w.push(&format!("{out_name}.qs"), "F32", vec![s.len() as i64], s_bytes)?;
+                w.push(
+                    &format!("{out_name}.qs"),
+                    "F32",
+                    vec![s.len() as i64],
+                    s_bytes,
+                )?;
             }
             Family::Float => {
                 // Original shape preserved — conv1d stays 3-D.
@@ -773,7 +1048,13 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
 
     // Same rule as requantize: shards alone are not a model. The HF config is
     // copied VERBATIM — `Cfg`'s Arch detection is written against it.
-    for side in ["config.json", "tokenizer.json", "generation_config.json", "tokenizer_config.json", "chat_template.jinja"] {
+    for side in [
+        "config.json",
+        "tokenizer.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+    ] {
         let src = indir.join(side);
         if src.exists() {
             std::fs::copy(&src, outdir.join(side)).ctx(|| format!("copy {side}"))?;
@@ -832,18 +1113,38 @@ mod tests {
         ] {
             blobs.push(bf16_blob(&format!("{p}.{name}"), shape, 17));
         }
-        for prefix in [format!("{p}.attn_hyper_connection"), format!("{p}.mlp_hyper_connection"), "model.language_model.hyper_connection_mixer".into()] {
+        for prefix in [
+            format!("{p}.attn_hyper_connection"),
+            format!("{p}.mlp_hyper_connection"),
+            "model.language_model.hyper_connection_mixer".into(),
+        ] {
             blobs.push(bf16_blob(&format!("{prefix}.hc_norm.weight"), vec![8], 19));
-            blobs.push(bf16_blob(&format!("{prefix}.input_mix_weight_down.weight"), vec![3, 8], 20));
-            blobs.push(bf16_blob(&format!("{prefix}.input_mix_weight_up.weight"), vec![8, 3], 21));
+            blobs.push(bf16_blob(
+                &format!("{prefix}.input_mix_weight_down.weight"),
+                vec![3, 8],
+                20,
+            ));
+            blobs.push(bf16_blob(
+                &format!("{prefix}.input_mix_weight_up.weight"),
+                vec![8, 3],
+                21,
+            ));
             if prefix.contains("layers") {
-                blobs.push(bf16_blob(&format!("{prefix}.block_inject_weight.weight"), vec![2, 8], 22));
+                blobs.push(bf16_blob(
+                    &format!("{prefix}.block_inject_weight.weight"),
+                    vec![2, 8],
+                    22,
+                ));
             }
         }
         blobs
     }
 
-    fn write_qwen4_fixture(dir: &Path, cfg: &serde_json::Value, blobs: &[Blob]) -> Result<(), Error> {
+    fn write_qwen4_fixture(
+        dir: &Path,
+        cfg: &serde_json::Value,
+        blobs: &[Blob],
+    ) -> Result<(), Error> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("config.json"), serde_json::to_vec(cfg)?)?;
         write_safetensors(dir, blobs)?;
@@ -852,45 +1153,81 @@ mod tests {
 
     fn tiny_ple_fixture(dtype: &str, buffers: bool) -> (serde_json::Value, Vec<Blob>, Vec<f32>) {
         let mut cfg = tiny_qwen4_config();
-        for (key, value) in [("ple_embed_dim", 12), ("ngram_size", 3), ("heads_per_ngram", 2),
-            ("ngram_vocab_size_base", 11), ("make_ngram_vocab_size_divisible_by", 8),
-            ("split_ngram_parts", 16), ("eos_token_id", 0), ("seed", 1234)] {
+        for (key, value) in [
+            ("ple_embed_dim", 12),
+            ("ngram_size", 3),
+            ("heads_per_ngram", 2),
+            ("ngram_vocab_size_base", 11),
+            ("make_ngram_vocab_size_divisible_by", 8),
+            ("split_ngram_parts", 16),
+            ("eos_token_id", 0),
+            ("seed", 1234),
+        ] {
             cfg[key] = serde_json::json!(value);
         }
         cfg["ple_layer_ids"] = serde_json::json!([1]);
         let mut blobs = tiny_qwen4_blobs();
         let prefix = "model.language_model.layers.0.ple";
-        for (suffix, shape) in [("key_proj.weight", vec![8, 12]), ("value_proj.weight", vec![4, 12]),
-            ("norm_key.weight", vec![8]), ("norm_query.weight", vec![8]),
-            ("norm_conv.weight", vec![8]), ("conv1d.weight", vec![8, 1, 4])] {
+        for (suffix, shape) in [
+            ("key_proj.weight", vec![8, 12]),
+            ("value_proj.weight", vec![4, 12]),
+            ("norm_key.weight", vec![8]),
+            ("norm_query.weight", vec![8]),
+            ("norm_conv.weight", vec![8]),
+            ("conv1d.weight", vec![8, 1, 4]),
+        ] {
             blobs.push(bf16_blob(&format!("{prefix}.{suffix}"), shape, 25));
         }
-        let dense: Vec<f32> = (0..64).flat_map(|r| {
-            let a = (r + 1) as f32 / 16.0;
-            [a, -a * 0.5, a * 0.25]
-        }).collect();
+        let dense: Vec<f32> = (0..64)
+            .flat_map(|r| {
+                let a = (r + 1) as f32 / 16.0;
+                [a, -a * 0.5, a * 0.25]
+            })
+            .collect();
         for shard in (0..16).rev() {
             let values = &dense[shard * 12..(shard + 1) * 12];
             let bytes = match dtype {
-                "BF16" => values.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect::<Vec<_>>(),
-                "F16" => values.iter().flat_map(|&v| peregrine_core::f32_to_f16(v).to_le_bytes()).collect(),
+                "BF16" => values
+                    .iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect::<Vec<_>>(),
+                "F16" => values
+                    .iter()
+                    .flat_map(|&v| peregrine_core::f32_to_f16(v).to_le_bytes())
+                    .collect(),
                 _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
             };
-            blobs.push(Blob::new(format!("{prefix}.ple_embedding.ngram_embedding.shard_{shard}.weight"), dtype, vec![4, 3], bytes));
+            blobs.push(Blob::new(
+                format!("{prefix}.ple_embedding.ngram_embedding.shard_{shard}.weight"),
+                dtype,
+                vec![4, 3],
+                bytes,
+            ));
         }
         if buffers {
             let bound = (i64::MAX / 8 / 2) as u64;
-            let multipliers: Vec<i64> = (1..=3).map(|i| {
-                let mut z = 1234u64.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(i + 1));
-                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-                (2 * ((z ^ (z >> 31)) % bound) + 1) as i64
-            }).collect();
-            for (suffix, values) in [("layer_multipliers", multipliers),
+            let multipliers: Vec<i64> = (1..=3)
+                .map(|i| {
+                    let mut z = 1234u64.wrapping_add(0x9e3779b97f4a7c15u64.wrapping_mul(i + 1));
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    (2 * ((z ^ (z >> 31)) % bound) + 1) as i64
+                })
+                .collect();
+            for (suffix, values) in [
+                ("layer_multipliers", multipliers),
                 ("ngram_heads_vocab_sizes", vec![11i64, 13, 17, 19]),
-                ("ngram_heads_offsets", vec![0, 11, 24, 41])] {
-                blobs.push(Blob::new(format!("{prefix}.ple_embedding.{suffix}"), "I64", vec![values.len() as i64],
-                    values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()));
+                ("ngram_heads_offsets", vec![0, 11, 24, 41]),
+            ] {
+                blobs.push(Blob::new(
+                    format!("{prefix}.ple_embedding.{suffix}"),
+                    "I64",
+                    vec![values.len() as i64],
+                    values
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                ));
             }
         }
         (cfg, blobs, dense)
@@ -929,7 +1266,9 @@ mod tests {
                 let tensor = st.find(name).ok_or_else(|| Error::Format(name.into()))?;
                 assert_eq!(tensor.shape, [64, 3]);
                 assert_eq!(tensor.dtype, Dtype::U8);
-                let qs = st.find(&format!("{name}.qs")).ok_or_else(|| Error::Format(format!("{name}.qs")))?;
+                let qs = st
+                    .find(&format!("{name}.qs"))
+                    .ok_or_else(|| Error::Format(format!("{name}.qs")))?;
                 assert_eq!(qs.shape, [64]);
                 let mut packed = vec![0u8; dense.len()];
                 let mut scales = vec![0.0; 64];
@@ -940,21 +1279,33 @@ mod tests {
                 assert_eq!(scales, expected.1);
                 for row in 0..64 {
                     assert_eq!(packed[row * 3], 127);
-                    assert_eq!(packed[row * 3 + 1], ((dense[row * 3 + 1] / scales[row]).round_ties_even() as i8) as u8);
+                    assert_eq!(
+                        packed[row * 3 + 1],
+                        ((dense[row * 3 + 1] / scales[row]).round_ties_even() as i8) as u8
+                    );
                     assert_eq!(packed[row * 3 + 2], 32);
                     assert_eq!(scales[row], dense[row * 3] / 127.0);
                     for col in 0..3 {
                         let i = row * 3 + col;
-                        assert!(((packed[i] as i8 as f32) * scales[row] - dense[i]).abs() <= scales[row] * 0.501);
+                        assert!(
+                            ((packed[i] as i8 as f32) * scales[row] - dense[i]).abs()
+                                <= scales[row] * 0.501
+                        );
                     }
                 }
-                for (buffer, values) in qwen4_ple_geometry(&Cfg::from_json(&json)?)?.remove(0).buffers {
+                for (buffer, values) in qwen4_ple_geometry(&Cfg::from_json(&json)?)?
+                    .remove(0)
+                    .buffers
+                {
                     let mut got = vec![0; values.len()];
                     st.read_i64(&buffer, &mut got)?;
                     assert_eq!(got, values);
                 }
                 assert!(!st.tensors().iter().any(|t| t.name.contains("shard_")));
-                assert_eq!(report.bytes_out, st.tensors().iter().map(|t| t.nbytes as u64).sum::<u64>());
+                assert_eq!(
+                    report.bytes_out,
+                    st.tensors().iter().map(|t| t.nbytes as u64).sum::<u64>()
+                );
                 std::fs::remove_dir_all(dir)?;
                 std::fs::remove_dir_all(out)?;
             }
@@ -964,43 +1315,93 @@ mod tests {
 
     #[test]
     fn qwen4_ple_refuses_mismatch_missing_extra_shape_dtype_and_collision() -> Result<(), Error> {
-        for case in ["multipliers", "sizes", "offsets", "missing", "extra", "shape", "width", "fp8", "collision", "i64_dtype", "total"] {
+        for case in [
+            "multipliers",
+            "sizes",
+            "offsets",
+            "missing",
+            "extra",
+            "shape",
+            "width",
+            "fp8",
+            "collision",
+            "i64_dtype",
+            "total",
+        ] {
             let (dir, out) = fixture_dirs(&format!("ple_reject_{case}"))?;
             let (mut json, mut blobs, _) = tiny_ple_fixture("BF16", true);
             let message = match case {
                 "multipliers" | "sizes" | "offsets" => {
-                    let suffix = match case { "multipliers" => "layer_multipliers", "sizes" => "ngram_heads_vocab_sizes", _ => "ngram_heads_offsets" };
-                    let b = blobs.iter_mut().find(|b| b.name.ends_with(suffix)).ok_or_else(|| Error::Format(suffix.into()))?;
+                    let suffix = match case {
+                        "multipliers" => "layer_multipliers",
+                        "sizes" => "ngram_heads_vocab_sizes",
+                        _ => "ngram_heads_offsets",
+                    };
+                    let b = blobs
+                        .iter_mut()
+                        .find(|b| b.name.ends_with(suffix))
+                        .ok_or_else(|| Error::Format(suffix.into()))?;
                     b.bytes[0] ^= 1;
                     "buffer mismatch"
                 }
-                "missing" => { blobs.retain(|b| !b.name.ends_with("shard_2.weight")); "missing required tensor" }
+                "missing" => {
+                    blobs.retain(|b| !b.name.ends_with("shard_2.weight"));
+                    "missing required tensor"
+                }
                 "extra" => {
                     blobs.push(bf16_blob("model.language_model.layers.0.ple.ple_embedding.ngram_embedding.shard_16.weight", vec![4, 3], 0));
                     "shard_16"
                 }
-                "total" => { json["split_ngram_parts"] = serde_json::json!(49); "nonempty row shards" }
+                "total" => {
+                    json["split_ngram_parts"] = serde_json::json!(49);
+                    "nonempty row shards"
+                }
                 _ => {
-                    let b = blobs.iter_mut().find(|b| b.name.ends_with("shard_0.weight")).ok_or_else(|| Error::Format("shard_0".into()))?;
+                    let b = blobs
+                        .iter_mut()
+                        .find(|b| b.name.ends_with("shard_0.weight"))
+                        .ok_or_else(|| Error::Format("shard_0".into()))?;
                     match case {
-                        "shape" => { b.shape = vec![3, 4]; "expected shape" }
-                        "width" => { b.shape = vec![1, 12]; "expected shape" }
-                        "fp8" => { b.dtype = "F8_E4M3".into(); b.bytes = vec![0; 12]; "FP8 sources are unsupported" }
+                        "shape" => {
+                            b.shape = vec![3, 4];
+                            "expected shape"
+                        }
+                        "width" => {
+                            b.shape = vec![1, 12];
+                            "expected shape"
+                        }
+                        "fp8" => {
+                            b.dtype = "F8_E4M3".into();
+                            b.bytes = vec![0; 12];
+                            "FP8 sources are unsupported"
+                        }
                         "collision" => {
-                            let copy = Blob::new(qwen4_rename(&b.name), "BF16", b.shape.clone(), b.bytes.clone());
+                            let copy = Blob::new(
+                                qwen4_rename(&b.name),
+                                "BF16",
+                                b.shape.clone(),
+                                b.bytes.clone(),
+                            );
                             blobs.push(copy);
                             "rename collision"
                         }
                         _ => {
-                            let b = blobs.iter_mut().find(|b| b.name.ends_with("layer_multipliers")).ok_or_else(|| Error::Format("layer_multipliers".into()))?;
-                            b.dtype = "F32".into(); b.bytes = vec![0; 12];
+                            let b = blobs
+                                .iter_mut()
+                                .find(|b| b.name.ends_with("layer_multipliers"))
+                                .ok_or_else(|| Error::Format("layer_multipliers".into()))?;
+                            b.dtype = "F32".into();
+                            b.bytes = vec![0; 12];
                             "requires native uncompressed I64"
                         }
                     }
                 }
             };
             write_qwen4_fixture(&dir, &json, &blobs)?;
-            let error = import_hf(&dir, &out, 64).err().ok_or_else(|| Error::Format(format!("{case}: unexpectedly accepted")))?.to_string();
+            let error = import_hf(&dir, &out, 64)
+                .err()
+                .ok_or_else(|| Error::Format(format!("{case}: unexpectedly accepted")))?
+                .to_string();
             assert!(error.contains(message), "{case}: {error}");
             assert!(!out.exists());
             std::fs::remove_dir_all(dir)?;
@@ -1021,21 +1422,28 @@ mod tests {
         let mut expected = BTreeSet::new();
         for blob in &blobs {
             let name = qwen4_rename(&blob.name);
-            if name.ends_with("mlp.experts.gate_up_proj") || name.ends_with("mlp.experts.down_proj") {
+            if name.ends_with("mlp.experts.gate_up_proj") || name.ends_with("mlp.experts.down_proj")
+            {
                 continue;
             }
             expected.insert(name.clone());
-            let source = bf16_exact(blob.bytes.len() / 2, match blob.name.as_str() {
-                "model.language_model.embed_tokens.weight" => 1,
-                "lm_head.weight" => 2,
-                n if n.ends_with("hc_norm.weight") => 19,
-                n if n.ends_with("input_mix_weight_down.weight") => 20,
-                n if n.ends_with("input_mix_weight_up.weight") => 21,
-                n if n.ends_with("block_inject_weight.weight") => 22,
-                _ => 17,
-            });
-            let quantized = name == "lm_head.weight" || name == "model.embed_tokens.weight"
-                || name.contains(".shared_experts.") || name.ends_with("in_proj_qkv.weight") || name.ends_with("out_proj.weight");
+            let source = bf16_exact(
+                blob.bytes.len() / 2,
+                match blob.name.as_str() {
+                    "model.language_model.embed_tokens.weight" => 1,
+                    "lm_head.weight" => 2,
+                    n if n.ends_with("hc_norm.weight") => 19,
+                    n if n.ends_with("input_mix_weight_down.weight") => 20,
+                    n if n.ends_with("input_mix_weight_up.weight") => 21,
+                    n if n.ends_with("block_inject_weight.weight") => 22,
+                    _ => 17,
+                },
+            );
+            let quantized = name == "lm_head.weight"
+                || name == "model.embed_tokens.weight"
+                || name.contains(".shared_experts.")
+                || name.ends_with("in_proj_qkv.weight")
+                || name.ends_with("out_proj.weight");
             if quantized {
                 expected.insert(format!("{name}.qs"));
             } else {
@@ -1069,11 +1477,23 @@ mod tests {
                 assert_eq!(got_scales, scales, "{name}");
             }
         }
-        assert_eq!(st.tensors().iter().map(|t| t.name.clone()).collect::<BTreeSet<_>>(), expected);
-        assert_eq!(std::fs::read(out.join("config.json"))?, std::fs::read(dir.join("config.json"))?);
+        assert_eq!(
+            st.tensors()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(
+            std::fs::read(out.join("config.json"))?,
+            std::fs::read(dir.join("config.json"))?
+        );
         // The single-stream resident forward is implemented — an imported
         // container must load (it previously stopped at the production guard).
-        let _m = peregrine_model::Model::load(&out)?;
+        assert!(
+            peregrine_model::Model::load(&out).is_ok(),
+            "the converted fixture must load"
+        );
         std::fs::remove_dir_all(dir)?;
         std::fs::remove_dir_all(out)?;
         Ok(())
@@ -1083,16 +1503,30 @@ mod tests {
     fn qwen4_native_f16_f32_sources_and_foundation_metadata() -> Result<(), Error> {
         for dtype in ["F16", "F32"] {
             let (dir, out) = fixture_dirs(&format!("qwen4_{dtype}"))?;
-            let blobs = tiny_qwen4_blobs().into_iter().map(|blob| {
-                let dense: Vec<f32> = blob.bytes.as_chunks::<2>().0.iter()
-                    .map(|b| peregrine_core::bf16_to_f32(u16::from_le_bytes(*b))).collect();
-                let bytes = if dtype == "F16" {
-                    dense.iter().flat_map(|&v| peregrine_core::f32_to_f16(v).to_le_bytes()).collect::<Vec<_>>()
-                } else {
-                    dense.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
-                };
-                Blob::new(qwen4_rename(&blob.name), dtype, blob.shape, bytes)
-            }).collect::<Vec<_>>();
+            let blobs = tiny_qwen4_blobs()
+                .into_iter()
+                .map(|blob| {
+                    let dense: Vec<f32> = blob
+                        .bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| peregrine_core::bf16_to_f32(u16::from_le_bytes(*b)))
+                        .collect();
+                    let bytes = if dtype == "F16" {
+                        dense
+                            .iter()
+                            .flat_map(|&v| peregrine_core::f32_to_f16(v).to_le_bytes())
+                            .collect::<Vec<_>>()
+                    } else {
+                        dense
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>()
+                    };
+                    Blob::new(qwen4_rename(&blob.name), dtype, blob.shape, bytes)
+                })
+                .collect::<Vec<_>>();
             write_qwen4_fixture(&dir, &tiny_qwen4_config(), &blobs)?;
             import_hf(&dir, &out, 1 << 20)?;
             let st = SafeTensors::open(&out)?;
@@ -1100,9 +1534,16 @@ mod tests {
             st.read_f32("model.hyper_connection_mixer.hc_norm.weight", &mut got)?;
             assert_eq!(got, bf16_exact(8, 19));
             let bytes = std::fs::read(out.join("model-00000.safetensors"))?;
-            let header_len = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| Error::Format("fixture header".into()))?) as usize;
+            let header_len = u64::from_le_bytes(
+                bytes[..8]
+                    .try_into()
+                    .map_err(|e| Error::Format(format!("fixture header: {e}")))?,
+            ) as usize;
             let header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len])?;
-            assert_eq!(header["__metadata__"]["peregrine.import.contract"], "qwen4-exp-foundation");
+            assert_eq!(
+                header["__metadata__"]["peregrine.import.contract"],
+                "qwen4-exp-foundation"
+            );
             std::fs::remove_dir_all(dir)?;
             std::fs::remove_dir_all(out)?;
         }
@@ -1111,7 +1552,17 @@ mod tests {
 
     #[test]
     fn qwen4_rejections_leave_no_output() -> Result<(), Error> {
-        for case in ["config", "ple", "unknown", "missing", "shape", "collision", "fp8", "mtp", "ngram"] {
+        for case in [
+            "config",
+            "ple",
+            "unknown",
+            "missing",
+            "shape",
+            "collision",
+            "fp8",
+            "mtp",
+            "ngram",
+        ] {
             let (dir, out) = fixture_dirs(&format!("qwen4_reject_{case}"))?;
             let mut cfg = tiny_qwen4_config();
             let mut blobs = tiny_qwen4_blobs();
@@ -1124,8 +1575,15 @@ mod tests {
                     cfg["ple_layer_ids"] = serde_json::json!([1]);
                     cfg["eos_token_id"] = serde_json::json!(1);
                     cfg["heads_per_ngram"] = serde_json::json!(1);
-                    blobs.push(Blob::new("model.language_model.layers.0.ple.ple_embedding.layer_multipliers", "I64", vec![3],
-                        [i64::MAX, (1i64 << 54) + 3, 17].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()));
+                    blobs.push(Blob::new(
+                        "model.language_model.layers.0.ple.ple_embedding.layer_multipliers",
+                        "I64",
+                        vec![3],
+                        [i64::MAX, (1i64 << 54) + 3, 17]
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    ));
                     "buffer mismatch"
                 }
                 "missing" => {
@@ -1133,7 +1591,10 @@ mod tests {
                     "missing required tensor"
                 }
                 "shape" => {
-                    let b = blobs.iter_mut().find(|b| b.name.ends_with("experts.gate_up_proj")).ok_or_else(|| Error::Format("fixture".into()))?;
+                    let b = blobs
+                        .iter_mut()
+                        .find(|b| b.name.ends_with("experts.gate_up_proj"))
+                        .ok_or_else(|| Error::Format("fixture".into()))?;
                     b.shape = vec![2, 4, 6];
                     "expected shape"
                 }
@@ -1142,7 +1603,12 @@ mod tests {
                     "rename collision"
                 }
                 "fp8" => {
-                    blobs[0] = Blob::new("model.language_model.embed_tokens.weight", "F8_E4M3", vec![8, 4], vec![0u8; 32]);
+                    blobs[0] = Blob::new(
+                        "model.language_model.embed_tokens.weight",
+                        "F8_E4M3",
+                        vec![8, 4],
+                        vec![0u8; 32],
+                    );
                     "FP8 sources are unsupported"
                 }
                 "mtp" => {
@@ -1150,11 +1616,19 @@ mod tests {
                     "mtp.fc.weight"
                 }
                 "ngram" => {
-                    blobs.push(bf16_blob("model.language_model.layers.0.ple.ple_embedding.ngram_embedding.0.weight", vec![4, 4], 1));
+                    blobs.push(bf16_blob(
+                        "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.0.weight",
+                        vec![4, 4],
+                        1,
+                    ));
                     "ngram_embedding.0.weight"
                 }
                 _ => {
-                    blobs.push(bf16_blob("model.language_model.layers.0.linear_attn.mystery.weight", vec![4, 4], 1));
+                    blobs.push(bf16_blob(
+                        "model.language_model.layers.0.linear_attn.mystery.weight",
+                        vec![4, 4],
+                        1,
+                    ));
                     "mystery"
                 }
             };
@@ -1162,7 +1636,10 @@ mod tests {
             if case == "config" {
                 std::fs::remove_file(dir.join("model.safetensors"))?;
             }
-            let error = import_hf(&dir, &out, 1).err().ok_or_else(|| Error::Format(format!("{case}: unexpectedly accepted")))?.to_string();
+            let error = import_hf(&dir, &out, 1)
+                .err()
+                .ok_or_else(|| Error::Format(format!("{case}: unexpectedly accepted")))?
+                .to_string();
             assert!(error.contains(message), "{case}: {error}");
             assert!(!out.exists(), "{case} created output");
             std::fs::remove_dir_all(dir)?;
@@ -1179,36 +1656,64 @@ mod tests {
         let cfg = Cfg::from_json(&json)?;
         let contract = qwen4_contract(&cfg)?;
         for (suffix, shape) in [
-            ("key_proj.weight", vec![8, 4]), ("value_proj.weight", vec![4, 4]),
-            ("norm_key.weight", vec![8]), ("norm_query.weight", vec![8]),
-            ("norm_conv.weight", vec![8]), ("conv1d.weight", vec![8, 1, 4]),
+            ("key_proj.weight", vec![8, 4]),
+            ("value_proj.weight", vec![4, 4]),
+            ("norm_key.weight", vec![8]),
+            ("norm_query.weight", vec![8]),
+            ("norm_conv.weight", vec![8]),
+            ("conv1d.weight", vec![8, 1, 4]),
         ] {
-            assert_eq!(contract.get(&format!("model.layers.0.ple.{suffix}")), Some(&(Qwen4Tensor::Dense(Family::Float), shape)));
+            assert_eq!(
+                contract.get(&format!("model.layers.0.ple.{suffix}")),
+                Some(&(Qwen4Tensor::Dense(Family::Float), shape))
+            );
         }
         json["ple_layer_ids"] = serde_json::json!([]);
         json["layer_types"] = serde_json::json!(["full_attention"]);
-        for (key, value) in [("indexer_n_heads", 2), ("indexer_kv_heads", 1), ("indexer_head_dim", 4), ("indexer_budget", 4), ("indexer_compress_ratio", 2)] {
+        for (key, value) in [
+            ("indexer_n_heads", 2),
+            ("indexer_kv_heads", 1),
+            ("indexer_head_dim", 4),
+            ("indexer_budget", 4),
+            ("indexer_compress_ratio", 2),
+        ] {
             json[key] = serde_json::json!(value);
         }
         let wrapped = serde_json::json!({"model_type": "qwen4_exp", "text_config": json});
         let mut blobs = tiny_qwen4_blobs();
         blobs.retain(|b| !b.name.contains("linear_attn"));
         for (suffix, shape) in [
-            ("q_proj.weight", vec![8, 4]), ("k_proj.weight", vec![4, 4]),
-            ("v_proj.weight", vec![4, 4]), ("o_proj.weight", vec![4, 4]),
-            ("q_norm.weight", vec![4]), ("k_norm.weight", vec![4]),
+            ("q_proj.weight", vec![8, 4]),
+            ("k_proj.weight", vec![4, 4]),
+            ("v_proj.weight", vec![4, 4]),
+            ("o_proj.weight", vec![4, 4]),
+            ("q_norm.weight", vec![4]),
+            ("k_norm.weight", vec![4]),
             ("indexer.index_qk_proj.weight", vec![12, 4]),
-            ("indexer.q_layernorm.weight", vec![4]), ("indexer.k_layernorm.weight", vec![4]),
+            ("indexer.q_layernorm.weight", vec![4]),
+            ("indexer.k_layernorm.weight", vec![4]),
         ] {
-            blobs.push(bf16_blob(&format!("model.language_model.layers.0.self_attn.{suffix}"), shape, 23));
+            blobs.push(bf16_blob(
+                &format!("model.language_model.layers.0.self_attn.{suffix}"),
+                shape,
+                23,
+            ));
         }
-        blobs.push(bf16_blob("model.visual.patch_embed.proj.weight", vec![2, 2], 1));
+        blobs.push(bf16_blob(
+            "model.visual.patch_embed.proj.weight",
+            vec![2, 2],
+            1,
+        ));
         let (dir, out) = fixture_dirs("qwen4_qsa")?;
         write_qwen4_fixture(&dir, &wrapped, &blobs)?;
         let report = import_hf(&dir, &out, 128)?;
         assert_eq!(report.skipped_visual, 1);
         let st = SafeTensors::open(&out)?;
-        for suffix in ["index_qk_proj.weight", "q_layernorm.weight", "k_layernorm.weight"] {
+        for suffix in [
+            "index_qk_proj.weight",
+            "q_layernorm.weight",
+            "k_layernorm.weight",
+        ] {
             let name = format!("model.layers.0.self_attn.indexer.{suffix}");
             let t = st.find(&name).ok_or_else(|| Error::Format(name.clone()))?;
             assert_eq!(t.dtype, Dtype::F32);
@@ -1217,7 +1722,10 @@ mod tests {
             st.read_f32(&name, &mut got)?;
             assert_eq!(got, bf16_exact(t.numel as usize, 23));
         }
-        let error = import_hf(&dir, &out, 128).err().ok_or_else(|| Error::Format("nonempty output unexpectedly accepted".into()))?.to_string();
+        let error = import_hf(&dir, &out, 128)
+            .err()
+            .ok_or_else(|| Error::Format("nonempty output unexpectedly accepted".into()))?
+            .to_string();
         assert!(error.contains("must be empty"), "{error}");
         std::fs::remove_dir_all(dir)?;
         std::fs::remove_dir_all(out)?;
@@ -1228,7 +1736,9 @@ mod tests {
     /// in bf16, so the widening read is bit-exact and comparisons need no
     /// tolerance for the float family.
     fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        vals.iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
     }
 
     /// Deterministic values that survive f32→bf16→f32 exactly.
@@ -1243,7 +1753,12 @@ mod tests {
 
     fn bf16_blob(name: &str, shape: Vec<i64>, seed: u32) -> Blob {
         let numel: usize = shape.iter().map(|&s| s.max(0) as usize).product();
-        Blob::new(name.to_string(), "BF16", shape, bf16_bytes(&bf16_exact(numel, seed)))
+        Blob::new(
+            name.to_string(),
+            "BF16",
+            shape,
+            bf16_bytes(&bf16_exact(numel, seed)),
+        )
     }
 
     /// A synthetic bf16 HF checkpoint at the canonical tiny-hybrid dims
@@ -1265,48 +1780,124 @@ mod tests {
             seed += 1;
             blobs.push(bf16_blob(&name, shape, seed));
         };
-        push(&mut blobs, format!("{stem}.embed_tokens.weight"), vec![vocab as i64, d as i64]);
-        push(&mut blobs, "lm_head.weight".into(), vec![vocab as i64, d as i64]);
+        push(
+            &mut blobs,
+            format!("{stem}.embed_tokens.weight"),
+            vec![vocab as i64, d as i64],
+        );
+        push(
+            &mut blobs,
+            "lm_head.weight".into(),
+            vec![vocab as i64, d as i64],
+        );
         push(&mut blobs, format!("{stem}.norm.weight"), vec![d as i64]);
-        push(&mut blobs, "model.visual.patch_embed.proj.weight".into(), vec![4, 4]);
+        push(
+            &mut blobs,
+            "model.visual.patch_embed.proj.weight".into(),
+            vec![4, 4],
+        );
         for l in 0..3usize {
             let p = |s: &str| format!("{stem}.layers.{l}.{s}");
             push(&mut blobs, p("input_layernorm.weight"), vec![d as i64]);
-            push(&mut blobs, p("post_attention_layernorm.weight"), vec![d as i64]);
+            push(
+                &mut blobs,
+                p("post_attention_layernorm.weight"),
+                vec![d as i64],
+            );
             if l == 2 {
                 // full attention, output gate on: q emits query|gate.
-                push(&mut blobs, p("self_attn.q_proj.weight"), vec![(2 * nh * hd) as i64, d as i64]);
-                push(&mut blobs, p("self_attn.k_proj.weight"), vec![(nkv * hd) as i64, d as i64]);
-                push(&mut blobs, p("self_attn.v_proj.weight"), vec![(nkv * hd) as i64, d as i64]);
-                push(&mut blobs, p("self_attn.o_proj.weight"), vec![d as i64, (nh * hd) as i64]);
+                push(
+                    &mut blobs,
+                    p("self_attn.q_proj.weight"),
+                    vec![(2 * nh * hd) as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("self_attn.k_proj.weight"),
+                    vec![(nkv * hd) as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("self_attn.v_proj.weight"),
+                    vec![(nkv * hd) as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("self_attn.o_proj.weight"),
+                    vec![d as i64, (nh * hd) as i64],
+                );
                 push(&mut blobs, p("self_attn.q_norm.weight"), vec![hd as i64]);
                 push(&mut blobs, p("self_attn.k_norm.weight"), vec![hd as i64]);
             } else {
-                push(&mut blobs, p("linear_attn.in_proj_qkv.weight"), vec![conv_dim as i64, d as i64]);
-                push(&mut blobs, p("linear_attn.in_proj_z.weight"), vec![(vh * vd) as i64, d as i64]);
-                push(&mut blobs, p("linear_attn.in_proj_a.weight"), vec![vh as i64, d as i64]);
-                push(&mut blobs, p("linear_attn.in_proj_b.weight"), vec![vh as i64, d as i64]);
-                push(&mut blobs, p("linear_attn.conv1d.weight"), vec![conv_dim as i64, 1, taps as i64]);
+                push(
+                    &mut blobs,
+                    p("linear_attn.in_proj_qkv.weight"),
+                    vec![conv_dim as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("linear_attn.in_proj_z.weight"),
+                    vec![(vh * vd) as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("linear_attn.in_proj_a.weight"),
+                    vec![vh as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("linear_attn.in_proj_b.weight"),
+                    vec![vh as i64, d as i64],
+                );
+                push(
+                    &mut blobs,
+                    p("linear_attn.conv1d.weight"),
+                    vec![conv_dim as i64, 1, taps as i64],
+                );
                 push(&mut blobs, p("linear_attn.A_log"), vec![vh as i64]);
                 push(&mut blobs, p("linear_attn.dt_bias"), vec![vh as i64]);
                 push(&mut blobs, p("linear_attn.norm.weight"), vec![vd as i64]);
-                push(&mut blobs, p("linear_attn.out_proj.weight"), vec![d as i64, (vh * vd) as i64]);
+                push(
+                    &mut blobs,
+                    p("linear_attn.out_proj.weight"),
+                    vec![d as i64, (vh * vd) as i64],
+                );
             }
-            push(&mut blobs, p("mlp.gate_proj.weight"), vec![di as i64, d as i64]);
-            push(&mut blobs, p("mlp.up_proj.weight"), vec![di as i64, d as i64]);
-            push(&mut blobs, p("mlp.down_proj.weight"), vec![d as i64, di as i64]);
+            push(
+                &mut blobs,
+                p("mlp.gate_proj.weight"),
+                vec![di as i64, d as i64],
+            );
+            push(
+                &mut blobs,
+                p("mlp.up_proj.weight"),
+                vec![di as i64, d as i64],
+            );
+            push(
+                &mut blobs,
+                p("mlp.down_proj.weight"),
+                vec![d as i64, di as i64],
+            );
         }
         if mystery {
-            push(&mut blobs, format!("{stem}.layers.0.linear_attn.mystery.weight"), vec![4, 4]);
+            push(
+                &mut blobs,
+                format!("{stem}.layers.0.linear_attn.mystery.weight"),
+                vec![4, 4],
+            );
         }
         std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| Error::Format(e.to_string()))?)?;
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&cfg).map_err(|e| Error::Format(e.to_string()))?,
+        )?;
         write_safetensors(dir, &blobs)?;
         Ok(())
     }
 
     fn fixture_dirs(tag: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), Error> {
-        let dir = std::env::temp_dir().join(format!("peregrine_import_{}_{}", std::process::id(), tag));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_import_{}_{}", std::process::id(), tag));
         let out = dir.with_extension("out");
         for d in [&dir, &out] {
             if let Err(e) = std::fs::remove_dir_all(d) {
@@ -1343,16 +1934,29 @@ mod tests {
         ] {
             assert_eq!(classify(&n).ok(), Some(Family::Float), "{n}");
         }
-        assert_eq!(classify("model.language_model.embed_tokens.weight").ok(), Some(Family::Int8Embed));
-        assert_eq!(classify("model.embed_tokens.weight").ok(), Some(Family::Int8Embed), "dense-qwen stem too");
-        assert_eq!(classify("model.visual.blocks.3.attn.qkv.weight").ok(), Some(Family::SkipVisual));
+        assert_eq!(
+            classify("model.language_model.embed_tokens.weight").ok(),
+            Some(Family::Int8Embed)
+        );
+        assert_eq!(
+            classify("model.embed_tokens.weight").ok(),
+            Some(Family::Int8Embed),
+            "dense-qwen stem too"
+        );
+        assert_eq!(
+            classify("model.visual.blocks.3.attn.qkv.weight").ok(),
+            Some(Family::SkipVisual)
+        );
 
         // The property the whole tool leans on: unknown names are hard errors.
         let msg = match classify("model.language_model.layers.7.linear_attn.in_proj_ba.weight") {
             Err(e) => e.to_string(),
             Ok(f) => format!("wrongly accepted as {f:?}"),
         };
-        assert!(msg.contains("REV 2"), "an unknown family must refuse, got: {msg}");
+        assert!(
+            msg.contains("REV 2"),
+            "an unknown family must refuse, got: {msg}"
+        );
         let msg = match classify("model.language_model.layers.7.mlp.down_proj.weight.qs") {
             Err(e) => e.to_string(),
             Ok(f) => format!("wrongly accepted as {f:?}"),
@@ -1378,8 +1982,14 @@ mod tests {
         assert!(rep.sidecars.iter().any(|s| s == "config.json"));
 
         let st = SafeTensors::open(&out)?;
-        assert!(st.has("model.language_model.layers.0.linear_attn.in_proj_qkv.weight.qs"), "quantized matrices carry scales");
-        assert!(!st.has("model.visual.patch_embed.proj.weight"), "vision stays out");
+        assert!(
+            st.has("model.language_model.layers.0.linear_attn.in_proj_qkv.weight.qs"),
+            "quantized matrices carry scales"
+        );
+        assert!(
+            !st.has("model.visual.patch_embed.proj.weight"),
+            "vision stays out"
+        );
         // conv1d keeps its 3-D shape and its exact (bf16-representable) values.
         let conv = match st
             .tensors()
@@ -1389,7 +1999,11 @@ mod tests {
             Some(t) => t.shape.clone(),
             None => Vec::new(), // the assert below then reports the absence
         };
-        assert_eq!(conv, vec![32, 1, 4], "conv_dim 32 = 2*2*4 + 4*4, depthwise, 4 taps");
+        assert_eq!(
+            conv,
+            vec![32, 1, 4],
+            "conv_dim 32 = 2*2*4 + 4*4, depthwise, 4 taps"
+        );
 
         // The decisive check: C1's production loader loads the imported
         // container and decodes tokens.
@@ -1397,7 +2011,10 @@ mod tests {
         let mut greedy = peregrine_model::Sampler::new(0.0, 0.9, 1);
         let toks = m.generate(&[1, 5, 9], 4, &mut greedy)?;
         assert!(!toks.is_empty(), "the imported container must decode");
-        assert!(toks.iter().all(|&t| (0..32).contains(&t)), "tokens in vocab: {toks:?}");
+        assert!(
+            toks.iter().all(|&t| (0..32).contains(&t)),
+            "tokens in vocab: {toks:?}"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1412,7 +2029,10 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => String::new(),
         };
-        assert!(msg.contains("mystery"), "the refusal must name the tensor: {msg}");
+        assert!(
+            msg.contains("mystery"),
+            "the refusal must name the tensor: {msg}"
+        );
         std::fs::remove_dir_all(&dir)?;
         if out.exists() {
             std::fs::remove_dir_all(&out)?;
@@ -1429,7 +2049,11 @@ mod tests {
                 let d = peregrine_core::dtype::f8e4m3_to_f32(b);
                 d == v && d.is_sign_positive() == v.is_sign_positive()
             })
-            .ok_or_else(|| Error::Format(format!("{v} is not e4m3-representable — fix the fixture generator")))
+            .ok_or_else(|| {
+                Error::Format(format!(
+                    "{v} is not e4m3-representable — fix the fixture generator"
+                ))
+            })
     }
 
     /// e4m3-exact values: multiples of 0.25 in [-1.75, 1.75].
@@ -1475,73 +2099,251 @@ mod tests {
         let fp8 = |blobs: &mut Vec<Blob>, name: String, o: usize, i: usize| -> Result<(), Error> {
             seed.set(seed.get() + 1);
             let vals = f8_exact_vals(o * i, seed.get());
-            let payload: Vec<u8> = vals.iter().map(|&v| f8_exact(v)).collect::<Result<_, _>>()?;
-            blobs.push(Blob::new(name.clone(), "F8_E4M3", vec![o as i64, i as i64], payload));
+            let payload: Vec<u8> = vals
+                .iter()
+                .map(|&v| f8_exact(v))
+                .collect::<Result<_, _>>()?;
+            blobs.push(Blob::new(
+                name.clone(),
+                "F8_E4M3",
+                vec![o as i64, i as i64],
+                payload,
+            ));
             let scales = [0.5f32, 2.0, 1.0, 4.0];
             let bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-            blobs.push(Blob::new(format!("{name}_scale_inv"), "F32", vec![2, 2], bytes));
+            blobs.push(Blob::new(
+                format!("{name}_scale_inv"),
+                "F32",
+                vec![2, 2],
+                bytes,
+            ));
             Ok(())
         };
 
-        bf(&mut blobs, format!("{stem}.embed_tokens.weight"), vec![vocab as i64, d as i64]);
-        bf(&mut blobs, "lm_head.weight".into(), vec![vocab as i64, d as i64]);
+        bf(
+            &mut blobs,
+            format!("{stem}.embed_tokens.weight"),
+            vec![vocab as i64, d as i64],
+        );
+        bf(
+            &mut blobs,
+            "lm_head.weight".into(),
+            vec![vocab as i64, d as i64],
+        );
         bf(&mut blobs, format!("{stem}.norm.weight"), vec![d as i64]);
-        bf(&mut blobs, "model.visual.patch_embed.proj.weight".into(), vec![4, 4]);
+        bf(
+            &mut blobs,
+            "model.visual.patch_embed.proj.weight".into(),
+            vec![4, 4],
+        );
         // 4 main layers [kda, kda, dsa, kda] + the MTP head layer (4, DSA).
         for l in 0..5usize {
             let p = |s: &str| format!("{stem}.layers.{l}.{s}");
             let full = l == 2 || l == 4;
             bf(&mut blobs, p("input_layernorm.weight"), vec![d as i64]);
-            bf(&mut blobs, p("post_attention_layernorm.weight"), vec![d as i64]);
+            bf(
+                &mut blobs,
+                p("post_attention_layernorm.weight"),
+                vec![d as i64],
+            );
             if full {
-                bf(&mut blobs, p("self_attn.q_a_proj.weight"), vec![ql as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.q_a_layernorm.weight"), vec![ql as i64]);
-                bf(&mut blobs, p("self_attn.q_b_proj.weight"), vec![(h * qkh) as i64, ql as i64]);
-                bf(&mut blobs, p("self_attn.kv_a_proj_with_mqa.weight"), vec![kvl as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.kv_a_layernorm.weight"), vec![kvl as i64]);
-                bf(&mut blobs, p("self_attn.kv_b_proj.weight"), vec![(h * (qkh + vh)) as i64, kvl as i64]);
-                bf(&mut blobs, p("self_attn.o_proj.weight"), vec![d as i64, (h * vh) as i64]);
-                bf(&mut blobs, p("self_attn.indexer.wq_b.weight"), vec![(inh * ihd) as i64, ql as i64]);
-                bf(&mut blobs, p("self_attn.indexer.wk.weight"), vec![ihd as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.indexer.weights_proj.weight"), vec![inh as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.indexer.k_norm.weight"), vec![ihd as i64]);
-                bf(&mut blobs, p("self_attn.indexer.k_norm.bias"), vec![ihd as i64]);
-                bf(&mut blobs, p("self_attn.indexer.index_kpool_compress_gate"), vec![ihd as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.indexer.index_kpool_compress_ape"), vec![kp as i64, ihd as i64]);
+                bf(
+                    &mut blobs,
+                    p("self_attn.q_a_proj.weight"),
+                    vec![ql as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.q_a_layernorm.weight"),
+                    vec![ql as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.q_b_proj.weight"),
+                    vec![(h * qkh) as i64, ql as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.kv_a_proj_with_mqa.weight"),
+                    vec![kvl as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.kv_a_layernorm.weight"),
+                    vec![kvl as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.kv_b_proj.weight"),
+                    vec![(h * (qkh + vh)) as i64, kvl as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.o_proj.weight"),
+                    vec![d as i64, (h * vh) as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.wq_b.weight"),
+                    vec![(inh * ihd) as i64, ql as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.wk.weight"),
+                    vec![ihd as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.weights_proj.weight"),
+                    vec![inh as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.k_norm.weight"),
+                    vec![ihd as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.k_norm.bias"),
+                    vec![ihd as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.index_kpool_compress_gate"),
+                    vec![ihd as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.indexer.index_kpool_compress_ape"),
+                    vec![kp as i64, ihd as i64],
+                );
             } else {
-                bf(&mut blobs, p("self_attn.q_proj.weight"), vec![lqkv as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.k_proj.weight"), vec![lqkv as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.v_proj.weight"), vec![lqkv as i64, d as i64]);
+                bf(
+                    &mut blobs,
+                    p("self_attn.q_proj.weight"),
+                    vec![lqkv as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.k_proj.weight"),
+                    vec![lqkv as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.v_proj.weight"),
+                    vec![lqkv as i64, d as i64],
+                );
                 for t in ["q_conv1d", "k_conv1d", "v_conv1d"] {
-                    bf(&mut blobs, p(&format!("self_attn.{t}.weight")), vec![lqkv as i64, 1, taps as i64]);
+                    bf(
+                        &mut blobs,
+                        p(&format!("self_attn.{t}.weight")),
+                        vec![lqkv as i64, 1, taps as i64],
+                    );
                 }
-                bf(&mut blobs, p("self_attn.f_a_proj.weight"), vec![ld as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.f_b_proj.weight"), vec![lqkv as i64, ld as i64]);
-                f32b(&mut blobs, p("self_attn.dt_bias"), &f8_exact_vals(lqkv, 77), vec![lqkv as i64]);
-                f32b(&mut blobs, p("self_attn.A_log"), &f8_exact_vals(lh, 78), vec![lh as i64]);
-                bf(&mut blobs, p("self_attn.b_proj.weight"), vec![lh as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.g_a_proj.weight"), vec![ld as i64, d as i64]);
-                bf(&mut blobs, p("self_attn.g_b_proj.weight"), vec![lqkv as i64, ld as i64]);
+                bf(
+                    &mut blobs,
+                    p("self_attn.f_a_proj.weight"),
+                    vec![ld as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.f_b_proj.weight"),
+                    vec![lqkv as i64, ld as i64],
+                );
+                f32b(
+                    &mut blobs,
+                    p("self_attn.dt_bias"),
+                    &f8_exact_vals(lqkv, 77),
+                    vec![lqkv as i64],
+                );
+                f32b(
+                    &mut blobs,
+                    p("self_attn.A_log"),
+                    &f8_exact_vals(lh, 78),
+                    vec![lh as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.b_proj.weight"),
+                    vec![lh as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.g_a_proj.weight"),
+                    vec![ld as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("self_attn.g_b_proj.weight"),
+                    vec![lqkv as i64, ld as i64],
+                );
                 bf(&mut blobs, p("self_attn.o_norm.weight"), vec![ld as i64]);
-                bf(&mut blobs, p("self_attn.o_proj.weight"), vec![d as i64, lqkv as i64]);
+                bf(
+                    &mut blobs,
+                    p("self_attn.o_proj.weight"),
+                    vec![d as i64, lqkv as i64],
+                );
             }
             if l < 4 {
                 for site in ["attn", "ffn"] {
-                    f32b(&mut blobs, p(&format!("hc_{site}_base")), &f8_exact_vals(mix, 80), vec![mix as i64]);
-                    bf(&mut blobs, p(&format!("hc_{site}_fn")), vec![mix as i64, (hc * d) as i64]);
-                    f32b(&mut blobs, p(&format!("hc_{site}_scale")), &[1.0, 1.0, 1.0], vec![3]);
+                    f32b(
+                        &mut blobs,
+                        p(&format!("hc_{site}_base")),
+                        &f8_exact_vals(mix, 80),
+                        vec![mix as i64],
+                    );
+                    bf(
+                        &mut blobs,
+                        p(&format!("hc_{site}_fn")),
+                        vec![mix as i64, (hc * d) as i64],
+                    );
+                    f32b(
+                        &mut blobs,
+                        p(&format!("hc_{site}_scale")),
+                        &[1.0, 1.0, 1.0],
+                        vec![3],
+                    );
                 }
             }
             if l == 0 {
-                bf(&mut blobs, p("mlp.gate_proj.weight"), vec![di as i64, d as i64]);
-                bf(&mut blobs, p("mlp.up_proj.weight"), vec![di as i64, d as i64]);
-                bf(&mut blobs, p("mlp.down_proj.weight"), vec![d as i64, di as i64]);
+                bf(
+                    &mut blobs,
+                    p("mlp.gate_proj.weight"),
+                    vec![di as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("mlp.up_proj.weight"),
+                    vec![di as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("mlp.down_proj.weight"),
+                    vec![d as i64, di as i64],
+                );
             } else {
                 bf(&mut blobs, p("mlp.gate.weight"), vec![e_n as i64, d as i64]);
-                f32b(&mut blobs, p("mlp.gate.e_score_correction_bias"), &f8_exact_vals(e_n, 81), vec![e_n as i64]);
-                bf(&mut blobs, p("mlp.shared_experts.gate_proj.weight"), vec![mi as i64, d as i64]);
-                bf(&mut blobs, p("mlp.shared_experts.up_proj.weight"), vec![mi as i64, d as i64]);
-                bf(&mut blobs, p("mlp.shared_experts.down_proj.weight"), vec![d as i64, mi as i64]);
+                f32b(
+                    &mut blobs,
+                    p("mlp.gate.e_score_correction_bias"),
+                    &f8_exact_vals(e_n, 81),
+                    vec![e_n as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("mlp.shared_experts.gate_proj.weight"),
+                    vec![mi as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("mlp.shared_experts.up_proj.weight"),
+                    vec![mi as i64, d as i64],
+                );
+                bf(
+                    &mut blobs,
+                    p("mlp.shared_experts.down_proj.weight"),
+                    vec![d as i64, mi as i64],
+                );
                 for e in 0..e_n {
                     let pe = |s: &str| format!("{stem}.layers.{l}.mlp.experts.{e}.{s}");
                     fp8(&mut blobs, pe("gate_proj.weight"), mi, d)?;
@@ -1550,14 +2352,21 @@ mod tests {
                 }
             }
             if l == 4 {
-                bf(&mut blobs, p("eh_proj.weight"), vec![d as i64, (2 * d) as i64]);
+                bf(
+                    &mut blobs,
+                    p("eh_proj.weight"),
+                    vec![d as i64, (2 * d) as i64],
+                );
                 bf(&mut blobs, p("enorm.weight"), vec![d as i64]);
                 bf(&mut blobs, p("hnorm.weight"), vec![d as i64]);
                 bf(&mut blobs, p("shared_head.norm.weight"), vec![d as i64]);
             }
         }
         std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg).map_err(|e| Error::Format(e.to_string()))?)?;
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&cfg).map_err(|e| Error::Format(e.to_string()))?,
+        )?;
         write_safetensors(dir, &blobs)?;
         Ok(())
     }
@@ -1565,7 +2374,8 @@ mod tests {
     #[test]
     fn glm5next_rename_moves_the_stem_and_the_indexer_projections() {
         assert_eq!(
-            glm5next_rename("model.language_model.layers.7.mlp.experts.3.up_proj.weight").as_deref(),
+            glm5next_rename("model.language_model.layers.7.mlp.experts.3.up_proj.weight")
+                .as_deref(),
             Some("model.layers.7.mlp.experts.3.up_proj.weight")
         );
         assert_eq!(
@@ -1573,12 +2383,19 @@ mod tests {
             Some("model.layers.3.self_attn.indexer_projections.wk")
         );
         assert_eq!(
-            glm5next_rename("model.language_model.layers.3.self_attn.indexer.k_norm.weight").as_deref(),
+            glm5next_rename("model.language_model.layers.3.self_attn.indexer.k_norm.weight")
+                .as_deref(),
             Some("model.layers.3.self_attn.indexer.k_norm.weight"),
             "k_norm stays under indexer. — only the three projections move"
         );
-        assert_eq!(glm5next_rename("model.visual.blocks.0.attn.qkv.weight"), None);
-        assert_eq!(glm5next_rename("lm_head.weight").as_deref(), Some("lm_head.weight"));
+        assert_eq!(
+            glm5next_rename("model.visual.blocks.0.attn.qkv.weight"),
+            None
+        );
+        assert_eq!(
+            glm5next_rename("lm_head.weight").as_deref(),
+            Some("lm_head.weight")
+        );
     }
 
     #[test]
@@ -1587,7 +2404,10 @@ mod tests {
         // as value × its block's scale, exactly (both sides are powers of two).
         let (dir, _out) = fixture_dirs("fp8deq")?;
         let vals = f8_exact_vals(16, 5);
-        let payload: Vec<u8> = vals.iter().map(|&v| f8_exact(v)).collect::<Result<_, _>>()?;
+        let payload: Vec<u8> = vals
+            .iter()
+            .map(|&v| f8_exact(v))
+            .collect::<Result<_, _>>()?;
         let scales = [0.5f32, 2.0, 4.0, 0.25];
         std::fs::create_dir_all(&dir)?;
         write_safetensors(
@@ -1598,7 +2418,10 @@ mod tests {
                     "w_scale_inv",
                     "F32",
                     vec![2, 2],
-                    scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+                    scales
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>(),
                 ),
             ],
         )?;
@@ -1627,19 +2450,40 @@ mod tests {
         assert!(rep.imported_int4 > 0 && rep.imported_int8 > 0 && rep.imported_float > 0);
 
         let st = SafeTensors::open(&out)?;
-        assert!(st.has("model.layers.1.mlp.experts.0.gate_proj.weight"), "stem renamed to model.");
-        assert!(st.has("model.layers.1.mlp.experts.0.gate_proj.weight.qs"), "experts carry int4 scales");
-        assert!(st.has("model.layers.2.self_attn.indexer_projections.wk"), "indexer projections renamed");
+        assert!(
+            st.has("model.layers.1.mlp.experts.0.gate_proj.weight"),
+            "stem renamed to model."
+        );
+        assert!(
+            st.has("model.layers.1.mlp.experts.0.gate_proj.weight.qs"),
+            "experts carry int4 scales"
+        );
+        assert!(
+            st.has("model.layers.2.self_attn.indexer_projections.wk"),
+            "indexer projections renamed"
+        );
         assert!(st.has("model.layers.0.hc_attn_fn.qs"), "hc fn is int8+qs");
-        assert!(st.has("model.layers.4.eh_proj.weight"), "the MTP head layer travels");
-        assert!(!st.has("model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv"), "scales are folded, not copied");
-        assert!(!st.has("model.language_model.embed_tokens.weight"), "no language_model stem survives");
+        assert!(
+            st.has("model.layers.4.eh_proj.weight"),
+            "the MTP head layer travels"
+        );
+        assert!(
+            !st.has("model.layers.1.mlp.experts.0.gate_proj.weight_scale_inv"),
+            "scales are folded, not copied"
+        );
+        assert!(
+            !st.has("model.language_model.embed_tokens.weight"),
+            "no language_model stem survives"
+        );
 
         let mut m = peregrine_model::Model::load(&out)?;
         let mut greedy = peregrine_model::Sampler::new(0.0, 0.9, 1);
         let toks = m.generate(&[1, 5, 9], 4, &mut greedy)?;
         assert_eq!(toks.len(), 4, "the imported container must decode");
-        assert!(toks.iter().all(|&t| (0..32).contains(&t)), "tokens in vocab: {toks:?}");
+        assert!(
+            toks.iter().all(|&t| (0..32).contains(&t)),
+            "tokens in vocab: {toks:?}"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())

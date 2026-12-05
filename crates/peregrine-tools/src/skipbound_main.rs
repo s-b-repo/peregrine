@@ -77,20 +77,32 @@ fn parse(argv: &[String]) -> Result<Args, Error> {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
-            s if s.starts_with("--") => return Err(Error::Format(format!("unknown flag {s}\n\n{USAGE}"))),
+            s if s.starts_with("--") => {
+                return Err(Error::Format(format!("unknown flag {s}\n\n{USAGE}")))
+            }
             s => positional.push(PathBuf::from(s)),
         }
     }
     let indir = positional.into_iter().next();
     if bounds.is_none() && indir.is_none() {
-        return Err(Error::Format(format!("a model directory is required\n\n{USAGE}")));
+        return Err(Error::Format(format!(
+            "a model directory is required\n\n{USAGE}"
+        )));
     }
     if bounds.is_some() && out.is_some() {
         // Rewriting a sidecar from itself is a lossy copy pretending to be a
         // computation; refuse rather than let a stale file masquerade as fresh.
-        return Err(Error::Format(format!("--bounds and --out are mutually exclusive\n\n{USAGE}")));
+        return Err(Error::Format(format!(
+            "--bounds and --out are mutually exclusive\n\n{USAGE}"
+        )));
     }
-    Ok(Args { indir, trace, out, no_write, bounds })
+    Ok(Args {
+        indir,
+        trace,
+        out,
+        no_write,
+        bounds,
+    })
 }
 
 fn run() -> Result<(), Error> {
@@ -104,7 +116,11 @@ fn run() -> Result<(), Error> {
     let bounds = match (&args.bounds, &args.indir) {
         (Some(sidecar), _) => {
             let b = load_bounds(sidecar)?;
-            eprintln!("peregrine-skipbound: loaded {} expert bounds from {}", b.c.len(), sidecar.display());
+            eprintln!(
+                "peregrine-skipbound: loaded {} expert bounds from {}",
+                b.c.len(),
+                sidecar.display()
+            );
             b
         }
         (None, Some(indir)) => {
@@ -112,7 +128,10 @@ fn run() -> Result<(), Error> {
             let b = compute_bounds(indir)?;
             eprintln!("peregrine-skipbound: {} experts bounded", b.c.len());
             if !args.no_write {
-                let out = args.out.clone().unwrap_or_else(|| indir.join("expert_bounds.json"));
+                let out = args
+                    .out
+                    .clone()
+                    .unwrap_or_else(|| indir.join("expert_bounds.json"));
                 let bytes = serde_json::to_vec_pretty(&b.to_json())
                     .map_err(|e| Error::Format(format!("serialize bounds: {e}")))?;
                 peregrine_core::durable::write_atomic(&out, &bytes)?;
@@ -121,7 +140,11 @@ fn run() -> Result<(), Error> {
             b
         }
         // parse() guarantees one of the two is present.
-        (None, None) => return Err(Error::Format(format!("a model directory is required\n\n{USAGE}"))),
+        (None, None) => {
+            return Err(Error::Format(format!(
+                "a model directory is required\n\n{USAGE}"
+            )))
+        }
     };
 
     match args.trace {

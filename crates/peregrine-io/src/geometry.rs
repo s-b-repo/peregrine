@@ -47,7 +47,11 @@ pub struct Geometry {
 
 impl Default for Geometry {
     fn default() -> Geometry {
-        Geometry { optimal: ASSUMED_OPTIMAL, minimum: crate::slab::ALIGN as u64, probed: false }
+        Geometry {
+            optimal: ASSUMED_OPTIMAL,
+            minimum: crate::slab::ALIGN as u64,
+            probed: false,
+        }
     }
 }
 
@@ -152,7 +156,11 @@ impl AlignCost {
              [align] padding: {:.2} MB ({:.2}% container inflation)\n",
             self.regions,
             g.optimal / 1024,
-            if g.probed { " (probed)" } else { " (ASSUMED — sysfs said nothing)" },
+            if g.probed {
+                " (probed)"
+            } else {
+                " (ASSUMED — sysfs said nothing)"
+            },
             self.units_now,
             self.units_aligned,
             100.0 * self.units_saved(),
@@ -217,7 +225,10 @@ impl AlignCost {
 /// against a hypothetical where every region is independently aligned in place
 /// would understate the padding by ignoring that they share a file.
 pub fn align_cost(g: &Geometry, regions: &[(u64, u64)]) -> AlignCost {
-    let mut c = AlignCost { regions: regions.len() as u64, ..AlignCost::default() };
+    let mut c = AlignCost {
+        regions: regions.len() as u64,
+        ..AlignCost::default()
+    };
     let mut cursor = 0u64;
     for &(off, len) in regions {
         if len == 0 {
@@ -250,7 +261,10 @@ fn parent_device(name: &str) -> String {
     // NVMe: the partition suffix is `p<N>` after the namespace.
     if let Some(idx) = name.rfind('p') {
         let (head, tail) = name.split_at(idx);
-        if head.starts_with("nvme") && tail.len() > 1 && tail[1..].chars().all(|c| c.is_ascii_digit()) {
+        if head.starts_with("nvme")
+            && tail.len() > 1
+            && tail[1..].chars().all(|c| c.is_ascii_digit())
+        {
             return head.to_string();
         }
     }
@@ -283,7 +297,9 @@ fn parent_device(name: &str) -> String {
 #[cfg(target_os = "linux")]
 pub fn probe(path: &Path) -> Geometry {
     let mut g = Geometry::default();
-    let Some(dev) = device_name(path) else { return g };
+    let Some(dev) = device_name(path) else {
+        return g;
+    };
     let dev = parent_device(&dev);
     // `optimal_io_size` is the drive's preferred transfer; it is legitimately 0
     // on devices that decline to advertise one, which `sysfs_u64` filters out.
@@ -323,7 +339,9 @@ fn device_name(path: &Path) -> Option<String> {
     // Kernel encoding: sysfs exposes `<major>:<minor>` under /sys/dev/block.
     let (major, minor) = (libc::major(dev), libc::minor(dev));
     let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-    link.file_name().and_then(|n| n.to_str()).map(|s| s.to_string())
+    link.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_string())
 }
 
 #[cfg(test)]
@@ -335,11 +353,19 @@ mod tests {
         // The entire premise, stated as arithmetic: the same length costs more
         // when it starts mid-unit. If this were not true there would be nothing
         // for the layout writer to buy.
-        let g = Geometry { optimal: 128 * 1024, minimum: 4096, probed: true };
+        let g = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
         let len = 128 * 1024;
         assert_eq!(g.units_touched(0, len), 1, "an aligned read is one unit");
         assert_eq!(g.units_touched(4096, len), 2, "a straddling read is two");
-        assert_eq!(g.units_aligned(len), 1, "the floor is what alignment reaches");
+        assert_eq!(
+            g.units_aligned(len),
+            1,
+            "the floor is what alignment reaches"
+        );
     }
 
     #[test]
@@ -347,17 +373,33 @@ mod tests {
         // Using the exclusive end would inflate the "before" side of every
         // comparison, which is the direction that would make alignment look
         // better than it is.
-        let g = Geometry { optimal: 1024, minimum: 512, probed: true };
+        let g = Geometry {
+            optimal: 1024,
+            minimum: 512,
+            probed: true,
+        };
         assert_eq!(g.units_touched(0, 1024), 1);
         assert_eq!(g.units_touched(0, 1025), 2);
         assert_eq!(g.units_touched(1024, 1024), 1);
-        assert_eq!(g.units_touched(0, 0), 0, "a zero-length read touches nothing");
+        assert_eq!(
+            g.units_touched(0, 0),
+            0,
+            "a zero-length read touches nothing"
+        );
     }
 
     #[test]
     fn padding_reaches_the_next_boundary_and_no_further() {
-        let g = Geometry { optimal: 4096, minimum: 512, probed: true };
-        assert_eq!(g.pad_to_boundary(0), 0, "an aligned offset needs no padding");
+        let g = Geometry {
+            optimal: 4096,
+            minimum: 512,
+            probed: true,
+        };
+        assert_eq!(
+            g.pad_to_boundary(0),
+            0,
+            "an aligned offset needs no padding"
+        );
         assert_eq!(g.pad_to_boundary(1), 4095);
         assert_eq!(g.pad_to_boundary(4096), 0);
         assert_eq!(g.pad_to_boundary(4097), 4095);
@@ -369,9 +411,17 @@ mod tests {
         // drive's optimal transfer is at or below the 4096 O_DIRECT already
         // uses, there is nothing to win and the layout writer must not be
         // touched. That has to be as easy to read as a positive.
-        let small = Geometry { optimal: 4096, minimum: 4096, probed: true };
+        let small = Geometry {
+            optimal: 4096,
+            minimum: 4096,
+            probed: true,
+        };
         assert!(!small.worth_aligning());
-        let big = Geometry { optimal: 128 * 1024, minimum: 4096, probed: true };
+        let big = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
         assert!(big.worth_aligning());
     }
 
@@ -386,43 +436,87 @@ mod tests {
         // Recorded as a corrected expectation rather than tuned away: the point
         // of pricing the trade was to find out, and "my prior was wrong" is the
         // result.
-        let g = Geometry { optimal: 128 * 1024, minimum: 4096, probed: true };
-        let regions: Vec<(u64, u64)> = (0..600).map(|i| (i * 3_000_000 + 4096, 3_000_000)).collect();
+        let g = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
+        let regions: Vec<(u64, u64)> = (0..600)
+            .map(|i| (i * 3_000_000 + 4096, 3_000_000))
+            .collect();
         let c = align_cost(&g, &regions);
-        assert!(c.units_now > c.units_aligned, "a straddling layout must cost more units");
+        assert!(
+            c.units_now > c.units_aligned,
+            "a straddling layout must cost more units"
+        );
         assert!(
             (0.02..0.10).contains(&c.units_saved()),
             "expected a few percent of units, got {}",
             c.units_saved()
         );
-        assert!(c.disk_cost() < c.units_saved(), "the padding must be the cheaper side here");
-        assert!(c.verdict(&g).contains("worth measuring for real"), "{}", c.verdict(&g));
+        assert!(
+            c.disk_cost() < c.units_saved(),
+            "the padding must be the cheaper side here"
+        );
+        assert!(
+            c.verdict(&g).contains("worth measuring for real"),
+            "{}",
+            c.verdict(&g)
+        );
     }
 
     #[test]
     fn small_regions_are_where_the_saving_would_be() {
         // The other side, so the tool is not merely always-positive: regions
         // near the unit size straddle badly, and the saving is a large share.
-        let g = Geometry { optimal: 128 * 1024, minimum: 4096, probed: true };
-        let regions: Vec<(u64, u64)> = (0..600).map(|i| (i * 140_000 + 64 * 1024, 130_000)).collect();
+        let g = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
+        let regions: Vec<(u64, u64)> = (0..600)
+            .map(|i| (i * 140_000 + 64 * 1024, 130_000))
+            .collect();
         let c = align_cost(&g, &regions);
-        assert_eq!(c.units_aligned, 600, "each region fits in one unit when aligned");
+        assert_eq!(
+            c.units_aligned, 600,
+            "each region fits in one unit when aligned"
+        );
         // 1197, not 1200: three of the 600 starts happen to land on a unit
         // boundary and cost only one. Asserting the exact multiple would be
         // asserting a coincidence of the fixture rather than the effect.
-        assert!(c.units_now > 600, "most regions must straddle as laid out: {}", c.units_now);
-        assert!(c.units_saved() > 0.3, "expected a large saving, got {}", c.units_saved());
+        assert!(
+            c.units_now > 600,
+            "most regions must straddle as laid out: {}",
+            c.units_now
+        );
+        assert!(
+            c.units_saved() > 0.3,
+            "expected a large saving, got {}",
+            c.units_saved()
+        );
     }
 
     #[test]
     fn a_layout_already_on_boundaries_has_nothing_to_win() {
         // The genuine no-op case: every region already starts on a unit.
-        let g = Geometry { optimal: 128 * 1024, minimum: 4096, probed: true };
+        let g = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
         let regions: Vec<(u64, u64)> = (0..64).map(|i| (i * 128 * 1024, 128 * 1024)).collect();
         let c = align_cost(&g, &regions);
-        assert_eq!(c.units_now, c.units_aligned, "an aligned layout is its own floor");
+        assert_eq!(
+            c.units_now, c.units_aligned,
+            "an aligned layout is its own floor"
+        );
         assert_eq!(c.pad_bytes, 0);
-        assert!(c.verdict(&g).contains("nothing to win"), "{}", c.verdict(&g));
+        assert!(
+            c.verdict(&g).contains("nothing to win"),
+            "{}",
+            c.verdict(&g)
+        );
     }
 
     #[test]
@@ -431,13 +525,24 @@ mod tests {
         // reason is opposite. Printing the large-region explanation here — as
         // the first version did — reads as reassurance next to an inflation
         // figure in the thousands of percent.
-        let g = Geometry { optimal: 128 * 1024, minimum: 4096, probed: true };
+        let g = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
         let regions: Vec<(u64, u64)> = (0..72).map(|i| (i * 64, 53)).collect();
         let c = align_cost(&g, &regions);
         let v = c.verdict(&g);
         assert!(v.contains("ruinous"), "{v}");
-        assert!(!v.contains("Regions are large"), "the wrong explanation must not appear: {v}");
-        assert!(c.disk_cost() > 100.0, "padding dwarfs the data here: {}", c.disk_cost());
+        assert!(
+            !v.contains("Regions are large"),
+            "the wrong explanation must not appear: {v}"
+        );
+        assert!(
+            c.disk_cost() > 100.0,
+            "padding dwarfs the data here: {}",
+            c.disk_cost()
+        );
     }
 
     #[test]
@@ -447,20 +552,39 @@ mod tests {
         let g = Geometry::default();
         let c = align_cost(&g, &[(4096, 1_000_000)]);
         assert!(c.verdict(&g).contains("ASSUMED"), "{}", c.verdict(&g));
-        let probed = Geometry { probed: true, ..Geometry::default() };
-        assert!(c.verdict(&probed).contains("(probed)"), "{}", c.verdict(&probed));
+        let probed = Geometry {
+            probed: true,
+            ..Geometry::default()
+        };
+        assert!(
+            c.verdict(&probed).contains("(probed)"),
+            "{}",
+            c.verdict(&probed)
+        );
     }
 
     #[test]
     fn a_device_that_cannot_benefit_short_circuits_the_verdict() {
-        let g = Geometry { optimal: 4096, minimum: 4096, probed: true };
+        let g = Geometry {
+            optimal: 4096,
+            minimum: 4096,
+            probed: true,
+        };
         let c = align_cost(&g, &[(1234, 1_000_000)]);
-        assert!(c.verdict(&g).contains("closed for this device"), "{}", c.verdict(&g));
+        assert!(
+            c.verdict(&g).contains("closed for this device"),
+            "{}",
+            c.verdict(&g)
+        );
     }
 
     #[test]
     fn zero_length_regions_do_not_inflate_the_count() {
-        let g = Geometry { optimal: 4096, minimum: 512, probed: true };
+        let g = Geometry {
+            optimal: 4096,
+            minimum: 512,
+            probed: true,
+        };
         let c = align_cost(&g, &[(0, 0), (0, 4096)]);
         assert_eq!(c.units_now, 1, "an empty region touches nothing");
         assert_eq!(c.data_bytes, 4096);
@@ -492,8 +616,16 @@ mod tests {
         // fails silently: the mangled name probes nothing and falls back to the
         // assumed constant, which looks exactly like a device that advertises
         // none. Both of these are whole devices.
-        assert_eq!(parent_device("dm-0"), "dm-0", "device-mapper names end in a digit");
-        assert_eq!(parent_device("md0"), "md0", "md0 is a RAID array, not a partition of `md`");
+        assert_eq!(
+            parent_device("dm-0"),
+            "dm-0",
+            "device-mapper names end in a digit"
+        );
+        assert_eq!(
+            parent_device("md0"),
+            "md0",
+            "md0 is a RAID array, not a partition of `md`"
+        );
         assert_eq!(parent_device("loop3"), "loop3");
     }
 
@@ -503,7 +635,10 @@ mod tests {
         // Whatever this box reports, the result has to be self-consistent:
         // a positive granularity and a minimum that does not exceed it.
         let g = probe(std::path::Path::new("."));
-        assert!(g.optimal > 0, "a zero granularity would divide by zero downstream");
+        assert!(
+            g.optimal > 0,
+            "a zero granularity would divide by zero downstream"
+        );
         assert!(g.minimum > 0);
         if g.probed {
             assert!(

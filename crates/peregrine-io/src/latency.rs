@@ -60,7 +60,12 @@ impl Default for Histogram {
 
 impl Histogram {
     pub fn new() -> Histogram {
-        Histogram { buckets: vec![0; BUCKETS], count: 0, sum_us: 0, max_us: 0 }
+        Histogram {
+            buckets: vec![0; BUCKETS],
+            count: 0,
+            sum_us: 0,
+            max_us: 0,
+        }
     }
 
     /// Bucket index for a microsecond value.
@@ -170,7 +175,11 @@ impl Histogram {
                 // Naming it unsupported rather than omitting it: a missing
                 // column reads as an oversight, and a printed one reads as a
                 // measurement. Neither is true.
-                format!("{name}=n/a({}<{}) ", self.count, (1.0 / (1.0 - v)).ceil() as u64)
+                format!(
+                    "{name}=n/a({}<{}) ",
+                    self.count,
+                    (1.0 / (1.0 - v)).ceil() as u64
+                )
             }
         };
         format!(
@@ -253,7 +262,10 @@ impl Faults {
         if rc != 0 {
             return Faults::default();
         }
-        Faults { minor: ru.ru_minflt.max(0) as u64, major: ru.ru_majflt.max(0) as u64 }
+        Faults {
+            minor: ru.ru_minflt.max(0) as u64,
+            major: ru.ru_majflt.max(0) as u64,
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -292,7 +304,11 @@ impl Default for FaultWindow {
 
 impl FaultWindow {
     pub fn new() -> FaultWindow {
-        FaultWindow { hist: Histogram::new(), start: Faults::now(), accumulated: Faults::default() }
+        FaultWindow {
+            hist: Histogram::new(),
+            start: Faults::now(),
+            accumulated: Faults::default(),
+        }
     }
 
     /// Fold the faults taken since the last call into the window and rearm.
@@ -320,7 +336,9 @@ impl FaultWindow {
     pub fn report(&self, label: &str) -> String {
         let mut s = self.hist.report(label);
         if !FAULTS_AVAILABLE {
-            s.push_str("[latency] fault split unavailable on this platform (needs RUSAGE_THREAD)\n");
+            s.push_str(
+                "[latency] fault split unavailable on this platform (needs RUSAGE_THREAD)\n",
+            );
             return s;
         }
         s.push_str(&format!(
@@ -377,7 +395,9 @@ mod tests {
         // A non-monotonic index would silently mis-order percentiles, which is
         // the one defect a histogram cannot survive.
         let mut last = 0usize;
-        for us in [0u64, 1, 3, 4, 5, 7, 8, 9, 16, 100, 1_000, 200_000, 1_000_000, 16_000_000] {
+        for us in [
+            0u64, 1, 3, 4, 5, 7, 8, 9, 16, 100, 1_000, 200_000, 1_000_000, 16_000_000,
+        ] {
             let i = Histogram::index(us);
             assert!(i >= last, "index({us}) = {i} went backwards from {last}");
             assert!(i < BUCKETS, "index({us}) = {i} overflows the table");
@@ -407,14 +427,22 @@ mod tests {
         for _ in 0..20 {
             h.record(200_000);
         }
-        assert!(h.percentile(0.50) < 200, "p50 must stay fast: {}", h.percentile(0.50));
+        assert!(
+            h.percentile(0.50) < 200,
+            "p50 must stay fast: {}",
+            h.percentile(0.50)
+        );
         assert!(
             h.percentile(0.999) >= 100_000,
             "p99.9 must show the stall, got {}",
             h.percentile(0.999)
         );
         assert_eq!(h.max_us(), 200_000);
-        assert!(h.tail_ratio() > 10.0, "p99/p50 must expose the tail, got {}", h.tail_ratio());
+        assert!(
+            h.tail_ratio() > 10.0,
+            "p99/p50 must expose the tail, got {}",
+            h.tail_ratio()
+        );
         // And the trap the first version of `tail_ratio` fell into: with the
         // outliers inflating the mean, p99/mean UNDERSTATES the tail. Pinned so
         // nobody reintroduces the mean as the denominator.
@@ -432,9 +460,21 @@ mod tests {
         for us in 1..=1000 {
             h.record(us);
         }
-        assert!(h.percentile(0.99) >= 990, "p99 understated: {}", h.percentile(0.99));
-        assert!(h.percentile(1.0) >= 1000, "p100 understated: {}", h.percentile(1.0));
-        assert!(h.percentile(0.5) >= 500, "p50 understated: {}", h.percentile(0.5));
+        assert!(
+            h.percentile(0.99) >= 990,
+            "p99 understated: {}",
+            h.percentile(0.99)
+        );
+        assert!(
+            h.percentile(1.0) >= 1000,
+            "p100 understated: {}",
+            h.percentile(1.0)
+        );
+        assert!(
+            h.percentile(0.5) >= 500,
+            "p50 understated: {}",
+            h.percentile(0.5)
+        );
     }
 
     #[test]
@@ -459,12 +499,22 @@ mod tests {
         }
         w.hist.record(500_000);
         w.checkpoint();
-        assert!(w.hist.tail_ratio() < 10.0, "p99 genuinely cannot see one stall in 100");
-        assert!(w.hist.max_ratio() >= 10.0, "max/p50 must see it: {}", w.hist.max_ratio());
+        assert!(
+            w.hist.tail_ratio() < 10.0,
+            "p99 genuinely cannot see one stall in 100"
+        );
+        assert!(
+            w.hist.max_ratio() >= 10.0,
+            "max/p50 must see it: {}",
+            w.hist.max_ratio()
+        );
         if FAULTS_AVAILABLE {
             let r = w.report("stream");
             assert!(r.contains("p99 cannot resolve at this sample count"), "{r}");
-            assert!(!r.contains("no fat tail"), "a rare stall must not read as flat: {r}");
+            assert!(
+                !r.contains("no fat tail"),
+                "a rare stall must not read as flat: {r}"
+            );
         }
     }
 
@@ -477,7 +527,10 @@ mod tests {
         }
         let r = h.report("tiny");
         assert!(r.contains("p99=n/a"), "p99 needs 100 samples: {r}");
-        assert!(r.contains("p50="), "p50 is supported at n=20 and must still print: {r}");
+        assert!(
+            r.contains("p50="),
+            "p50 is supported at n=20 and must still print: {r}"
+        );
         assert!(!h.supports(0.99) && h.supports(0.5));
     }
 
@@ -557,14 +610,17 @@ mod tests {
         let d = b.since(a);
         assert_eq!(d.minor, b.minor - a.minor);
         if FAULTS_AVAILABLE {
-            assert!(d.minor > 0, "backing 64 MB took no minor faults — the counter is inert");
+            assert!(
+                d.minor > 0,
+                "backing 64 MB took no minor faults — the counter is inert"
+            );
         }
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod ring_wiring_tests {
-    use crate::ring::{ReadReq, Reactor};
+    use crate::ring::{Reactor, ReadReq};
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
 
@@ -609,16 +665,28 @@ mod ring_wiring_tests {
         std::env::remove_var("COLI_IO_LATENCY");
         let mut off = Reactor::new(8)?;
         read_four(&mut off)?;
-        assert!(off.latency().is_none(), "the default path must not allocate a window");
+        assert!(
+            off.latency().is_none(),
+            "the default path must not allocate a window"
+        );
 
         // On: the knob gates construction, so it is set before `new`.
         std::env::set_var("COLI_IO_LATENCY", "1");
         let mut on = Reactor::new(8)?;
         std::env::remove_var("COLI_IO_LATENCY");
         read_four(&mut on)?;
-        let l = on.latency().ok_or_else(|| std::io::Error::other("sampling was enabled at construction"))?;
-        assert_eq!(l.hist.count(), 4, "one sample per completed read, not one per wave");
-        assert!(l.hist.max_us() < 60_000_000, "a page-cache read did not take a minute");
+        let l = on
+            .latency()
+            .ok_or_else(|| std::io::Error::other("sampling was enabled at construction"))?;
+        assert_eq!(
+            l.hist.count(),
+            4,
+            "one sample per completed read, not one per wave"
+        );
+        assert!(
+            l.hist.max_us() < 60_000_000,
+            "a page-cache read did not take a minute"
+        );
         assert!(l.report("test").contains("n=4"), "{}", l.report("test"));
 
         std::fs::remove_dir_all(&dir)?;

@@ -39,7 +39,12 @@ pub fn note_advisory_err(op: &str, err: &dyn std::fmt::Display) {
 /// thread hand-off is worth being able to switch off and measure.
 pub fn procfs_via_ring() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !matches!(std::env::var("COLI_IO_PROCFS").as_deref(), Ok("direct") | Ok("0")))
+    *V.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_IO_PROCFS").as_deref(),
+            Ok("direct") | Ok("0")
+        )
+    })
 }
 
 /// Read a `/proc` or `/sys` file as a `String`, honouring [`procfs_via_ring`].
@@ -57,8 +62,8 @@ pub fn read_proc_string(path: impl AsRef<std::path::Path>) -> std::io::Result<St
     }
 }
 
-pub mod geometry;
 pub mod cache;
+pub mod geometry;
 pub mod latency;
 pub mod mem;
 pub mod perf;
@@ -72,22 +77,24 @@ pub mod warmcache;
 pub use cache::ExpertCache;
 pub use mem::{
     advise_dontneed, advise_dontneed_slice, advise_hugepages, advise_hugepages_slice,
-    bind_local_if_enabled, current_numa_node, hugepage_disabled, mbind_to_node, page_size,
-    numa_pin_enabled, pin_current_thread, wire_resident, Wired,
+    bind_local_if_enabled, current_numa_node, hugepage_disabled, mbind_to_node, numa_pin_enabled,
+    page_size, pin_current_thread, wire_resident, Wired,
 };
 pub use perf::PerfCounter;
-pub use sensors::{energy_uj, max_temp_c, EnergyMeter};
 pub use ring::{
     fadvise_many, mmap_many, pread_many, pread_many_threaded, probe_direct, pwrite_many, read_file,
-    read_file_seq, read_region, write_file, FADV_DONTNEED, FADV_WILLNEED,
-    OwnedReadReq, Reactor, ReadReq, RegionDone, WriteReq,
+    read_file_seq, read_region, write_file, OwnedReadReq, Reactor, ReadReq, RegionDone, WriteReq,
+    FADV_DONTNEED, FADV_WILLNEED,
 };
+pub use sensors::{energy_uj, max_temp_c, EnergyMeter};
 pub use slab::{
-    align_down, align_up, pin_hook_installed, set_pin_hook, AlignedBuf, Bytes, SlabHandle, SlabPool,
-    ALIGN,
+    align_down, align_up, pin_hook_installed, set_pin_hook, AlignedBuf, Bytes, SlabHandle,
+    SlabPool, ALIGN,
 };
 pub use tier::{decay, lfru_score, pick_lfru, pick_swap, Swap};
-pub use warmcache::{CacheHit, CompressedSlab, ExpertSlab, PreparedInsert, ResidencyHint, WarmCache, PIN_PRIORITY};
+pub use warmcache::{
+    CacheHit, CompressedSlab, ExpertSlab, PreparedInsert, ResidencyHint, WarmCache, PIN_PRIORITY,
+};
 
 /// Cap glibc's per-thread malloc arenas (`M_ARENA_MAX=2`) so the many worker
 /// threads streaming ~18.9 MB expert buffers don't inflate RSS through arena
@@ -100,7 +107,9 @@ pub use warmcache::{CacheHit, CompressedSlab, ExpertSlab, PreparedInsert, Reside
 /// into `QtWeight`, and buys little on top of this arena cap.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn cap_malloc_arenas() -> bool {
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() || std::env::var_os("COLI_NO_ARENA_CAP").is_some() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_some()
+        || std::env::var_os("COLI_NO_ARENA_CAP").is_some()
+    {
         return false; // respect an explicit user setting / opt-out
     }
     // SAFETY: `mallopt` is a thread-safe glibc tuning call; `M_ARENA_MAX` bounds the

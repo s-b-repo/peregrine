@@ -425,7 +425,10 @@ impl Report {
         // happens whenever the chosen format's group size exceeds the row
         // width, since the per-group scales then cost more than the payload
         // saves. Reporting "the basis wins" there would be true and useless.
-        if b.container > 0.0 && b.residual < b.container && b.residual + b.basis_per_token >= b.container {
+        if b.container > 0.0
+            && b.residual < b.container
+            && b.residual + b.basis_per_token >= b.container
+        {
             out.push_str(&format!(
                 "\nVERDICT: beats the container ONLY while the basis stays resident ({:.3}x resident, \n\
                  {:.3}x evicted). On this engine that is the unfavourable case: the warm cache hits \n\
@@ -592,10 +595,17 @@ impl Control {
             worst
         );
         let margin = if best > 0.0 { (best - l) / best } else { 0.0 };
-        let spread = if best > 0.0 { (worst - best) / best } else { 0.0 };
+        let spread = if best > 0.0 {
+            (worst - best) / best
+        } else {
+            0.0
+        };
         out.push_str(&format!(
             "{:>22} {:>14.2}%\n{:>22} {:>14.2}%\n",
-            "learned beats best by", margin * 100.0, "shuffled spread", spread * 100.0
+            "learned beats best by",
+            margin * 100.0,
+            "shuffled spread",
+            spread * 100.0
         ));
 
         // The learned arm is fit and scored on the same experts, so a positive
@@ -713,7 +723,10 @@ fn jacobi_eigh(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
             .partial_cmp(eig.get(x).unwrap_or(&0.0))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let vals: Vec<f64> = idx.iter().map(|&k| eig.get(k).copied().unwrap_or(0.0)).collect();
+    let vals: Vec<f64> = idx
+        .iter()
+        .map(|&k| eig.get(k).copied().unwrap_or(0.0))
+        .collect();
     let mut vecs = vec![0f64; n * n];
     for (newc, &oldc) in idx.iter().enumerate() {
         for r in 0..n {
@@ -831,7 +844,11 @@ fn load_stack(
     max_experts: usize,
 ) -> Result<Option<Stack>, Error> {
     let (hidden, inter) = (cfg.hidden as usize, cfg.moe_inter as usize);
-    let (o, i) = if proj == "down_proj" { (hidden, inter) } else { (inter, hidden) };
+    let (o, i) = if proj == "down_proj" {
+        (hidden, inter)
+    } else {
+        (inter, hidden)
+    };
     let n = (cfg.n_experts as usize).min(max_experts);
     let mut experts = Vec::with_capacity(n);
     let mut container_bytes = 0usize;
@@ -846,8 +863,8 @@ fn load_stack(
                 Some(rb) => o * rb,
                 None => o * i * std::mem::size_of::<f32>(),
             };
-            container_bytes = payload
-                + info.scale_count.max(0) as usize * std::mem::size_of::<f32>();
+            container_bytes =
+                payload + info.scale_count.max(0) as usize * std::mem::size_of::<f32>();
         }
         experts.push(dequant_dense(st, &name, o, i)?);
     }
@@ -858,12 +875,21 @@ fn load_stack(
     // `down_proj` is indexed by the intermediate width; the sidecar is per
     // hidden channel at the MoE input. Falling back to ones is *unweighted*,
     // and the caller records that rather than presenting it as calibrated.
-    let cw_layer = calib.and_then(|c| c.layers.get(layer)).filter(|v| v.len() == i);
+    let cw_layer = calib
+        .and_then(|c| c.layers.get(layer))
+        .filter(|v| v.len() == i);
     let (cw, weighted) = match cw_layer {
         Some(v) => (v.clone(), true),
         None => (vec![1.0f32; i], false),
     };
-    Ok(Some(Stack { experts, container_bytes, cw, weighted, o, i }))
+    Ok(Some(Stack {
+        experts,
+        container_bytes,
+        cw,
+        weighted,
+        o,
+        i,
+    }))
 }
 
 /// Dequantize a container tensor into a dense `[o, i]` buffer.
@@ -878,7 +904,14 @@ fn dequant_dense(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<Vec
     st.read_raw(name, &mut q)?;
     let mut scale = vec![0f32; info.scale_count.max(0) as usize];
     st.read_f32(&format!("{name}.qs"), &mut scale)?;
-    let view = QtView { fmt: info.fmt, o, i, gs: info.gs as usize, q: &q, scale: &scale };
+    let view = QtView {
+        fmt: info.fmt,
+        o,
+        i,
+        gs: info.gs as usize,
+        q: &q,
+        scale: &scale,
+    };
     let mut dense = vec![0f32; o * i];
     let mut row = vec![0f32; i];
     for r in 0..o {
@@ -928,7 +961,10 @@ fn partition(stack: &Stack, mean_all: &[f32], groups: usize, how: Grouping) -> V
                     return 0.0;
                 };
                 let d = stack.dot_centred(wa, wb, mean_all);
-                let (na, nb) = (norm.get(a).copied().unwrap_or(0.0), norm.get(b).copied().unwrap_or(0.0));
+                let (na, nb) = (
+                    norm.get(a).copied().unwrap_or(0.0),
+                    norm.get(b).copied().unwrap_or(0.0),
+                );
                 if na > 0.0 && nb > 0.0 {
                     d / (na * nb)
                 } else {
@@ -944,7 +980,10 @@ fn partition(stack: &Stack, mean_all: &[f32], groups: usize, how: Grouping) -> V
                     if seeds.contains(&e) {
                         continue;
                     }
-                    let worst = seeds.iter().map(|&s| cos(e, s)).fold(f64::NEG_INFINITY, f64::max);
+                    let worst = seeds
+                        .iter()
+                        .map(|&s| cos(e, s))
+                        .fold(f64::NEG_INFINITY, f64::max);
                     if worst < best.0 {
                         best = (worst, e);
                     }
@@ -1000,7 +1039,9 @@ fn fit_group(stack: &Stack, members: &[usize], rank: usize) -> (Vec<f32>, Vec<Ve
     let (o, i) = (stack.o, stack.i);
     let mut mean = vec![0f32; o * i];
     for &e in members {
-        let Some(w) = stack.experts.get(e) else { continue };
+        let Some(w) = stack.experts.get(e) else {
+            continue;
+        };
         for (m, &v) in mean.iter_mut().zip(w.iter()) {
             *m += v;
         }
@@ -1042,7 +1083,9 @@ fn fit_group(stack: &Stack, members: &[usize], rank: usize) -> (Vec<f32>, Vec<Ve
         let mut dir = vec![0f32; o * i];
         for (a, &ea) in members.iter().enumerate() {
             let coef = vecs.get(a * n + k).copied().unwrap_or(0.0) as f32;
-            let Some(w) = stack.experts.get(ea) else { continue };
+            let Some(w) = stack.experts.get(ea) else {
+                continue;
+            };
             for (d, (&wv, &mv)) in dir.iter_mut().zip(w.iter().zip(mean.iter())) {
                 *d += coef * (wv - mv);
             }
@@ -1099,10 +1142,10 @@ fn measure_arm(stack: &Stack, layer: usize, proj: &str, cfg: &FitConfig) -> Arm 
     };
     // Residual and baseline byte costs are per expert and identical across
     // experts, so they are computed once from the shapes.
-    arm.residual_bytes =
-        cfg.residual.payload_bytes(o, i) + cfg.residual.scale_count(o, i) * std::mem::size_of::<f32>();
-    arm.baseline_bytes =
-        cfg.baseline.payload_bytes(o, i) + cfg.baseline.scale_count(o, i) * std::mem::size_of::<f32>();
+    arm.residual_bytes = cfg.residual.payload_bytes(o, i)
+        + cfg.residual.scale_count(o, i) * std::mem::size_of::<f32>();
+    arm.baseline_bytes = cfg.baseline.payload_bytes(o, i)
+        + cfg.baseline.scale_count(o, i) * std::mem::size_of::<f32>();
 
     for members in &parts {
         let (mean, basis) = fit_group(stack, members, cfg.rank);
@@ -1111,7 +1154,9 @@ fn measure_arm(stack: &Stack, layer: usize, proj: &str, cfg: &FitConfig) -> Arm 
         // error into the term this measurement deliberately isolates.
         arm.basis_bytes += (1 + basis.len()) * o * i * std::mem::size_of::<f32>();
         for &e in members {
-            let Some(w) = stack.experts.get(e) else { continue };
+            let Some(w) = stack.experts.get(e) else {
+                continue;
+            };
             let recon = reconstruct(stack, w, &mean, &basis);
             let delta: Vec<f32> = w.iter().zip(recon.iter()).map(|(&a, &b)| a - b).collect();
             let delta_hat = cfg.residual.roundtrip(&delta, o, i);
@@ -1137,7 +1182,10 @@ pub struct Scope {
 
 impl Default for Scope {
     fn default() -> Scope {
-        Scope { layers: 2, experts: 0 }
+        Scope {
+            layers: 2,
+            experts: 0,
+        }
     }
 }
 
@@ -1152,8 +1200,16 @@ pub fn measure(
     let st = SafeTensors::open(indir)?;
     let first = cfg.first_dense as usize;
     let last = cfg.n_layers as usize;
-    let want = if scope.layers == 0 { last - first } else { scope.layers.min(last - first) };
-    let max_e = if scope.experts == 0 { usize::MAX } else { scope.experts };
+    let want = if scope.layers == 0 {
+        last - first
+    } else {
+        scope.layers.min(last - first)
+    };
+    let max_e = if scope.experts == 0 {
+        usize::MAX
+    } else {
+        scope.experts
+    };
     let mut rep = Report {
         topk: cfg.topk.max(0) as usize,
         sparse_layers: want,
@@ -1209,7 +1265,10 @@ pub fn measure_control(
         arm.grouping = Grouping::Shuffled(rng.next());
         draws.push(measure(indir, calib, &arm, scope)?);
     }
-    Ok(Control { learned, shuffled: draws })
+    Ok(Control {
+        learned,
+        shuffled: draws,
+    })
 }
 
 #[cfg(test)]
@@ -1222,15 +1281,28 @@ mod tests {
     fn clustered(n: usize, clusters: usize, o: usize, i: usize, shared: f32, noise: f32) -> Stack {
         let mut rng = Rng(0x5EED_C105);
         let centres: Vec<Vec<f32>> = (0..clusters.max(1))
-            .map(|_| (0..o * i).map(|_| shared * ((rng.next() % 2000) as f32 / 1000.0 - 1.0)).collect())
+            .map(|_| {
+                (0..o * i)
+                    .map(|_| shared * ((rng.next() % 2000) as f32 / 1000.0 - 1.0))
+                    .collect()
+            })
             .collect();
         let experts = (0..n)
             .map(|e| {
                 let c = centres[e % clusters.max(1)].clone();
-                c.iter().map(|&v| v + noise * ((rng.next() % 2000) as f32 / 1000.0 - 1.0)).collect()
+                c.iter()
+                    .map(|&v| v + noise * ((rng.next() % 2000) as f32 / 1000.0 - 1.0))
+                    .collect()
             })
             .collect();
-        Stack { experts, container_bytes: o * i / 2, cw: vec![1.0; i], weighted: false, o, i }
+        Stack {
+            experts,
+            container_bytes: o * i / 2,
+            cw: vec![1.0; i],
+            weighted: false,
+            o,
+            i,
+        }
     }
 
     /// A stack whose experts genuinely share a direction, plus per-expert noise.
@@ -1248,7 +1320,14 @@ mod tests {
                     .collect()
             })
             .collect();
-        Stack { experts, container_bytes: o * i / 2, cw: vec![1.0; i], weighted: false, o, i }
+        Stack {
+            experts,
+            container_bytes: o * i / 2,
+            cw: vec![1.0; i],
+            weighted: false,
+            o,
+            i,
+        }
     }
 
     #[test]
@@ -1268,7 +1347,11 @@ mod tests {
         let delta: Vec<f32> = w.iter().zip(recon.iter()).map(|(&a, &b)| a - b).collect();
         let dhat = Target::Int4.roundtrip(&delta, stack.o, stack.i);
         let direct = stack.sq_err(&delta, &dhat);
-        let full: Vec<f32> = recon.iter().zip(dhat.iter()).map(|(&a, &b)| a + b).collect();
+        let full: Vec<f32> = recon
+            .iter()
+            .zip(dhat.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
         let composed = stack.sq_err(w, &full);
         assert!(
             (direct - composed).abs() <= 1e-6 * direct.max(1e-12),
@@ -1290,7 +1373,9 @@ mod tests {
             let (mean, basis) = fit_group(&stack, members, rank);
             let mut energy = 0.0;
             for &e in members {
-                let Some(w) = stack.experts.get(e) else { continue };
+                let Some(w) = stack.experts.get(e) else {
+                    continue;
+                };
                 let recon = reconstruct(&stack, w, &mean, &basis);
                 energy += stack.sq_err(w, &recon);
             }
@@ -1315,10 +1400,17 @@ mod tests {
         let c = partition(&stack, &mean_all, 3, Grouping::Shuffled(9));
         assert_ne!(a, c, "different seeds must give different partitions");
         for p in [&a, &b, &c] {
-            assert!(p.iter().all(|g| !g.is_empty()), "an empty group changes the effective rank budget");
+            assert!(
+                p.iter().all(|g| !g.is_empty()),
+                "an empty group changes the effective rank budget"
+            );
             let mut all: Vec<usize> = p.iter().flatten().copied().collect();
             all.sort_unstable();
-            assert_eq!(all, (0..stack.experts.len()).collect::<Vec<_>>(), "every expert exactly once");
+            assert_eq!(
+                all,
+                (0..stack.experts.len()).collect::<Vec<_>>(),
+                "every expert exactly once"
+            );
         }
     }
 
@@ -1335,13 +1427,23 @@ mod tests {
         if let Some(v) = hat.get_mut(0) {
             *v += 1.0; // perturb column 0 only
         }
-        let flat = Stack { cw: vec![1.0; base.i], ..synthetic(4, 2, 4, 1.0, 0.3) };
+        let flat = Stack {
+            cw: vec![1.0; base.i],
+            ..synthetic(4, 2, 4, 1.0, 0.3)
+        };
         let mut cold = vec![1.0f32; base.i];
         if let Some(c) = cold.get_mut(0) {
             *c = 0.0; // column 0 is never excited
         }
-        let weighted = Stack { cw: cold, weighted: true, ..synthetic(4, 2, 4, 1.0, 0.3) };
-        assert!(flat.sq_err(&w, &hat) > 0.0, "a flat weighting must see the perturbation");
+        let weighted = Stack {
+            cw: cold,
+            weighted: true,
+            ..synthetic(4, 2, 4, 1.0, 0.3)
+        };
+        assert!(
+            flat.sq_err(&w, &hat) > 0.0,
+            "a flat weighting must see the perturbation"
+        );
         assert_eq!(
             weighted.sq_err(&w, &hat),
             0.0,
@@ -1383,14 +1485,24 @@ mod tests {
         // behaviour but a different assertion.
         let rep = report(4.0, 1.0, 50, 50, 100, 50);
         let v = rep.verdict();
-        assert!(v.contains("moved the entropy around"), "expected the entropy verdict, got:\n{v}");
-        assert!(rep.read_amplification() < 1.0, "bytes did fall vs the container — the verdict is not about rate");
+        assert!(
+            v.contains("moved the entropy around"),
+            "expected the entropy verdict, got:\n{v}"
+        );
+        assert!(
+            rep.read_amplification() < 1.0,
+            "bytes did fall vs the container — the verdict is not about rate"
+        );
     }
 
     #[test]
     fn a_residual_that_quantizes_better_is_reported_as_a_win() {
         let rep = report(0.4, 1.0, 50, 50, 100, 10);
-        assert!(rep.verdict().contains("worth pursuing"), "{}", rep.verdict());
+        assert!(
+            rep.verdict().contains("worth pursuing"),
+            "{}",
+            rep.verdict()
+        );
     }
 
     #[test]
@@ -1403,8 +1515,14 @@ mod tests {
         // were, so it gets its own branch rather than a footnote.
         let rep = report(1.0, 0.0, 50, 50, 100, 10);
         let v = rep.verdict();
-        assert!(v.contains("DEGENERATE BASELINE"), "a lossless baseline must be refused: {v}");
-        assert!(!v.contains("worth pursuing"), "it must not also render a verdict: {v}");
+        assert!(
+            v.contains("DEGENERATE BASELINE"),
+            "a lossless baseline must be refused: {v}"
+        );
+        assert!(
+            !v.contains("worth pursuing"),
+            "it must not also render a verdict: {v}"
+        );
     }
 
     #[test]
@@ -1414,7 +1532,11 @@ mod tests {
         // Both arms stay under the container so the container guard, which is
         // checked first and deliberately outranks this one, does not fire.
         let rep = report(0.1, 1.0, 90, 50, 100, 1);
-        assert!(rep.verdict().contains("no rate saving"), "{}", rep.verdict());
+        assert!(
+            rep.verdict().contains("no rate saving"),
+            "{}",
+            rep.verdict()
+        );
     }
 
     #[test]
@@ -1426,7 +1548,11 @@ mod tests {
         if let Some(a) = rep.arms.first_mut() {
             a.signal = 0.0;
         }
-        assert!(rep.verdict().contains("nothing measured"), "{}", rep.verdict());
+        assert!(
+            rep.verdict().contains("nothing measured"),
+            "{}",
+            rep.verdict()
+        );
     }
 
     #[test]
@@ -1437,7 +1563,10 @@ mod tests {
         let rep = report(0.1, 1.0, 200, 200, 100, 10);
         let v = rep.verdict();
         assert!(v.contains("streams MORE than the container"), "{v}");
-        assert!(!v.contains("worth pursuing"), "a loss against doing nothing is not a win: {v}");
+        assert!(
+            !v.contains("worth pursuing"),
+            "a loss against doing nothing is not a win: {v}"
+        );
     }
 
     #[test]
@@ -1453,14 +1582,20 @@ mod tests {
         // residual 50 -> 300 and container 100 -> 600.
         let rep = report(0.1, 1.0, 50, 50, 100, 200);
         let b = rep.bytes_per_token();
-        assert!(b.residual < b.container, "the residual alone must beat the container here");
+        assert!(
+            b.residual < b.container,
+            "the residual alone must beat the container here"
+        );
         assert!(
             b.residual + b.basis_per_token >= b.container,
             "and the basis re-read must push it back over"
         );
         let v = rep.verdict();
         assert!(v.contains("ONLY while the basis stays resident"), "{v}");
-        assert!(rep.read_amplification_evicted() > rep.read_amplification(), "eviction must cost bytes");
+        assert!(
+            rep.read_amplification_evicted() > rep.read_amplification(),
+            "eviction must cost bytes"
+        );
     }
 
     #[test]
@@ -1503,14 +1638,28 @@ mod tests {
             unweighted: vec!["down_proj".into()],
         };
         let c = rep.caveats().join("\n");
-        assert!(c.contains("down_proj"), "the unweighted projection must be named: {c}");
-        assert!(c.contains("DIAGONAL"), "the diagonal approximation must always be stated: {c}");
-        assert!(c.contains("not flip rate"), "distortion must never be read as a quality gate: {c}");
+        assert!(
+            c.contains("down_proj"),
+            "the unweighted projection must be named: {c}"
+        );
+        assert!(
+            c.contains("DIAGONAL"),
+            "the diagonal approximation must always be stated: {c}"
+        );
+        assert!(
+            c.contains("not flip rate"),
+            "distortion must never be read as a quality gate: {c}"
+        );
     }
 
     /// Relative distortion of one arm over a stack, at fixed rank and groups.
     fn arm_rel(stack: &Stack, g: Grouping) -> f64 {
-        let cfg = FitConfig { rank: 1, groups: 2, grouping: g, ..FitConfig::default() };
+        let cfg = FitConfig {
+            rank: 1,
+            groups: 2,
+            grouping: g,
+            ..FitConfig::default()
+        };
         measure_arm(stack, 0, "gate_proj", &cfg).relative()
     }
 
@@ -1540,7 +1689,10 @@ mod tests {
         let stack = synthetic(8, 4, 16, 0.0, 1.0);
         let learned = arm_rel(&stack, Grouping::Learned);
         let best = best_shuffled(&stack);
-        assert!(learned > 0.0 && best.is_finite(), "both arms must measure something");
+        assert!(
+            learned > 0.0 && best.is_finite(),
+            "both arms must measure something"
+        );
         let margin = (best - learned) / best;
         assert!(
             margin < 0.15,
@@ -1590,17 +1742,39 @@ mod tests {
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "stale fixture: {e}");
         }
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let fit = FitConfig { rank: 1, groups: 1, ..FitConfig::default() };
-        let rep = measure(&dir, None, &fit, &Scope { layers: 1, experts: 0 })?;
-        assert!(!rep.arms.is_empty(), "the fixture has routed experts to factorize");
-        assert!(rep.arms.iter().all(|a| a.signal > 0.0), "a zero signal makes every relative error 0");
+        let fit = FitConfig {
+            rank: 1,
+            groups: 1,
+            ..FitConfig::default()
+        };
+        let rep = measure(
+            &dir,
+            None,
+            &fit,
+            &Scope {
+                layers: 1,
+                experts: 0,
+            },
+        )?;
+        assert!(
+            !rep.arms.is_empty(),
+            "the fixture has routed experts to factorize"
+        );
+        assert!(
+            rep.arms.iter().all(|a| a.signal > 0.0),
+            "a zero signal makes every relative error 0"
+        );
         assert!(
             rep.arms.iter().all(|a| !a.activation_weighted),
             "no sidecar was passed, so nothing may claim to be activation-weighted"
         );
         // Without a calibration sidecar every projection is unweighted, and the
         // caveat list must say so rather than letting the run read as calibrated.
-        assert_eq!(rep.unweighted.len(), PROJECTIONS.len(), "all three projections are unweighted here");
+        assert_eq!(
+            rep.unweighted.len(),
+            PROJECTIONS.len(),
+            "all three projections are unweighted here"
+        );
         assert!(!rep.verdict().is_empty());
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -1613,14 +1787,31 @@ mod tests {
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "stale fixture: {e}");
         }
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let fit = FitConfig { rank: 1, groups: 2, ..FitConfig::default() };
-        let ctl = measure_control(&dir, None, &fit, &Scope { layers: 1, experts: 0 }, 0xC0FFEE)?;
+        let fit = FitConfig {
+            rank: 1,
+            groups: 2,
+            ..FitConfig::default()
+        };
+        let ctl = measure_control(
+            &dir,
+            None,
+            &fit,
+            &Scope {
+                layers: 1,
+                experts: 0,
+            },
+            0xC0FFEE,
+        )?;
         let (l, best, worst) = ctl.relatives();
         assert!(
             l.is_finite() && best.is_finite() && worst.is_finite(),
             "every arm must produce a number: {l} {best} {worst}"
         );
-        assert_eq!(ctl.shuffled.len(), CONTROL_DRAWS, "one draw cannot separate signal from luck");
+        assert_eq!(
+            ctl.shuffled.len(),
+            CONTROL_DRAWS,
+            "one draw cannot separate signal from luck"
+        );
         // Equal rank and equal precision on every side is what makes the
         // comparison a control rather than several unrelated runs.
         for d in &ctl.shuffled {

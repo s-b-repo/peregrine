@@ -36,7 +36,9 @@ pub fn pick_lfru(heat: &[u32], last: &[u32], clock: u32, pinned: &[usize]) -> Op
     // coldest pinned slot
     let mut cold = 0usize;
     for z in 1..pinned.len() {
-        if lfru_score(heat[pinned[z]], last[pinned[z]], clock) < lfru_score(heat[pinned[cold]], last[pinned[cold]], clock) {
+        if lfru_score(heat[pinned[z]], last[pinned[z]], clock)
+            < lfru_score(heat[pinned[cold]], last[pinned[cold]], clock)
+        {
             cold = z;
         }
     }
@@ -59,7 +61,11 @@ pub fn pick_lfru(heat: &[u32], last: &[u32], clock: u32, pinned: &[usize]) -> Op
     if hs <= cs + (cs >> 2) + (4u64 << 8) {
         return None;
     }
-    Some(Swap { slot: cold, eid: hot, gain: ((hs - cs) >> 8) as i64 })
+    Some(Swap {
+        slot: cold,
+        eid: hot,
+        gain: ((hs - cs) >> 8) as i64,
+    })
 }
 
 /// Frequency-only swap pick. Port of `tier_pick_swap`.
@@ -91,7 +97,11 @@ pub fn pick_swap(heat: &[u32], pinned: &[usize]) -> Option<Swap> {
     if fh <= fc + (fc >> 2) + 4 {
         return None;
     }
-    Some(Swap { slot: cold, eid: hot, gain: fh as i64 - fc as i64 })
+    Some(Swap {
+        slot: cold,
+        eid: hot,
+        gain: fh as i64 - fc as i64,
+    })
 }
 
 /// Halve all heat counters (periodic decay). Port of `tier_decay`.
@@ -146,8 +156,16 @@ mod tests {
         // an out-of-range one used to index out of bounds (an abort in release).
         let heat = [10u32, 20, 30];
         let last = [0u32, 0, 0];
-        assert_eq!(pick_lfru(&heat, &last, 0, &[7]), None, "pinned slot past the end");
-        assert_eq!(pick_lfru(&heat, &[0u32], 0, &[0]), None, "last shorter than heat");
+        assert_eq!(
+            pick_lfru(&heat, &last, 0, &[7]),
+            None,
+            "pinned slot past the end"
+        );
+        assert_eq!(
+            pick_lfru(&heat, &[0u32], 0, &[0]),
+            None,
+            "last shorter than heat"
+        );
         assert_eq!(pick_swap(&heat, &[9]), None, "pinned slot past the end");
         // A well-formed call still works.
         assert!(pick_lfru(&heat, &last, 0, &[0]).is_some());

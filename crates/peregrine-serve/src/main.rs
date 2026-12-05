@@ -221,7 +221,11 @@ impl ServerInfo {
             .get_or_init(|| async {
                 let dir = self.model_dir.clone();
                 let id = model_id.to_string();
-                match tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&dir, false)).await {
+                match tokio::task::spawn_blocking(move || {
+                    identity::ModelIdentity::compute(&dir, false)
+                })
+                .await
+                {
                     Ok(Ok(ident)) => ident.to_json(&id),
                     Ok(Err(e)) => serde_json::json!({"id": id, "error": e.to_string()}),
                     Err(e) => serde_json::json!({"id": id, "error": e.to_string()}),
@@ -1342,9 +1346,20 @@ async fn chat_completions(
             .await
             .map_err(|e| ApiError::internal(format!("decode task: {e}")))?;
         let (text, calls) = split_output(&tk(decoded)?, active_tools(&req));
-        let frame = ReplayFrame { completion_id, model_id, created, prompt_tokens };
-        let mut body =
-            json_completion(&text, &calls, state.inner.sptc.as_deref(), &frame, n_out, reason);
+        let frame = ReplayFrame {
+            completion_id,
+            model_id,
+            created,
+            prompt_tokens,
+        };
+        let mut body = json_completion(
+            &text,
+            &calls,
+            state.inner.sptc.as_deref(),
+            &frame,
+            n_out,
+            reason,
+        );
         if let Some(a) = &attribution {
             body["peregrine"] = a.render("engine", sink.as_deref());
         }
@@ -1400,9 +1415,6 @@ fn json_completion(
     completion_tokens: usize,
     reason: FinishReason,
 ) -> serde_json::Value {
-    // Fields are read through `frame` below (the body also formats each one
-    // into wire positions), so the destructure binds nothing it does not use.
-    let _ = frame;
     let mut message = serde_json::Map::new();
     message.insert("role".into(), serde_json::json!("assistant"));
     // `content` stays present-but-null when the turn was only tool calls: a
@@ -2673,7 +2685,6 @@ mod tests {
         // Opposite outcome over the same function: no calls → text and "stop".
         let plain = json_completion("hello", &[], None, &frame, 1, FinishReason::Stop);
         let choice = &plain["choices"][0];
-        let choice = &plain["choices"][0];
         assert_eq!(choice["message"]["content"], json!("hello"));
         assert_eq!(choice["finish_reason"], json!("stop"));
         assert_eq!(
@@ -2681,7 +2692,7 @@ mod tests {
             None,
             "no empty array when there are no calls"
         );
-        let capped = json_completion("hello", &[], &frame, 1, FinishReason::Length);
+        let capped = json_completion("hello", &[], None, &frame, 1, FinishReason::Length);
         assert_eq!(capped["choices"][0]["finish_reason"], "length");
     }
 
@@ -2757,8 +2768,17 @@ mod tests {
             created: 0,
             prompt_tokens: 1,
         };
-        let resp = memo_response(true, &[], &tok, Some(Arc::clone(&shadow)), &ids, &frame)
-            .map_err(|e| Error::Format(format!("{}: {}", e.kind, e.message)))?;
+        let resp = memo_response(
+            true,
+            &[],
+            &tok,
+            Some(Arc::clone(&shadow)),
+            &ids,
+            &frame,
+            FinishReason::Stop,
+            None,
+        )
+        .map_err(|e| Error::Format(format!("{}: {}", e.kind, e.message)))?;
         assert_eq!(resp.status(), StatusCode::OK, "the replay built a response");
         assert_eq!(
             shadow.stats().hosted_calls,
@@ -2874,6 +2894,7 @@ mod serving_identity_tests {
                     run_id: None,
                     started: std::time::Instant::now(),
                 },
+                sptc: None,
             }),
         };
         Ok((state, join))

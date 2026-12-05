@@ -218,7 +218,11 @@ fn human(secs: f64) -> String {
     } else if secs < 3600.0 {
         format!("{}m {:02}s", (secs / 60.0) as u64, (secs % 60.0) as u64)
     } else {
-        format!("{}h {:02}m", (secs / 3600.0) as u64, ((secs % 3600.0) / 60.0) as u64)
+        format!(
+            "{}h {:02}m",
+            (secs / 3600.0) as u64,
+            ((secs % 3600.0) / 60.0) as u64
+        )
     }
 }
 
@@ -350,7 +354,11 @@ fn main() -> std::process::ExitCode {
         if let Err(e) = head.read_to_string(&mut rest) {
             rest.push_str(&format!(" (error body unreadable: {e})"));
         }
-        eprintln!("peregrine-gen: server returned {}\n{}", status.trim(), rest.trim());
+        eprintln!(
+            "peregrine-gen: server returned {}\n{}",
+            status.trim(),
+            rest.trim()
+        );
         return std::process::ExitCode::FAILURE;
     }
 
@@ -366,8 +374,12 @@ fn main() -> std::process::ExitCode {
     let tty = std::io::stderr().is_terminal();
     let show_live = !opts.quiet && tty;
     let ticker = {
-        let (tokens, last_ms, ttft_ms, done) =
-            (tokens.clone(), last_ms.clone(), ttft_ms.clone(), done.clone());
+        let (tokens, last_ms, ttft_ms, done) = (
+            tokens.clone(),
+            last_ms.clone(),
+            ttft_ms.clone(),
+            done.clone(),
+        );
         std::thread::spawn(move || {
             const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let mut f = 0usize;
@@ -404,7 +416,11 @@ fn main() -> std::process::ExitCode {
     };
 
     let mut reader: Box<dyn BufRead> = if chunked {
-        Box::new(BufReader::new(Chunked { inner: head, remaining: 0, done: false }))
+        Box::new(BufReader::new(Chunked {
+            inner: head,
+            remaining: 0,
+            done: false,
+        }))
     } else {
         Box::new(head)
     };
@@ -431,17 +447,23 @@ fn main() -> std::process::ExitCode {
             }
         }
         let l = line.trim_end();
-        let Some(payload) = l.strip_prefix("data:") else { continue };
+        let Some(payload) = l.strip_prefix("data:") else {
+            continue;
+        };
         let payload = payload.trim();
         if payload == "[DONE]" {
             break;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
         let choice = &v["choices"][0];
         if let Some(fr) = choice["finish_reason"].as_str() {
             finish_reason = fr.to_string();
         }
-        let Some(delta) = choice["delta"]["content"].as_str() else { continue };
+        let Some(delta) = choice["delta"]["content"].as_str() else {
+            continue;
+        };
         if delta.is_empty() {
             continue;
         }
@@ -482,7 +504,10 @@ fn main() -> std::process::ExitCode {
         // the server streams on regardless, and the stderr summary is still
         // worth producing. Say so once, then stop echoing.
         if !stdout_gone {
-            if let Err(e) = stdout.write_all(delta.as_bytes()).and_then(|()| stdout.flush()) {
+            if let Err(e) = stdout
+                .write_all(delta.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
                 stdout_gone = true;
                 eprintln!("\rperegrine-gen: stdout gone ({e}); continuing for the summary");
             }
@@ -513,14 +538,24 @@ fn main() -> std::process::ExitCode {
 
     // Report rows go through `eprintln!` like every other stderr line in this
     // binary: a dead stderr at this point has nowhere better to be reported.
-    let (d, r) = if tty { ("\x1b[2m", "\x1b[0m") } else { ("", "") };
+    let (d, r) = if tty {
+        ("\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
     eprintln!("{d}──{r} peregrine-gen {d}{}{r}", "─".repeat(46));
     eprintln!("  generated    {n} tokens, {} chars", text.chars().count());
-    eprintln!("  ttft         {}  {d}(prefill + first token){r}", human(ttft));
+    eprintln!(
+        "  ttft         {}  {d}(prefill + first token){r}",
+        human(ttft)
+    );
     eprintln!("  total        {}", human(total));
     if n > 1 {
         let decode = (total - ttft).max(0.0);
-        eprintln!("  decode rate  {}  {d}(excludes ttft){r}", rate(n - 1, decode));
+        eprintln!(
+            "  decode rate  {}  {d}(excludes ttft){r}",
+            rate(n - 1, decode)
+        );
         eprintln!(
             "  inter-token  min {}  p50 {}  p95 {}  max {}",
             human(sorted[0]),
@@ -556,9 +591,10 @@ fn main() -> std::process::ExitCode {
             "deltas": records,
             "text": text,
         });
-        match serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string()).and_then(|b| {
-            std::fs::write(path, b).map_err(|e| e.to_string())
-        }) {
+        match serde_json::to_vec_pretty(&doc)
+            .map_err(|e| e.to_string())
+            .and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()))
+        {
             Ok(()) => {
                 eprintln!("  timings      {path}");
             }

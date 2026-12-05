@@ -726,7 +726,9 @@ fn qwen4_parallel_moe_matches_serial() -> Result<(), Error> {
     // Resident arm: the demand reads are off, so `st` is only borrowed for its
     // shape-naming API and never read. An empty directory satisfies that.
     let dir = std::env::temp_dir().join(format!("peregrine_qwen4_moe_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    if std::fs::remove_dir_all(&dir).is_err() {
+        // nothing to remove
+    }
     crate::testkit::write_empty_safetensors(&dir)?;
     let st = peregrine_core::SafeTensors::open(&dir)?;
     let ctx = crate::qwen4::Qwen4MoeCtx {

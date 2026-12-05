@@ -113,18 +113,25 @@ impl TokenBackend {
 
     /// Next gigatoken shard, round-robin. Cursor overflow wraps (`fetch_add`
     /// wraps by definition); the modulo keeps every value a valid index.
-    fn shard(&self) -> parking_lot::MutexGuard<'_, GigaTokenizer> {
-        let TokenBackend::Giga { shards, cursor } = self else {
-            unreachable!("gigatoken shard requested on the Hugging Face backend")
-        };
-        let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % shards.len();
-        shards[i].lock()
+    fn shard(&self) -> Option<parking_lot::MutexGuard<'_, GigaTokenizer>> {
+        match self {
+            Self::Giga { shards, cursor } => {
+                let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % shards.len();
+                Some(shards[i].lock())
+            }
+            // The Hugging Face lane has no shard pool; callers that need one
+            // (encode/decode of a BPE tokenizer) take the `None` arm.
+            Self::HuggingFace(_) => None,
+        }
     }
 
     /// Encode `text` to token ids.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         match self {
-            Self::Giga { .. } => Ok(self.shard().encode(text)),
+            Self::Giga { .. } => match self.shard() {
+                Some(mut shard) => Ok(shard.encode(text)),
+                None => Err(Error::Format("gigatoken shard pool is empty".into())),
+            },
             // The server already renders the model's conversation template.
             Self::HuggingFace(tokenizer) => tokenizer
                 .encode(text, false)
@@ -137,10 +144,13 @@ impl TokenBackend {
     /// path). Streaming callers want [`IncrementalDecoder`] instead.
     pub fn decode(&self, ids: &[u32]) -> Result<String, Error> {
         match self {
-            Self::Giga { .. } => {
-                let bytes = self.shard().decode(ids);
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
-            }
+            Self::Giga { .. } => match self.shard() {
+                Some(shard) => {
+                    let bytes = shard.decode(ids);
+                    Ok(String::from_utf8_lossy(&bytes).into_owned())
+                }
+                None => Err(Error::Format("gigatoken shard pool is empty".into())),
+            },
             Self::HuggingFace(tokenizer) => tokenizer
                 .decode(ids, false)
                 .map_err(|error| Error::Format(format!("decode completion: {error}"))),
@@ -159,7 +169,7 @@ impl TokenBackend {
     /// streams take the `Buffered` decoder below instead.
     pub fn decode_handle(&self) -> Option<DecodeHandle> {
         match self {
-            Self::Giga { .. } => Some(self.shard().decode_handle()),
+            Self::Giga { .. } => self.shard().map(|shard| shard.decode_handle()),
             Self::HuggingFace(_) => None,
         }
     }
@@ -168,8 +178,9 @@ impl TokenBackend {
         match self {
             Self::Giga { .. } => self
                 .shard()
-                .decode_handle()
-                .token_bytes(id)
+                .map(|shard| shard.decode_handle())
+                .as_ref()
+                .and_then(|handle| handle.token_bytes(id))
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
             Self::HuggingFace(tokenizer) => tokenizer.id_to_token(id),
         }
@@ -408,7 +419,8 @@ mod tests {
             for h in handles {
                 let got = h
                     .join()
-                    .map_err(|_| peregrine_core::Error::Format("worker failed".into()))??;
+                    .map_err(|e| peregrine_core::Error::Format(format!("worker failed: {e:?}")))??
+                    .map_err(|e| peregrine_core::Error::Format(format!("worker failed: {e}")))?;
                 assert_eq!(got, reference, "concurrent encode diverged");
             }
             Ok::<_, peregrine_core::Error>(())

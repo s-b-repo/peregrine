@@ -11,8 +11,8 @@
 //! cache").
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::Bytes;
 
@@ -96,7 +96,10 @@ fn encode_slab(s: &ExpertSlab) -> Option<CompressedSlab> {
         six[idx] = es;
         idx += 1;
     }
-    Some(CompressedSlab { six, orig_lens: orig })
+    Some(CompressedSlab {
+        six,
+        orig_lens: orig,
+    })
 }
 
 /// A cached expert slab, held either verbatim or transparently zstd-compressed.
@@ -439,10 +442,22 @@ impl WarmCache {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
-        let compress = matches!(std::env::var("COLI_CACHE_COMPRESS").as_deref(), Ok("1") | Ok("true"));
-        let lfru = matches!(std::env::var("COLI_CACHE_LFRU").as_deref(), Ok("1") | Ok("true"));
-        let sweep = matches!(std::env::var("COLI_CACHE_SWEEP").as_deref(), Ok("1") | Ok("true"));
-        let joint = matches!(std::env::var("COLI_JOINT_EVICTION").as_deref(), Ok("1") | Ok("true"));
+        let compress = matches!(
+            std::env::var("COLI_CACHE_COMPRESS").as_deref(),
+            Ok("1") | Ok("true")
+        );
+        let lfru = matches!(
+            std::env::var("COLI_CACHE_LFRU").as_deref(),
+            Ok("1") | Ok("true")
+        );
+        let sweep = matches!(
+            std::env::var("COLI_CACHE_SWEEP").as_deref(),
+            Ok("1") | Ok("true")
+        );
+        let joint = matches!(
+            std::env::var("COLI_JOINT_EVICTION").as_deref(),
+            Ok("1") | Ok("true")
+        );
         WarmCache {
             lfru,
             sweep,
@@ -533,7 +548,10 @@ impl WarmCache {
         // Both counters are bumped on every admission, compressed or not, so with
         // the feature off they are equal and the ratio is a meaningless 1.00x.
         // Report nothing rather than a number that looks like a measurement.
-        if !self.compress_on_admit || self.compressed_bytes_seen == 0 || self.uncompressed_bytes_seen == 0 {
+        if !self.compress_on_admit
+            || self.compressed_bytes_seen == 0
+            || self.uncompressed_bytes_seen == 0
+        {
             return None;
         }
         Some(self.uncompressed_bytes_seen as f64 / self.compressed_bytes_seen as f64)
@@ -557,9 +575,15 @@ impl WarmCache {
             .min_by_key(|(_, s)| s.used)
             .map(|(k, _)| *k);
         let Some(key) = victim else { return 0 };
-        let Some(slot) = self.map.get_mut(&key) else { return 0 };
-        let SlotBytes::Raw(slab) = &slot.data else { return 0 };
-        let Some(compressed) = encode_slab(slab) else { return 0 };
+        let Some(slot) = self.map.get_mut(&key) else {
+            return 0;
+        };
+        let SlotBytes::Raw(slab) = &slot.data else {
+            return 0;
+        };
+        let Some(compressed) = encode_slab(slab) else {
+            return 0;
+        };
         let new_bytes = compressed.nbytes();
         if new_bytes >= slot.bytes {
             return 0; // incompressible — leave raw (decode cost for no gain)
@@ -703,7 +727,10 @@ impl WarmCache {
     /// lookup re-streams clean bytes, and re-book the optimistic hit
     /// [`Self::get_hit`] counted as the miss it turned out to be.
     pub fn remove_corrupt(&mut self, key: (u32, u32)) {
-        crate::note_advisory_err("warm cache: undecodable slot dropped", &"zstd decode failed or wrong length");
+        crate::note_advisory_err(
+            "warm cache: undecodable slot dropped",
+            &"zstd decode failed or wrong length",
+        );
         self.decode_failures += 1;
         self.hits = self.hits.saturating_sub(1);
         self.misses += 1;
@@ -764,7 +791,10 @@ impl WarmCache {
 
     /// Disk reads attributed to `layer` so far.
     pub fn disk_reads_for_layer(&self, layer: u32) -> u64 {
-        self.disk_reads_by_layer.get(layer as usize).copied().unwrap_or(0)
+        self.disk_reads_by_layer
+            .get(layer as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Record one expert read done by the prefetch lane (off the critical path),
@@ -780,7 +810,10 @@ impl WarmCache {
 
     /// Prefetch reads attributed to `layer` so far.
     pub fn prefetch_reads_for_layer(&self, layer: u32) -> u64 {
-        self.prefetch_reads_by_layer.get(layer as usize).copied().unwrap_or(0)
+        self.prefetch_reads_by_layer
+            .get(layer as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Bytes currently held by slabs the prefetch lane warmed and nothing has hit
@@ -895,7 +928,11 @@ impl WarmCache {
         } else {
             (SlotBytes::Raw(Box::new(data)), raw_bytes)
         };
-        PreparedInsert { data: slot_data, incoming, raw_bytes }
+        PreparedInsert {
+            data: slot_data,
+            incoming,
+            raw_bytes,
+        }
     }
 
     /// The locked half of an admission prepared by [`Self::prepare_insert`]:
@@ -922,7 +959,12 @@ impl WarmCache {
         self.sweep
             && self.used >= self.budget
             && !self.map.contains_key(&key)
-            && self.map.keys().map(|k| k.0).max().is_some_and(|top| key.0 > top)
+            && self
+                .map
+                .keys()
+                .map(|k| k.0)
+                .max()
+                .is_some_and(|top| key.0 > top)
     }
 
     fn insert_inner(&mut self, key: (u32, u32), data: ExpertSlab, from_prefetch: bool) {
@@ -942,8 +984,14 @@ impl WarmCache {
         }
         self.clock += 1;
         let now = self.clock;
-        let PreparedInsert { data: slot_data, incoming, raw_bytes } = prepared;
-        self.uncompressed_bytes_seen = self.uncompressed_bytes_seen.saturating_add(raw_bytes as u64);
+        let PreparedInsert {
+            data: slot_data,
+            incoming,
+            raw_bytes,
+        } = prepared;
+        self.uncompressed_bytes_seen = self
+            .uncompressed_bytes_seen
+            .saturating_add(raw_bytes as u64);
         self.compressed_bytes_seen = self.compressed_bytes_seen.saturating_add(incoming as u64);
         // The match arms both yield the newness flag, so the binding is
         // initialized at declaration rather than declared empty and assigned in
@@ -951,7 +999,10 @@ impl WarmCache {
         // unchanged.
         let was_new = match self.map.get_mut(&key) {
             Some(slot) => {
-                self.used = self.used.saturating_sub(slot.bytes).saturating_add(incoming);
+                self.used = self
+                    .used
+                    .saturating_sub(slot.bytes)
+                    .saturating_add(incoming);
                 slot.bytes = incoming;
                 slot.data = slot_data;
                 slot.used = now;
@@ -964,8 +1015,18 @@ impl WarmCache {
             }
             None => {
                 self.used = self.used.saturating_add(incoming);
-                self.map
-                    .insert(key, Slot { used: now, bytes: incoming, data: slot_data, from_prefetch, ever_hit: false, prio: 0, heat: 0 });
+                self.map.insert(
+                    key,
+                    Slot {
+                        used: now,
+                        bytes: incoming,
+                        data: slot_data,
+                        from_prefetch,
+                        ever_hit: false,
+                        prio: 0,
+                        heat: 0,
+                    },
+                );
                 true
             }
         };
@@ -1227,7 +1288,10 @@ impl WarmCache {
                         };
                         // Victims are chosen by MINIMUM rank, so the bonus makes
                         // the coupled slot *less* attractive as a victim.
-                        (base.saturating_add(u64::from(self.joint_survival_bonus(k.0, k.1))), s.used)
+                        (
+                            base.saturating_add(u64::from(self.joint_survival_bonus(k.0, k.1))),
+                            s.used,
+                        )
                     } else {
                         (s.used, 0)
                     };
@@ -1304,7 +1368,10 @@ mod tests {
         assert!(c.contains((0, 1)));
 
         c.insert((0, 2), slab(1024, 16)); // over budget → something must go
-        assert!(c.contains((0, 2)), "the newly admitted slab must be resident");
+        assert!(
+            c.contains((0, 2)),
+            "the newly admitted slab must be resident"
+        );
         assert!(c.get((0, 2)).is_some(), "and must be retrievable");
     }
 
@@ -1322,10 +1389,23 @@ mod tests {
 
         c.corrupt_slot_for_test((0, 9));
         let got = c.get((0, 9));
-        assert!(got.is_none(), "a corrupt slot must read as a miss, never as empty bytes");
-        assert_eq!(c.hits, hits_before, "a failed decode must not count as a hit");
-        assert_eq!(c.decode_failures(), 1, "the corruption is surfaced in a counter");
-        assert!(!c.contains((0, 9)), "the poisoned slot is dropped, so the retry re-streams");
+        assert!(
+            got.is_none(),
+            "a corrupt slot must read as a miss, never as empty bytes"
+        );
+        assert_eq!(
+            c.hits, hits_before,
+            "a failed decode must not count as a hit"
+        );
+        assert_eq!(
+            c.decode_failures(),
+            1,
+            "the corruption is surfaced in a counter"
+        );
+        assert!(
+            !c.contains((0, 9)),
+            "the poisoned slot is dropped, so the retry re-streams"
+        );
         // The cache stays usable afterwards.
         c.insert((0, 9), patterned_slab(4096, 128));
         assert!(c.get((0, 9)).is_some());
@@ -1351,8 +1431,16 @@ mod tests {
             };
             let via_get = c.get((1, 2)).ok_or("get must hit")?;
             for i in 0..3 {
-                assert_eq!(&via_hit[i].0[..], &via_get[i].0[..], "compress={compress} region {i} weight");
-                assert_eq!(&via_hit[i].1[..], &via_get[i].1[..], "compress={compress} region {i} scale");
+                assert_eq!(
+                    &via_hit[i].0[..],
+                    &via_get[i].0[..],
+                    "compress={compress} region {i} weight"
+                );
+                assert_eq!(
+                    &via_hit[i].1[..],
+                    &via_get[i].1[..],
+                    "compress={compress} region {i} scale"
+                );
             }
         }
         Ok(())
@@ -1372,12 +1460,18 @@ mod tests {
             CacheHit::Compressed(f) => f,
             CacheHit::Raw(_) => return Err("expected a compressed hit"),
         };
-        assert!(frames.materialize().is_none(), "corrupted frames must fail decode");
+        assert!(
+            frames.materialize().is_none(),
+            "corrupted frames must fail decode"
+        );
         c.remove_corrupt((3, 4));
         assert_eq!(c.hits, hits_before, "the optimistic hit is retracted");
         assert_eq!(c.misses, misses_before + 1, "re-booked as a miss");
         assert_eq!(c.decode_failures(), 1);
-        assert!(!c.contains((3, 4)), "poisoned slot dropped, so the retry re-streams");
+        assert!(
+            !c.contains((3, 4)),
+            "poisoned slot dropped, so the retry re-streams"
+        );
         Ok(())
     }
 
@@ -1408,13 +1502,19 @@ mod tests {
         // byte-identical data.
         let mut c = WarmCache::new(1 << 20); // compress_on_admit off by default env
         let expected = patterned_slab(4096, 128);
-        let expected_bytes: Vec<(Vec<u8>, Vec<u8>)> =
-            expected.iter().map(|(w, s)| (w.to_vec(), s.to_vec())).collect();
+        let expected_bytes: Vec<(Vec<u8>, Vec<u8>)> = expected
+            .iter()
+            .map(|(w, s)| (w.to_vec(), s.to_vec()))
+            .collect();
         c.insert((0, 7), expected);
         let before = c.used();
         let saved = c.recompress_one_cold();
         assert!(saved > 0, "patterned slab must compress");
-        assert_eq!(c.used(), before - saved, "budget accounting tracks the shrink");
+        assert_eq!(
+            c.used(),
+            before - saved,
+            "budget accounting tracks the shrink"
+        );
         // Second call: nothing raw left → no-op.
         assert_eq!(c.recompress_one_cold(), 0);
         // Hit still round-trips byte-identically.
@@ -1437,8 +1537,10 @@ mod tests {
         // from racing other threads' `COLI_CACHE_COMPRESS` reads.
         let mut c = WarmCache::new(1 << 20).with_compression(true);
         let expected = patterned_slab(4096, 128);
-        let expected_bytes: Vec<(Vec<u8>, Vec<u8>)> =
-            expected.iter().map(|(w, s)| (w.to_vec(), s.to_vec())).collect();
+        let expected_bytes: Vec<(Vec<u8>, Vec<u8>)> = expected
+            .iter()
+            .map(|(w, s)| (w.to_vec(), s.to_vec()))
+            .collect();
         c.insert((0, 42), expected);
         let got = c.get((0, 42));
         assert!(got.is_some(), "must hit");
@@ -1455,9 +1557,18 @@ mod tests {
         // periodic ramp, and any magnitude measured on it says nothing about the
         // real payload (see `patterned_slab`). The honest figure is pinned by
         // `peregrine_core::compress`'s `quantized_nibbles_compress_by_entropy_only`.
-        assert!(c.uncompressed_bytes_seen > 0, "raw footprint must be counted");
-        assert!(c.compressed_bytes_seen > 0, "admitted footprint must be counted");
-        assert!(c.compression_ratio().is_some(), "ratio must be reportable after a compressed admit");
+        assert!(
+            c.uncompressed_bytes_seen > 0,
+            "raw footprint must be counted"
+        );
+        assert!(
+            c.compressed_bytes_seen > 0,
+            "admitted footprint must be counted"
+        );
+        assert!(
+            c.compression_ratio().is_some(),
+            "ratio must be reportable after a compressed admit"
+        );
     }
 
     #[test]
@@ -1469,10 +1580,16 @@ mod tests {
         // report rather than a misleading 1.00x.
         let mut off = WarmCache::new(1 << 20).with_compression(false);
         off.insert((0, 1), patterned_slab(4096, 128));
-        assert!(off.compression_ratio().is_none(), "compression disabled reports nothing");
+        assert!(
+            off.compression_ratio().is_none(),
+            "compression disabled reports nothing"
+        );
         // Compression on: a ratio becomes available.
         c.insert((0, 1), patterned_slab(4096, 128));
-        assert!(c.compression_ratio().is_some_and(|r| r > 1.0), "compressed admit reports a ratio");
+        assert!(
+            c.compression_ratio().is_some_and(|r| r > 1.0),
+            "compressed admit reports a ratio"
+        );
     }
 
     #[test]
@@ -1498,7 +1615,12 @@ mod tests {
         assert!(c.contains((0, 0)));
         assert!(c.contains((0, 2)));
         assert!(!c.contains((0, 1)));
-        assert!(c.used() <= c.budget(), "used {} must stay within budget {}", c.used(), c.budget());
+        assert!(
+            c.used() <= c.budget(),
+            "used {} must stay within budget {}",
+            c.used(),
+            c.budget()
+        );
     }
 
     #[test]
@@ -1508,7 +1630,10 @@ mod tests {
         let u1 = c.used();
         c.insert((2, 5), slab(8, 1)); // same key, larger → refresh, not a new slot
         assert_eq!(c.len(), 1);
-        assert!(c.used() > u1, "byte accounting must track the larger payload");
+        assert!(
+            c.used() > u1,
+            "byte accounting must track the larger payload"
+        );
     }
 
     #[test]
@@ -1538,7 +1663,10 @@ mod tests {
         c.note_prefetch_stale_dropped(2);
         assert_eq!(c.prefetch_stale_dropped, 5);
         c.clear();
-        assert_eq!(c.prefetch_stale_dropped, 0, "clear() must reset it like every other counter");
+        assert_eq!(
+            c.prefetch_stale_dropped, 0,
+            "clear() must reset it like every other counter"
+        );
     }
 
     #[test]
@@ -1548,7 +1676,10 @@ mod tests {
         c.note_prefetch_deduped();
         assert_eq!(c.prefetch_deduped, 2);
         c.clear();
-        assert_eq!(c.prefetch_deduped, 0, "clear() must reset it like every other counter");
+        assert_eq!(
+            c.prefetch_deduped, 0,
+            "clear() must reset it like every other counter"
+        );
     }
 
     #[test]
@@ -1597,8 +1728,15 @@ mod tests {
         // layer 0 — precisely what the next token asks for first. LRU keeps the
         // tail and throws away the head.
         let resident = sweep_then_evict(false);
-        assert_eq!(resident, vec![(2, 0), (3, 0), (4, 0), (5, 0)], "LRU retains the trailing layers");
-        assert!(!resident.contains(&(0, 0)), "…and evicts layer 0, the next sweep's first lookup");
+        assert_eq!(
+            resident,
+            vec![(2, 0), (3, 0), (4, 0), (5, 0)],
+            "LRU retains the trailing layers"
+        );
+        assert!(
+            !resident.contains(&(0, 0)),
+            "…and evicts layer 0, the next sweep's first lookup"
+        );
     }
 
     #[test]
@@ -1617,7 +1755,10 @@ mod tests {
         let resident = sweep_then_evict(true);
         assert_eq!(resident, vec![(0, 0), (1, 0), (2, 0), (3, 0)]);
         for gone in [(4, 0), (5, 0)] {
-            assert!(!resident.contains(&gone), "{gone:?} is above the band and must never be admitted");
+            assert!(
+                !resident.contains(&gone),
+                "{gone:?} is above the band and must never be admitted"
+            );
         }
         // The whole point, stated against the paired test: LRU keeps 2..5 and
         // discards layer 0; sweep keeps layer 0.
@@ -1640,24 +1781,40 @@ mod tests {
             v.sort_unstable();
             v
         };
-        assert_eq!(band, vec![(0, 0), (1, 0), (2, 0), (3, 0)], "band built from layer 0 up");
+        assert_eq!(
+            band,
+            vec![(0, 0), (1, 0), (2, 0), (3, 0)],
+            "band built from layer 0 up"
+        );
 
         for layer in 4..21u32 {
             c.insert((layer, 0), slab(10, 2));
-            assert!(!c.contains((layer, 0)), "layer {layer} is above the band and must not be admitted");
+            assert!(
+                !c.contains((layer, 0)),
+                "layer {layer} is above the band and must not be admitted"
+            );
         }
         let after: Vec<(u32, u32)> = {
             let mut v: Vec<_> = c.map.keys().copied().collect();
             v.sort_unstable();
             v
         };
-        assert_eq!(after, band, "17 doomed admissions must not have cost the band a single slot");
+        assert_eq!(
+            after, band,
+            "17 doomed admissions must not have cost the band a single slot"
+        );
 
         // A *lower* layer still gets in — the band tracks the sweep's start, it is
         // not frozen. It displaces the top of the band, which is the whole point.
         c.insert((0, 7), slab(10, 2));
-        assert!(c.contains((0, 7)), "a layer inside the band is still admitted");
-        assert!(!c.contains((3, 0)), "…by displacing the highest band member");
+        assert!(
+            c.contains((0, 7)),
+            "a layer inside the band is still admitted"
+        );
+        assert!(
+            !c.contains((3, 0)),
+            "…by displacing the highest band member"
+        );
     }
 
     #[test]
@@ -1670,7 +1827,10 @@ mod tests {
         }
         for layer in 4..8u32 {
             c.insert((layer, 0), slab(10, 2));
-            assert!(c.contains((layer, 0)), "plain LRU admits everything, including layer {layer}");
+            assert!(
+                c.contains((layer, 0)),
+                "plain LRU admits everything, including layer {layer}"
+            );
         }
     }
 
@@ -1691,7 +1851,11 @@ mod tests {
         };
         let first = run();
         for _ in 0..8 {
-            assert_eq!(run(), first, "victim selection must not depend on HashMap order");
+            assert_eq!(
+                run(),
+                first,
+                "victim selection must not depend on HashMap order"
+            );
         }
     }
 
@@ -1704,7 +1868,11 @@ mod tests {
         c.insert_prefetched((0, 0), slab(10, 2));
         c.insert_prefetched((0, 1), slab(10, 2));
         c.insert((0, 2), slab(10, 2)); // demand-loaded — never speculative
-        assert_eq!((c.prefetch_used, c.prefetch_wasted), (0, 0), "nothing hit, nothing evicted");
+        assert_eq!(
+            (c.prefetch_used, c.prefetch_wasted),
+            (0, 0),
+            "nothing hit, nothing evicted"
+        );
         let (bytes, slots) = c.speculative_resident();
         assert_eq!(slots, 2, "both prefetched slabs are resident and unused");
         assert!(bytes > 0 && bytes < c.budget());
@@ -1713,7 +1881,10 @@ mod tests {
         assert!(c.get((0, 0)).is_some());
         let (bytes_after, slots_after) = c.speculative_resident();
         assert_eq!(slots_after, 1);
-        assert!(bytes_after < bytes, "hitting a slab removes it from the unused footprint");
+        assert!(
+            bytes_after < bytes,
+            "hitting a slab removes it from the unused footprint"
+        );
 
         // A cache with no prefetch at all reports nothing.
         let mut d = WarmCache::new(1 << 20);
@@ -1730,7 +1901,10 @@ mod tests {
         c.insert((0, 1), slab(10, 2));
         c.set_priority((0, 0), 1); // protect the LRU
         c.insert((0, 2), slab(10, 2)); // over budget → evict lowest (prio, used) = (0,1)
-        assert!(c.contains((0, 0)), "protected slab must survive despite being LRU");
+        assert!(
+            c.contains((0, 0)),
+            "protected slab must survive despite being LRU"
+        );
         assert!(!c.contains((0, 1)), "unprotected slab is the victim");
         assert!(c.contains((0, 2)));
     }
@@ -1749,7 +1923,10 @@ mod tests {
         c.set_priority((0, 1), PIN_PRIORITY - 1); // the best a prediction can be
         c.insert((0, 2), slab(10, 2)); // over budget
         assert!(c.contains((0, 0)), "the pin must survive");
-        assert!(!c.contains((0, 1)), "the maximally-protected prediction is the victim");
+        assert!(
+            !c.contains((0, 1)),
+            "the maximally-protected prediction is the victim"
+        );
     }
 
     #[test]
@@ -1766,13 +1943,20 @@ mod tests {
         c.set_priority((0, 0), PIN_PRIORITY);
         c.set_priority((0, 1), 7);
         c.clear_priorities();
-        assert_eq!(c.priority((0, 0)), PIN_PRIORITY, "a pin outlives a sequence reset");
+        assert_eq!(
+            c.priority((0, 0)),
+            PIN_PRIORITY,
+            "a pin outlives a sequence reset"
+        );
         assert_eq!(c.priority((0, 1)), 0, "predictor protection does not");
         // Age everything well past the TTL, then force an eviction pass.
         for _ in 0..8 {
             c.insert((0, 2), slab(10, 2));
         }
-        assert!(c.contains((0, 0)), "the negative-TTL sweep must skip pinned slabs");
+        assert!(
+            c.contains((0, 0)),
+            "the negative-TTL sweep must skip pinned slabs"
+        );
 
         // And `clear_pins` is the one thing that does drop them, so the set can
         // shrink when an expert cools out of the plan.
@@ -1810,7 +1994,10 @@ mod tests {
         assert!(c.get((0, 0)).is_some());
         assert!(c.get((0, 1)).is_some());
         c.insert((0, 2), slab(10, 2));
-        assert!(!c.contains((0, 0)), "LRU must evict the least-recently-used slab, frequency notwithstanding");
+        assert!(
+            !c.contains((0, 0)),
+            "LRU must evict the least-recently-used slab, frequency notwithstanding"
+        );
         assert!(c.contains((0, 1)));
         assert!(c.contains((0, 2)));
     }
@@ -1827,8 +2014,14 @@ mod tests {
         c.insert((0, 2), slab(10, 2));
         // heat occupies bits 8+ of the score and recency only the low 8, so three
         // routings (3 << 8 = 768) cannot be overtaken by any recency (max 255).
-        assert!(c.contains((0, 0)), "the hotter slab must survive being the least recent");
-        assert!(!c.contains((0, 1)), "the merely-recent slab is the victim under LFRU");
+        assert!(
+            c.contains((0, 0)),
+            "the hotter slab must survive being the least recent"
+        );
+        assert!(
+            !c.contains((0, 1)),
+            "the merely-recent slab is the victim under LFRU"
+        );
         assert!(c.contains((0, 2)));
     }
 
@@ -1844,8 +2037,14 @@ mod tests {
         assert!(c.get((0, 1)).is_some()); // hot and recent, but unprotected
         c.set_priority((0, 0), 1);
         c.insert((0, 2), slab(10, 2));
-        assert!(c.contains((0, 0)), "protection is the primary key under LFRU too");
-        assert!(!c.contains((0, 1)), "the hot unprotected slab is still the victim");
+        assert!(
+            c.contains((0, 0)),
+            "protection is the primary key under LFRU too"
+        );
+        assert!(
+            !c.contains((0, 1)),
+            "the hot unprotected slab is still the victim"
+        );
     }
 
     /// A slab hot in one phase must not stay unevictable forever. After a decay
@@ -1886,8 +2085,15 @@ mod tests {
         assert_eq!(c.priority((0, 0)), 5);
         assert_eq!(c.priority((0, 1)), 9, "each key keeps its own score");
         assert_eq!(c.priority((0, 2)), 0, "keys not listed are untouched");
-        assert_eq!(c.priority((9, 9)), 0, "a non-resident key is ignored, not inserted");
-        assert!(!c.contains((9, 9)), "protecting a missing key must not create it");
+        assert_eq!(
+            c.priority((9, 9)),
+            0,
+            "a non-resident key is ignored, not inserted"
+        );
+        assert!(
+            !c.contains((9, 9)),
+            "protecting a missing key must not create it"
+        );
     }
 
     #[test]
@@ -1971,12 +2177,18 @@ mod tests {
         // uncoupled one instead.
         off.insert((5, 9), slab(10, 2));
         on.insert((5, 9), slab(10, 2));
-        assert!(!off.contains((5, 0)), "LRU takes the coupled slot when the knob is off");
+        assert!(
+            !off.contains((5, 0)),
+            "LRU takes the coupled slot when the knob is off"
+        );
         // Joint: BOTH halves of the pair are protected — the point is keeping
         // coupled experts together — so the oldest *uncoupled* slot goes.
         assert!(on.contains((5, 0)), "the co-firing slot must survive");
         assert!(on.contains((5, 1)), "…and so must its resident partner");
-        assert!(!on.contains((5, 2)), "the uncoupled next-oldest slot is the victim instead");
+        assert!(
+            !on.contains((5, 2)),
+            "the uncoupled next-oldest slot is the victim instead"
+        );
     }
 
     /// A pair whose partner has already been evicted earns no bonus: protecting
@@ -1993,6 +2205,9 @@ mod tests {
         pairs.insert((7u32, 0u32, 9u32), JOINT_PAIR_MIN_COUNT);
         on.set_joint_pairs(pairs);
         on.insert((7, 3), slab(10, 2)); // over budget → one victim
-        assert!(!on.contains((7, 0)), "an unpartnered LRU slot gets no survival bonus");
+        assert!(
+            !on.contains((7, 0)),
+            "an unpartnered LRU slot gets no survival bonus"
+        );
     }
 }

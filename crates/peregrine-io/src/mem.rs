@@ -77,7 +77,11 @@ pub fn page_size() -> usize {
             // rejected rather than trusted: 4096 is wrong on such a kernel but it
             // is *safely* wrong, where a bad mask is not.
             let n = usize::try_from(n).unwrap_or(0);
-            if n > 0 && n.is_power_of_two() { n } else { 4096 }
+            if n > 0 && n.is_power_of_two() {
+                n
+            } else {
+                4096
+            }
         })
     }
     #[cfg(not(target_os = "linux"))]
@@ -211,10 +215,15 @@ pub fn wire_resident() -> Wired {
         // only changes the paging policy of the existing address space.
         let rc = unsafe { libc::mlockall(libc::MCL_CURRENT) };
         if rc == 0 {
-            return Wired::Locked { bytes: vm_locked_bytes().unwrap_or(0) };
+            return Wired::Locked {
+                bytes: vm_locked_bytes().unwrap_or(0),
+            };
         }
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        Wired::Refused { errno, limit: memlock_limit() }
+        Wired::Refused {
+            errno,
+            limit: memlock_limit(),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -269,7 +278,10 @@ fn memlock_limit() -> u64 {
 /// a `OnceLock` here would only make an in-process A/B compare an arm with
 /// itself.
 pub fn numa_pin_enabled() -> bool {
-    matches!(std::env::var("COLI_NUMA_PIN").as_deref(), Ok("1") | Ok("true"))
+    matches!(
+        std::env::var("COLI_NUMA_PIN").as_deref(),
+        Ok("1") | Ok("true")
+    )
 }
 
 /// Pin the *current* thread to a single logical CPU. Best-effort: returns
@@ -322,7 +334,11 @@ pub fn current_numa_node() -> Option<u32> {
             return None;
         }
         let cpu = cpu as u32;
-        crate::topo::snapshot().numa.iter().find(|n| n.cpus.contains(&cpu)).map(|n| n.id)
+        crate::topo::snapshot()
+            .numa
+            .iter()
+            .find(|n| n.cpus.contains(&cpu))
+            .map(|n| n.id)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -350,7 +366,9 @@ pub unsafe fn bind_local_if_enabled(ptr: *mut u8, len: usize) -> bool {
     if !crate::topo::snapshot().multi_numa() {
         return false; // single node — binding is a no-op with syscall cost
     }
-    let Some(node) = current_numa_node() else { return false };
+    let Some(node) = current_numa_node() else {
+        return false;
+    };
     // SAFETY: forwarded caller contract.
     unsafe { mbind_to_node(ptr, len, node) }
 }
@@ -441,7 +459,10 @@ pub fn proc_memory() -> ProcMemory {
     match crate::read_proc_string("/proc/self/status") {
         Ok(s) => parse_proc_memory(&s),
         Err(e) => {
-            if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) {
+            if !matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) {
                 crate::note_advisory_err("read /proc/self/status", &e);
             }
             ProcMemory::default()
@@ -484,7 +505,10 @@ pub fn parse_memory_events(text: &str) -> Option<CgroupOom> {
 /// The cgroup-v2 directory of this process from a `/proc/self/cgroup` text
 /// (the `0::<path>` line), under `/sys/fs/cgroup`.
 pub fn cgroup_v2_dir(proc_cgroup: &str) -> Option<std::path::PathBuf> {
-    let rel = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+    let rel = proc_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))?
+        .trim();
     Some(std::path::Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/')))
 }
 
@@ -506,8 +530,14 @@ mod tests {
         assert_eq!(m.peak_rss_bytes, Some(2048 * 1024));
         assert_eq!(m.swap_bytes, Some(0));
         // A prefix of another field name must not match (VmRSS vs VmRSSx).
-        assert_eq!(super::parse_proc_status_kib("VmRSSx: 5 kB\n", "VmRSS"), None);
-        assert_eq!(super::parse_proc_memory("Name: x\n"), super::ProcMemory::default());
+        assert_eq!(
+            super::parse_proc_status_kib("VmRSSx: 5 kB\n", "VmRSS"),
+            None
+        );
+        assert_eq!(
+            super::parse_proc_memory("Name: x\n"),
+            super::ProcMemory::default()
+        );
     }
 
     #[test]
@@ -521,13 +551,24 @@ mod tests {
     #[test]
     fn memory_events_and_cgroup_paths_parse() {
         let ev = "low 0\nhigh 0\nmax 12\noom 3\noom_kill 2\noom_group_kill 0\n";
-        assert_eq!(super::parse_memory_events(ev), Some(super::CgroupOom { oom: 3, oom_kill: 2 }));
+        assert_eq!(
+            super::parse_memory_events(ev),
+            Some(super::CgroupOom {
+                oom: 3,
+                oom_kill: 2
+            })
+        );
         assert_eq!(super::parse_memory_events("low 0\n"), None);
         assert_eq!(
             super::cgroup_v2_dir("12:cpu:/x\n0::/user.slice/app.scope\n"),
-            Some(std::path::PathBuf::from("/sys/fs/cgroup/user.slice/app.scope"))
+            Some(std::path::PathBuf::from(
+                "/sys/fs/cgroup/user.slice/app.scope"
+            ))
         );
-        assert_eq!(super::cgroup_v2_dir("0::/\n"), Some(std::path::PathBuf::from("/sys/fs/cgroup/")));
+        assert_eq!(
+            super::cgroup_v2_dir("0::/\n"),
+            Some(std::path::PathBuf::from("/sys/fs/cgroup/"))
+        );
         assert_eq!(super::cgroup_v2_dir("3:memory:/legacy\n"), None);
     }
     /// The mask arithmetic in `narrow_to_full_pages` is only correct for a
@@ -540,7 +581,11 @@ mod tests {
         assert!(p.is_power_of_two(), "page size {p} is not a power of two");
         assert!(p >= 4096, "page size {p} below the 4 KB floor");
         assert!(p <= 1 << 20, "page size {p} implausibly large");
-        assert_eq!(p, super::page_size(), "page_size must be stable across calls");
+        assert_eq!(
+            p,
+            super::page_size(),
+            "page_size must be stable across calls"
+        );
     }
 
     /// The narrowing must land on real page boundaries and stay *inside* the
@@ -564,10 +609,12 @@ mod tests {
             assert_eq!(b % page, 0, "start {b:#x} not page-aligned (off {off})");
             assert_eq!(n % page, 0, "len {n} not a page multiple (off {off})");
             assert!(b >= base + off, "narrowed start ran backwards (off {off})");
-            assert!(b + n <= base + off + len, "narrowed end ran past the range (off {off})");
+            assert!(
+                b + n <= base + off + len,
+                "narrowed end ran past the range (off {off})"
+            );
         }
     }
-
 
     #[test]
     fn numa_primitives_are_inert_unless_the_knob_is_on() {
@@ -585,22 +632,31 @@ mod tests {
         if numa_pin_enabled() {
             return; // the operator asked for it; nothing to assert here
         }
-        assert!(!pin_current_thread(0), "pinning must decline while COLI_NUMA_PIN is off");
+        assert!(
+            !pin_current_thread(0),
+            "pinning must decline while COLI_NUMA_PIN is off"
+        );
         let mut buf = vec![0u8; 4 * 1024 * 1024];
         // SAFETY: `buf` is a live, exclusively-owned allocation for this call.
         let bound = unsafe { bind_local_if_enabled(buf.as_mut_ptr(), buf.len()) };
-        assert!(!bound, "NUMA binding must decline while COLI_NUMA_PIN is off");
+        assert!(
+            !bound,
+            "NUMA binding must decline while COLI_NUMA_PIN is off"
+        );
         // SAFETY: same allocation, still exclusively owned.
         let forced = unsafe { mbind_to_node(buf.as_mut_ptr(), buf.len(), 0) };
-        assert!(!forced, "an explicit mbind must decline too — that is the guard that used to fail open");
+        assert!(
+            !forced,
+            "an explicit mbind must decline too — that is the guard that used to fail open"
+        );
     }
     use super::*;
 
     #[test]
     fn advise_on_a_regular_vec_does_not_crash() {
         let mut v = vec![0u8; 1 << 20]; // 1 MB — smaller than a hugepage but valid
-        // SAFETY: the vec is live for the duration of the call. The bool results
-        // are informational (kernel may decline the hints) — not asserted.
+                                        // SAFETY: the vec is live for the duration of the call. The bool results
+                                        // are informational (kernel may decline the hints) — not asserted.
         unsafe { advise_hugepages(v.as_mut_ptr(), v.len()) };
         unsafe { advise_dontneed(v.as_mut_ptr(), v.len()) };
     }
@@ -631,7 +687,11 @@ mod tests {
             "COLI_MLOCK=1 on Linux must attempt the lock, got {w:?}"
         );
         #[cfg(not(target_os = "linux"))]
-        assert_eq!(w, Wired::Skipped, "there is no mlockall to attempt off Linux");
+        assert_eq!(
+            w,
+            Wired::Skipped,
+            "there is no mlockall to attempt off Linux"
+        );
     }
 
     #[test]

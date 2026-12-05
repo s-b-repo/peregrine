@@ -1074,6 +1074,262 @@ pub(crate) fn tiny_qwen4_cfg_json() -> serde_json::Value {
     })
 }
 
+/// The tiny Step 5 Preview config: 4 layers (3 SWA + 1 sparse), layers 1–3 MoE
+/// with a shared expert, layer 0 dense FFN — every mechanism at toy dims.
+pub fn tiny_step5_cfg_json() -> serde_json::Value {
+    serde_json::json!({
+        "model_type": "step5", "hidden_size": 8, "vocab_size": 32,
+        "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 4, "sliding_window": 4,
+        "layer_types": ["sliding_window_attention","sliding_window_attention",
+            "sliding_window_attention","full_attention"],
+        "moe_layer_list": [2,3,4],
+        "moe_num_experts": 4, "moe_top_k": 2,
+        "moe_intermediate_size": 6, "shared_expert_intermediate_size": 6,
+        "intermediate_size": 8,
+        "indexer_region_size": 2, "indexer_topk_regions": 2,
+        "indexer_num_heads": 2, "indexer_num_groups": 1, "indexer_head_dim": 4,
+        "rope_theta": 10000.0, "sparse_rope_theta": 1000000.0,
+        "sparse_rope_head_dim": 2, "eos_token_id": 0,
+        "attn_output_gate": true, "qk_norm": true,
+        "moe_router_scaling_factor": 1.0, "rms_norm_eps": 1e-6
+    })
+}
+
+/// Write a tiny random `step5` model into `dir`: the container contract the
+/// importer emits (trunk `model.` naming, per-expert tensors, the sparse
+/// indexer on the full-attention layer) at the tiny config's shapes.
+pub fn build_tiny_step5_model(dir: &Path, seed: u64) -> Result<(), Error> {
+    let cfg: Cfg = Cfg::from_json(&tiny_step5_cfg_json())?;
+    let s5 = cfg
+        .step5
+        .as_ref()
+        .ok_or_else(|| Error::Format("fixture: missing step5 config".into()))?
+        .clone();
+    let mut r = Lcg(seed);
+    let rnd = |n: usize, r: &mut Lcg| (0..n).map(|_| r.f() * 0.2).collect::<Vec<f32>>();
+    let d = cfg.hidden as usize;
+    let vocab = cfg.vocab as usize;
+    let (nh, nkv, hd) = (
+        cfg.n_heads as usize,
+        cfg.n_kv_heads as usize,
+        cfg.head_dim as usize,
+    );
+    let layers = cfg.n_layers as usize;
+    let sparse: Vec<bool> = (0..layers).map(|i| cfg.full_attn[i]).collect();
+
+    let mut blobs = Vec::new();
+    // f32 helper (norms, indexer matrices, gates).
+    let wf = |blobs: &mut Vec<Blob>, name: &str, rows: usize, cols: usize, r: &mut Lcg| {
+        let v = if rows * cols == 0 {
+            Vec::new()
+        } else {
+            rnd(rows * cols, r)
+        };
+        blobs.push(Blob::new(
+            name.to_string(),
+            "F32",
+            vec![rows as i64, cols as i64],
+            f32_bytes(&v),
+        ));
+    };
+    // int4 helper with per-row scales (the container's per-row int4 layout).
+    let w4 = |blobs: &mut Vec<Blob>, name: &str, o: usize, i: usize, r: &mut Lcg| {
+        let w = rnd(o * i, r);
+        let (q, s) = quant_i4(&w, o, i);
+        blobs.push(Blob::new(
+            name.to_string(),
+            "U8",
+            vec![o as i64, (i.div_ceil(2)) as i64],
+            q,
+        ));
+        blobs.push(Blob::new(
+            format!("{name}.qs"),
+            "F32",
+            vec![o as i64],
+            f32_bytes(&s),
+        ));
+    };
+    // 1-D f32 helper (norms and vectors).
+    let wf1 = |blobs: &mut Vec<Blob>, name: &str, n: usize, r: &mut Lcg| {
+        let v = if n == 0 { Vec::new() } else { rnd(n, r) };
+        blobs.push(Blob::new(
+            name.to_string(),
+            "F32",
+            vec![n as i64],
+            f32_bytes(&v),
+        ));
+    };
+
+    // Embedding and output head are untied.
+    w4(&mut blobs, "model.embed_tokens.weight", vocab, d, &mut r);
+    w4(&mut blobs, "lm_head.weight", vocab, d, &mut r);
+
+    for i in 0..layers {
+        let pre = format!("model.layers.{i}");
+        wf1(
+            &mut blobs,
+            &format!("{pre}.input_layernorm.weight"),
+            d,
+            &mut r,
+        );
+        wf1(
+            &mut blobs,
+            &format!("{pre}.post_attention_layernorm.weight"),
+            d,
+            &mut r,
+        );
+        // Attention: q_proj carries query rows then gate rows per head (the
+        // `attn_output_gate` packing every gated GQA container uses).
+        w4(
+            &mut blobs,
+            &format!("{pre}.self_attn.q_proj.weight"),
+            2 * nh * hd,
+            d,
+            &mut r,
+        );
+        w4(
+            &mut blobs,
+            &format!("{pre}.self_attn.k_proj.weight"),
+            nkv * hd,
+            d,
+            &mut r,
+        );
+        w4(
+            &mut blobs,
+            &format!("{pre}.self_attn.v_proj.weight"),
+            nkv * hd,
+            d,
+            &mut r,
+        );
+        w4(
+            &mut blobs,
+            &format!("{pre}.self_attn.o_proj.weight"),
+            d,
+            nh * hd,
+            &mut r,
+        );
+        wf1(
+            &mut blobs,
+            &format!("{pre}.self_attn.q_norm.weight"),
+            hd,
+            &mut r,
+        );
+        wf1(
+            &mut blobs,
+            &format!("{pre}.self_attn.k_norm.weight"),
+            hd,
+            &mut r,
+        );
+        if sparse[i] {
+            let ihd = s5.csa_head_dim as usize;
+            wf(
+                &mut blobs,
+                &format!("{pre}.self_attn.index_key_proj.weight"),
+                ihd,
+                d,
+                &mut r,
+            );
+            wf1(
+                &mut blobs,
+                &format!("{pre}.self_attn.index_key_norm.weight"),
+                ihd,
+                &mut r,
+            );
+            wf(
+                &mut blobs,
+                &format!("{pre}.self_attn.index_query_proj.weight"),
+                s5.csa_groups as usize * s5.csa_query_heads as usize * ihd,
+                d,
+                &mut r,
+            );
+            wf1(
+                &mut blobs,
+                &format!("{pre}.self_attn.index_query_norm.weight"),
+                ihd,
+                &mut r,
+            );
+        }
+        // Feed-forward: dense on the dense layers, routed MoE + shared expert
+        // elsewhere (the router's correction bias included).
+        let e_n = cfg.n_experts as usize;
+        let mi = cfg.moe_inter as usize;
+        let si = (cfg.moe_inter * cfg.n_shared) as usize;
+        if !sparse[i] && i < cfg.first_dense as usize {
+            w4(
+                &mut blobs,
+                &format!("{pre}.mlp.gate_proj.weight"),
+                cfg.dense_inter as usize,
+                d,
+                &mut r,
+            );
+            w4(
+                &mut blobs,
+                &format!("{pre}.mlp.up_proj.weight"),
+                cfg.dense_inter as usize,
+                d,
+                &mut r,
+            );
+            w4(
+                &mut blobs,
+                &format!("{pre}.mlp.down_proj.weight"),
+                d,
+                cfg.dense_inter as usize,
+                &mut r,
+            );
+        } else {
+            wf(
+                &mut blobs,
+                &format!("{pre}.mlp.gate.weight"),
+                e_n,
+                d,
+                &mut r,
+            );
+            wf1(
+                &mut blobs,
+                &format!("{pre}.mlp.gate.e_score_correction_bias"),
+                e_n,
+                &mut r,
+            );
+            w4(
+                &mut blobs,
+                &format!("{pre}.mlp.shared_experts.gate_proj.weight"),
+                si,
+                d,
+                &mut r,
+            );
+            w4(
+                &mut blobs,
+                &format!("{pre}.mlp.shared_experts.up_proj.weight"),
+                si,
+                d,
+                &mut r,
+            );
+            w4(
+                &mut blobs,
+                &format!("{pre}.mlp.shared_experts.down_proj.weight"),
+                d,
+                si,
+                &mut r,
+            );
+            for e in 0..e_n {
+                let pe = format!("{pre}.mlp.experts.{e}");
+                w4(&mut blobs, &format!("{pe}.gate_proj.weight"), mi, d, &mut r);
+                w4(&mut blobs, &format!("{pe}.up_proj.weight"), mi, d, &mut r);
+                w4(&mut blobs, &format!("{pe}.down_proj.weight"), d, mi, &mut r);
+            }
+        }
+    }
+    wf1(&mut blobs, "model.norm.weight", d, &mut r);
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&tiny_step5_cfg_json())?,
+    )?;
+    write_safetensors(dir, &blobs)?;
+    Ok(())
+}
+
 /// Write a tiny random `qwen4_exp` model into `dir`: the importer's container
 /// contract (trunk `model.`, per-expert expert tensors, one PLE table per PLE
 /// layer at per-head row width) at the tiny config's shapes.

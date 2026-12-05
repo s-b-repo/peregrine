@@ -92,7 +92,11 @@ pub fn quant_i2_g64(w: &[f32], o: usize, i: usize) -> (Vec<u8>, Vec<f32>) {
             let base = (row * ng + g) * I2G_GROUP_BYTES;
             for k in lo_i..hi_i {
                 // Ties to even, matching `quant_i3_g64` and colibrì's `np.rint`.
-                let u = if s > 0.0 { (((w[row * i + k] - z) / s).round_ties_even()).clamp(0.0, 3.0) as u8 } else { 0 };
+                let u = if s > 0.0 {
+                    (((w[row * i + k] - z) / s).round_ties_even()).clamp(0.0, 3.0) as u8
+                } else {
+                    0
+                };
                 q[base + ((k - lo_i) >> 2)] |= (u & 0x03) << (2 * ((k - lo_i) & 3));
             }
             // Padding past `i` stays at field 0, which dequantizes to `z` — the
@@ -160,7 +164,13 @@ pub fn quant_i3_g64(w: &[f32], o: usize, i: usize) -> (Vec<u8>, Vec<f32>) {
             let s = (amax / 3.0).max(1e-8);
             scale[row * ng + g] = s;
             let base = (row * ng + g) * I3_GROUP_BYTES;
-            i3_encode_group(&w[row * i..(row + 1) * i], lo_i, hi_i, s, &mut q[base..base + I3_GROUP_BYTES]);
+            i3_encode_group(
+                &w[row * i..(row + 1) * i],
+                lo_i,
+                hi_i,
+                s,
+                &mut q[base..base + I3_GROUP_BYTES],
+            );
         }
     }
     (q, scale)
@@ -231,7 +241,13 @@ pub fn quant_i3_g64_weighted(w: &[f32], o: usize, i: usize, cw: &[f32]) -> (Vec<
             };
             scale[row * ng + g] = best;
             let base = (row * ng + g) * I3_GROUP_BYTES;
-            i3_encode_group(&w[row * i..(row + 1) * i], lo_i, hi_i, best, &mut q[base..base + I3_GROUP_BYTES]);
+            i3_encode_group(
+                &w[row * i..(row + 1) * i],
+                lo_i,
+                hi_i,
+                best,
+                &mut q[base..base + I3_GROUP_BYTES],
+            );
         }
     }
     (q, scale)
@@ -298,17 +314,29 @@ impl QtView<'_> {
                 let s = self.scale.get(row).copied().unwrap_or(0.0);
                 for (i, dst) in out.iter_mut().enumerate() {
                     let byte = self.q.get(base + (i >> 1)).copied().unwrap_or(0);
-                    let nib = if i & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
+                    let nib = if i & 1 == 0 {
+                        (byte & 0x0F) as i32
+                    } else {
+                        (byte >> 4) as i32
+                    };
                     *dst = (nib - 8) as f32 * s;
                 }
             }
             QtFmt::Int4Grouped => {
-                let ng = if self.gs > 0 { self.i.div_ceil(self.gs) } else { 1 };
+                let ng = if self.gs > 0 {
+                    self.i.div_ceil(self.gs)
+                } else {
+                    1
+                };
                 for (i, dst) in out.iter_mut().enumerate() {
                     let g = i.checked_div(self.gs).unwrap_or(0);
                     let s = self.scale.get(row * ng + g).copied().unwrap_or(0.0);
                     let byte = self.q.get(base + (i >> 1)).copied().unwrap_or(0);
-                    let nib = if i & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
+                    let nib = if i & 1 == 0 {
+                        (byte & 0x0F) as i32
+                    } else {
+                        (byte >> 4) as i32
+                    };
                     *dst = (nib - 8) as f32 * s;
                 }
             }
@@ -331,7 +359,11 @@ impl QtView<'_> {
                     let si = (row * ng + g) * I2G_SCALES_PER_GROUP;
                     let s = self.scale.get(si).copied().unwrap_or(0.0);
                     let z = self.scale.get(si + 1).copied().unwrap_or(0.0);
-                    let byte = self.q.get(base + g * I2G_GROUP_BYTES + (k >> 2)).copied().unwrap_or(0);
+                    let byte = self
+                        .q
+                        .get(base + g * I2G_GROUP_BYTES + (k >> 2))
+                        .copied()
+                        .unwrap_or(0);
                     *dst = i2g_field(byte, k) as f32 * s + z;
                 }
             }
@@ -343,7 +375,11 @@ impl QtView<'_> {
                     let s = self.scale.get(row * ng + g).copied().unwrap_or(0.0);
                     let gb = base + g * I3_GROUP_BYTES;
                     let lo = self.q.get(gb + (k >> 2)).copied().unwrap_or(0);
-                    let hi = self.q.get(gb + I3_LOW_BYTES + (k >> 3)).copied().unwrap_or(0);
+                    let hi = self
+                        .q
+                        .get(gb + I3_LOW_BYTES + (k >> 3))
+                        .copied()
+                        .unwrap_or(0);
                     *dst = i3_value(lo, hi, k) as f32 * s;
                 }
             }
@@ -373,7 +409,14 @@ pub struct Blob {
 
 impl Blob {
     pub fn new(name: impl Into<String>, dtype: &str, shape: Vec<i64>, bytes: Vec<u8>) -> Blob {
-        Blob { name: name.into(), dtype: dtype.into(), shape, bytes, compression: Compression::None, layout: None }
+        Blob {
+            name: name.into(),
+            dtype: dtype.into(),
+            shape,
+            bytes,
+            compression: Compression::None,
+            layout: None,
+        }
     }
 
     /// Set the compression scheme for this blob.
@@ -445,7 +488,10 @@ pub fn write_safetensors(dir: &Path, blobs: &[Blob]) -> std::io::Result<()> {
         // the *on-disk* bytes (compressed or raw); the reader also learns the
         // original size from `uncompressed_nbytes` so it can preallocate cleanly.
         let payload = encode(&b.bytes, b.compression, 3).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("compress '{}': {e}", b.name))
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("compress '{}': {e}", b.name),
+            )
         })?;
         let start = cursor;
         let end = start + payload.len() as i64;
@@ -454,8 +500,14 @@ pub fn write_safetensors(dir: &Path, blobs: &[Blob]) -> std::io::Result<()> {
         entry.insert("shape".into(), serde_json::json!(b.shape));
         entry.insert("data_offsets".into(), serde_json::json!([start, end]));
         if let Some(tag) = b.compression.tag() {
-            entry.insert("compression".into(), serde_json::Value::String(tag.to_string()));
-            entry.insert("uncompressed_nbytes".into(), serde_json::json!(b.bytes.len()));
+            entry.insert(
+                "compression".into(),
+                serde_json::Value::String(tag.to_string()),
+            );
+            entry.insert(
+                "uncompressed_nbytes".into(),
+                serde_json::json!(b.bytes.len()),
+            );
         }
         if let Some((tag, gs_bytes)) = b.layout {
             entry.insert("layout".into(), serde_json::Value::String(tag.to_string()));
@@ -480,7 +532,9 @@ pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 pub fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+    vals.iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
 }
 
 /// Round-trip check helper: bf16 encode then decode — what a value becomes if
@@ -649,11 +703,15 @@ mod tests {
 
         let (o, i) = (2usize, 128usize);
         // Same deterministic input the reference was generated from.
-        let w: Vec<f32> =
-            (0..o * i).map(|k| (((k * 2654435761usize) % 1000) as f32 - 500.0) / 250.0).collect();
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 2654435761usize) % 1000) as f32 - 500.0) / 250.0)
+            .collect();
         let (q, sc) = quant_i3_g64(&w, o, i);
         assert_eq!(q.len(), PAYLOAD.len(), "payload size");
-        assert_eq!(q, PAYLOAD, "payload must be byte-identical to colibri fmt 5");
+        assert_eq!(
+            q, PAYLOAD,
+            "payload must be byte-identical to colibri fmt 5"
+        );
         assert_eq!(sc.len(), SCALES.len(), "scale count");
         for (k, (a, b)) in sc.iter().zip(SCALES.iter()).enumerate() {
             assert_eq!(a.to_bits(), *b, "scale {k} must be bit-identical");
@@ -691,14 +749,21 @@ mod tests {
         // channel dominating the objective, a different scale must win — this
         // is the entire mechanism by which calibration buys back flip rate.
         let (o, i) = (4usize, 128usize);
-        let w: Vec<f32> =
-            (0..o * i).map(|k| (((k * 2654435761usize) % 1000) as f32 - 500.0) / 250.0).collect();
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 2654435761usize) % 1000) as f32 - 500.0) / 250.0)
+            .collect();
         // A salient-channel profile: a few channels carry almost all importance.
-        let cw: Vec<f32> = (0..i).map(|k| if k % 17 == 0 { 100.0 } else { 0.1 }).collect();
+        let cw: Vec<f32> = (0..i)
+            .map(|k| if k % 17 == 0 { 100.0 } else { 0.1 })
+            .collect();
 
         let (pq, psc) = quant_i3_g64(&w, o, i);
         let (wq, wsc) = quant_i3_g64_weighted(&w, o, i, &cw);
-        assert_eq!(wq.len(), pq.len(), "same payload bytes — the format must not change");
+        assert_eq!(
+            wq.len(),
+            pq.len(),
+            "same payload bytes — the format must not change"
+        );
         assert_eq!(wsc.len(), psc.len(), "same scale cardinality");
 
         let plain_e = i3_weighted_err(&pq, &psc, &w, &cw, o, i);
@@ -721,19 +786,28 @@ mod tests {
         // Uniform weights are NOT required to reproduce plain (MSE-optimal !=
         // amax/3) — zero weights are, because they mean fall back.
         let (o, i) = (2usize, 100usize); // ragged final group
-        let w: Vec<f32> =
-            (0..o * i).map(|k| (((k * 7 + 3) % 41) as f32 - 20.0) / 10.0).collect();
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 7 + 3) % 41) as f32 - 20.0) / 10.0)
+            .collect();
         let (pq, psc) = quant_i3_g64(&w, o, i);
         let (wq, wsc) = quant_i3_g64_weighted(&w, o, i, &vec![0.0; i]);
         assert_eq!(wq, pq, "zero importance must reproduce the data-free bytes");
-        assert!(wsc.iter().zip(&psc).all(|(a, b)| a.to_bits() == b.to_bits()), "and the scales");
+        assert!(
+            wsc.iter()
+                .zip(&psc)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "and the scales"
+        );
         // A short (even empty) weight vector defaults missing channels to 1.0
         // and still satisfies the never-worse contract.
         let (wq2, wsc2) = quant_i3_g64_weighted(&w, o, i, &[]);
         let ones = vec![1.0f32; i];
         let e_short = i3_weighted_err(&wq2, &wsc2, &w, &ones, o, i);
         let e_plain = i3_weighted_err(&pq, &psc, &w, &ones, o, i);
-        assert!(e_short <= e_plain, "uniform-by-default must not lose to plain: {e_short} vs {e_plain}");
+        assert!(
+            e_short <= e_plain,
+            "uniform-by-default must not lose to plain: {e_short} vs {e_plain}"
+        );
     }
 
     #[test]
@@ -743,15 +817,29 @@ mod tests {
         let (q, sc) = quant_i2_g64(&w, o, i);
         let ng = i.div_ceil(I2G_GROUP);
         assert_eq!(q.len(), o * ng * I2G_GROUP_BYTES, "16 B per group per row");
-        assert_eq!(sc.len(), o * ng * I2G_SCALES_PER_GROUP, "scale AND zero per group");
-        let view = QtView { fmt: QtFmt::Int2G64, o, i, gs: I2G_GROUP, q: &q, scale: &sc };
+        assert_eq!(
+            sc.len(),
+            o * ng * I2G_SCALES_PER_GROUP,
+            "scale AND zero per group"
+        );
+        let view = QtView {
+            fmt: QtFmt::Int2G64,
+            o,
+            i,
+            gs: I2G_GROUP,
+            q: &q,
+            scale: &sc,
+        };
         let mut row = vec![0f32; i];
         for r in 0..o {
             view.dequant_row_into(r, &mut row);
             for k in 0..i {
                 let step = sc[(r * ng + k / I2G_GROUP) * I2G_SCALES_PER_GROUP];
                 let err = (row[k] - w[r * i + k]).abs();
-                assert!(err <= step * 0.5 + 1e-6, "row {r} col {k}: err {err} > half step {step}");
+                assert!(
+                    err <= step * 0.5 + 1e-6,
+                    "row {r} col {k}: err {err} > half step {step}"
+                );
             }
         }
     }
@@ -762,15 +850,24 @@ mod tests {
         // and clamps to [-2, 1], so hitting -2 needs |w| >= 1.5*amax — impossible
         // when amax IS the row maximum. One level is dead in every row it writes.
         let i = I2G_GROUP;
-        let w: Vec<f32> = (0..i).map(|k| -1.0 + 2.0 * (k as f32) / (i - 1) as f32).collect();
+        let w: Vec<f32> = (0..i)
+            .map(|k| -1.0 + 2.0 * (k as f32) / (i - 1) as f32)
+            .collect();
 
         let (q2, _) = quant_i2(&w, 1, i);
         let mut seen_row = std::collections::BTreeSet::new();
         for k in 0..i {
             seen_row.insert((q2[k >> 2] >> (2 * (k & 3))) & 0x03);
         }
-        assert_eq!(seen_row.len(), 3, "per-row int2 is effectively ternary: {seen_row:?}");
-        assert!(!seen_row.contains(&0), "field 0 (value -2) is the unreachable one");
+        assert_eq!(
+            seen_row.len(),
+            3,
+            "per-row int2 is effectively ternary: {seen_row:?}"
+        );
+        assert!(
+            !seen_row.contains(&0),
+            "field 0 (value -2) is the unreachable one"
+        );
 
         // Affine grouping maps [min, max] onto {0,1,2,3}, so all four are used.
         let (qg, _) = quant_i2_g64(&w, 1, i);
@@ -778,7 +875,11 @@ mod tests {
         for k in 0..i {
             seen_g.insert(i2g_field(qg[k >> 2], k) as u8);
         }
-        assert_eq!(seen_g.len(), 4, "affine int2-g64 must use every level: {seen_g:?}");
+        assert_eq!(
+            seen_g.len(),
+            4,
+            "affine int2-g64 must use every level: {seen_g:?}"
+        );
     }
 
     #[test]
@@ -788,9 +889,18 @@ mod tests {
         // weights. A skewed distribution is where an affine zero-point earns its
         // keep, since a symmetric grid wastes half its range.
         let (o, i) = (4usize, 256usize);
-        let w: Vec<f32> = (0..o * i).map(|k| 0.3 + ((k % 53) as f32 / 53.0).powi(2)).collect();
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| 0.3 + ((k % 53) as f32 / 53.0).powi(2))
+            .collect();
         let err = |fmt, q: &[u8], sc: &[f32], gs| {
-            let view = QtView { fmt, o, i, gs, q, scale: sc };
+            let view = QtView {
+                fmt,
+                o,
+                i,
+                gs,
+                q,
+                scale: sc,
+            };
             let mut row = vec![0f32; i];
             let mut worst = 0f32;
             for r in 0..o {
@@ -805,7 +915,10 @@ mod tests {
         let (qg, sg) = quant_i2_g64(&w, o, i);
         let e_row = err(QtFmt::Int2, &q2, &s2, 0);
         let e_grp = err(QtFmt::Int2G64, &qg, &sg, I2G_GROUP);
-        assert!(e_grp < e_row, "int2-g64 err {e_grp} must beat per-row int2 err {e_row}");
+        assert!(
+            e_grp < e_row,
+            "int2-g64 err {e_grp} must beat per-row int2 err {e_row}"
+        );
     }
 
     #[test]
@@ -817,10 +930,20 @@ mod tests {
         let (q, sc) = quant_i2_g64(&w, 1, i);
         assert_eq!(sc[0], 0.0, "a constant group has no spread");
         assert_eq!(sc[1], 0.75, "…and its zero-point is the constant");
-        let view = QtView { fmt: QtFmt::Int2G64, o: 1, i, gs: I2G_GROUP, q: &q, scale: &sc };
+        let view = QtView {
+            fmt: QtFmt::Int2G64,
+            o: 1,
+            i,
+            gs: I2G_GROUP,
+            q: &q,
+            scale: &sc,
+        };
         let mut row = vec![0f32; i];
         view.dequant_row_into(0, &mut row);
-        assert!(row.iter().all(|&v| v == 0.75), "constant group must round-trip exactly");
+        assert!(
+            row.iter().all(|&v| v == 0.75),
+            "constant group must round-trip exactly"
+        );
     }
 
     #[test]
@@ -830,16 +953,34 @@ mod tests {
         let (o, i) = (3usize, 200usize); // 200 => 4 groups, last one ragged (8 of 64)
         let w: Vec<f32> = (0..o * i).map(|k| ((k % 37) as f32 - 18.0) / 6.0).collect();
         let (q, sc) = quant_i3_g64(&w, o, i);
-        assert_eq!(q.len(), o * i.div_ceil(I3_GROUP) * I3_GROUP_BYTES, "24 B per group per row");
-        assert_eq!(sc.len(), o * i.div_ceil(I3_GROUP), "one scale per group per row");
-        let view = QtView { fmt: QtFmt::Int3G64, o, i, gs: I3_GROUP, q: &q, scale: &sc };
+        assert_eq!(
+            q.len(),
+            o * i.div_ceil(I3_GROUP) * I3_GROUP_BYTES,
+            "24 B per group per row"
+        );
+        assert_eq!(
+            sc.len(),
+            o * i.div_ceil(I3_GROUP),
+            "one scale per group per row"
+        );
+        let view = QtView {
+            fmt: QtFmt::Int3G64,
+            o,
+            i,
+            gs: I3_GROUP,
+            q: &q,
+            scale: &sc,
+        };
         let mut row = vec![0f32; i];
         for r in 0..o {
             view.dequant_row_into(r, &mut row);
             for k in 0..i {
                 let step = sc[r * i.div_ceil(I3_GROUP) + k / I3_GROUP];
                 let err = (row[k] - w[r * i + k]).abs();
-                assert!(err <= step * 0.5 + 1e-6, "row {r} col {k}: err {err} > half step {step}");
+                assert!(
+                    err <= step * 0.5 + 1e-6,
+                    "row {r} col {k}: err {err} > half step {step}"
+                );
             }
         }
     }
@@ -867,7 +1008,11 @@ mod tests {
         assert_eq!(q[I3_LOW_BYTES] & 0x01, 1, "value 0 high bit");
         assert_eq!((q[I3_LOW_BYTES] >> 1) & 0x01, 0, "value 1 high bit");
         assert_eq!((q[I3_LOW_BYTES] >> 2) & 0x01, 0, "value 2 high bit");
-        assert_eq!(q[I3_LOW_BYTES + 1] & 0x01, 1, "value 8 high bit lives in the next byte");
+        assert_eq!(
+            q[I3_LOW_BYTES + 1] & 0x01,
+            1,
+            "value 8 high bit lives in the next byte"
+        );
         // and the decoder agrees with the bytes
         assert_eq!(i3_value(q[0], q[I3_LOW_BYTES], 0), 3);
         assert_eq!(i3_value(q[0], q[I3_LOW_BYTES], 1), -3);
@@ -910,7 +1055,10 @@ mod tests {
         let w = vec![4.0f32, -4.0, 0.0, 2.0, -4.0, 1.0, -2.0, 3.9];
         let (q, sc) = quant_i2(&w, o, i);
         assert_eq!(q.len(), o * i.div_ceil(4), "ceil(I/4) bytes per row");
-        assert!((sc[0] - 4.0).abs() < 1e-6, "scale is amax / max-positive-level");
+        assert!(
+            (sc[0] - 4.0).abs() < 1e-6,
+            "scale is amax / max-positive-level"
+        );
         let rb = i.div_ceil(4);
         let got: Vec<i32> = (0..i).map(|k| decode_i2(&q, 0, rb, k)).collect();
         // 1, -1, 0, 0.5→0 (ties-even), -1, 0.25→0, -0.5→0 (ties-even), 0.975→1.
@@ -927,7 +1075,10 @@ mod tests {
         let rb = i.div_ceil(4);
         for k in 0..i {
             let v = decode_i2(&q, 0, rb, k);
-            assert!((-2..=1).contains(&v), "field {k} decoded to {v}, outside [-2,1]");
+            assert!(
+                (-2..=1).contains(&v),
+                "field {k} decoded to {v}, outside [-2,1]"
+            );
         }
     }
 
@@ -954,7 +1105,11 @@ mod tests {
             ],
         )?;
         let st = SafeTensors::open(&dir)?;
-        assert_eq!(QtInfo::detect(&st, "w2", o as i64, i as i64).fmt, QtFmt::Int2, "byte count must infer fmt 3");
+        assert_eq!(
+            QtInfo::detect(&st, "w2", o as i64, i as i64).fmt,
+            QtFmt::Int2,
+            "byte count must infer fmt 3"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -977,7 +1132,10 @@ mod tests {
             ],
         )?;
         let st = SafeTensors::open(&dir)?;
-        assert_eq!(QtInfo::detect(&st, "w", o as i64, i as i64).fmt, QtFmt::Int4);
+        assert_eq!(
+            QtInfo::detect(&st, "w", o as i64, i as i64).fmt,
+            QtFmt::Int4
+        );
         let mut n = [0f32; 4];
         st.read_f32("norm", &mut n)?;
         assert_eq!(n, [1.0, 2.0, 3.0, 4.0]);
@@ -998,10 +1156,13 @@ mod tests {
         let native: Vec<u8> = (0..o * n_groups * gsb).map(|k| (k % 251) as u8).collect();
         write_safetensors(
             &dir,
-            &[
-                Blob::new("w", "U8", vec![o as i64, (n_groups * gsb) as i64], native.clone())
-                    .with_kblock_layout(o, gsb),
-            ],
+            &[Blob::new(
+                "w",
+                "U8",
+                vec![o as i64, (n_groups * gsb) as i64],
+                native.clone(),
+            )
+            .with_kblock_layout(o, gsb)],
         )?;
         let st = SafeTensors::open(&dir)?;
         let mut got = vec![0u8; native.len()];

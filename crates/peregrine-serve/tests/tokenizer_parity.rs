@@ -21,8 +21,10 @@ fn fixture_bytes() -> Result<Vec<u8>, String> {
 
 /// Both tokenizers over the same fixture bytes.
 fn both(bytes: &[u8]) -> Result<(GigaTokenizer, HfTokenizer), String> {
-    let giga = GigaTokenizer::from_hf_json_bytes(bytes).map_err(|e| format!("fixture is BPE: {e}"))?;
-    let hf = HfTokenizer::from_bytes(bytes).map_err(|e| format!("HF loads the same fixture: {e}"))?;
+    let giga =
+        GigaTokenizer::from_hf_json_bytes(bytes).map_err(|e| format!("fixture is BPE: {e}"))?;
+    let hf =
+        HfTokenizer::from_bytes(bytes).map_err(|e| format!("HF loads the same fixture: {e}"))?;
     Ok((giga, hf))
 }
 
@@ -91,10 +93,16 @@ fn glm_matches_hf_id_for_id() -> Result<(), String> {
     let (mut giga, hf) = both(&bytes)?;
     for text in CORPUS.iter().chain(GLM_EXTRA) {
         let g: Vec<u32> = giga.encode(text);
-        let encoded = hf.encode(*text, false).map_err(|e| format!("hf encode {text:?}: {e}"))?;
+        let encoded = hf
+            .encode(*text, false)
+            .map_err(|e| format!("hf encode {text:?}: {e}"))?;
         assert_eq!(g, encoded.get_ids().to_vec(), "encode mismatch on {text:?}");
         let decoded = giga.decode(&g);
-        assert_eq!(String::from_utf8_lossy(&decoded), *text, "decode round trip on {text:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&decoded),
+            *text,
+            "decode round trip on {text:?}"
+        );
     }
     Ok(())
 }
@@ -120,14 +128,21 @@ fn glm_encode_into_and_batch_match_encode() -> Result<(), String> {
     // Bulk documents big enough to clear the per-worker byte gate, so the
     // parallel path (chunking + worker handout) actually engages rather than
     // silently falling back to the serial loop it is being compared against.
-    let base: String = CORPUS.iter().chain(GLM_EXTRA).flat_map(|s| s.chars()).collect();
+    let base: String = CORPUS
+        .iter()
+        .chain(GLM_EXTRA)
+        .flat_map(|s| s.chars())
+        .collect();
     let doc: String = std::iter::repeat_with(|| base.as_str()).take(64).collect();
     let docs: Vec<&str> = std::iter::repeat_with(|| doc.as_str()).take(48).collect();
     let par = giga.encode_batch(&docs, 2);
     assert_eq!(par.len(), docs.len(), "one id vector per document");
     let serial = giga.encode(&doc);
     for (i, ids) in par.iter().enumerate() {
-        assert_eq!(ids, &serial, "encode_batch doc {i} mismatch vs serial encode");
+        assert_eq!(
+            ids, &serial,
+            "encode_batch doc {i} mismatch vs serial encode"
+        );
     }
     Ok(())
 }
@@ -142,7 +157,9 @@ fn qwen_tokenizer_bytes() -> Option<Vec<u8>> {
     if let Ok(dir) = std::env::var("PEREGRINE_QWEN_DIR") {
         candidates.push(std::path::PathBuf::from(dir).join("tokenizer.json"));
     }
-    candidates.push(std::path::PathBuf::from("/srv/modelstripe/qwen/Qwen3.8-27B/tokenizer.json"));
+    candidates.push(std::path::PathBuf::from(
+        "/srv/modelstripe/qwen/Qwen3.8-27B/tokenizer.json",
+    ));
     candidates.into_iter().find_map(|p| std::fs::read(&p).ok())
 }
 
@@ -170,7 +187,9 @@ fn qwen_matches_hf_id_for_id() -> Result<(), String> {
     let (mut giga, hf) = both(&bytes)?;
     for text in CORPUS.iter().chain(QWEN_EXTRA) {
         let g: Vec<u32> = giga.encode(text);
-        let encoded = hf.encode(*text, false).map_err(|e| format!("hf encode {text:?}: {e}"))?;
+        let encoded = hf
+            .encode(*text, false)
+            .map_err(|e| format!("hf encode {text:?}: {e}"))?;
         assert_eq!(g, encoded.get_ids().to_vec(), "encode mismatch on {text:?}");
         // Oracle-vs-oracle on decode: NFC means decode(encode(x)) reproduces
         // NFC(x), not necessarily x, so the input is the wrong reference —
@@ -193,7 +212,9 @@ fn giga_matches_hf_id_for_id() -> Result<(), String> {
     let (mut giga, hf) = both(&bytes)?;
     for text in CORPUS {
         let g: Vec<u32> = giga.encode(text);
-        let encoded = hf.encode(*text, false).map_err(|e| format!("hf encode {text:?}: {e}"))?;
+        let encoded = hf
+            .encode(*text, false)
+            .map_err(|e| format!("hf encode {text:?}: {e}"))?;
         assert_eq!(g, encoded.get_ids().to_vec(), "encode mismatch on {text:?}");
     }
     Ok(())
@@ -227,7 +248,10 @@ fn repeated_prefix_hits_memo_cache_consistently() -> Result<(), String> {
         let text = format!("{prefix}request number {i}<|assistant|>\n");
         let hot = warm.encode(&text);
         let cold = warm.fork().encode(&text);
-        assert_eq!(hot, cold, "cache-hot ids must equal cache-cold ids (round {i})");
+        assert_eq!(
+            hot, cold,
+            "cache-hot ids must equal cache-cold ids (round {i})"
+        );
     }
     Ok(())
 }

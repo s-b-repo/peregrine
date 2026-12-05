@@ -56,7 +56,11 @@ fn main() -> std::process::ExitCode {
     // The contract (track-c-rev2 vs glm5-next) is resolved inside `import_hf`
     // from the checkpoint's own model_type; naming one here would lie for the
     // other family, so the banner names neither.
-    eprintln!("peregrine-import-hf: {} -> {}", indir.display(), outdir.display());
+    eprintln!(
+        "peregrine-import-hf: {} -> {}",
+        indir.display(),
+        outdir.display()
+    );
     match import_hf(indir, outdir, shard_bytes) {
         Ok(rep) => {
             eprintln!(

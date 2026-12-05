@@ -51,6 +51,10 @@ struct LayerW {
     hc_attn: Option<crate::hyper::HyperConn>,
     hc_ffn: Option<crate::hyper::HyperConn>,
     qwen4: Option<crate::qwen4::Layer>,
+    /// Step 5 Preview's Sparse GQA indexer, `Some` on the full-attention lanes
+    /// only. `None` on every other architecture and on the sliding-window
+    /// lanes, which need no region selection.
+    step5: Option<crate::step5::Layer>,
 }
 
 /// Per-layer attention weights, one variant per architecture family. GLM's
@@ -371,6 +375,11 @@ pub struct Model {
     /// (`Arch::HybridGdn` linear layers; `None` slots elsewhere). The linear
     /// layers' analogue of `kv` — constant-size, reset with it.
     gdn: Vec<Option<GdnState>>,
+    /// Step 5's per-layer Sparse GQA indexer key cache: one projected key
+    /// (`csa_head_dim` floats) per cached position, in append order. The
+    /// general path has no slot for a third per-layer cache, and the indexer's
+    /// region scoring needs the projected keys rather than the rotated KV rows.
+    step5_keys: Vec<Vec<f32>>,
     /// When set, routed experts are streamed from `st` per layer on demand
     /// instead of held resident — required to run models that exceed RAM
     /// (e.g. the 744B GLM-5.2). `LayerW::experts` is empty in this mode.
@@ -3236,7 +3245,7 @@ pub(crate) fn layer_prefix(cfg: &Cfg, i: usize) -> String {
         // checkpoint's `model.language_model.` stem to `model.` at import so
         // the expert-streaming lane, reshard and layout tools — all written
         // against `model.layers.{l}.mlp.experts.{e}.` — work unchanged.
-        Arch::GlmMla | Arch::DenseGqa | Arch::Glm5Next | Arch::Qwen4Exp => {
+        Arch::GlmMla | Arch::DenseGqa | Arch::Glm5Next | Arch::Qwen4Exp | Arch::Step5 => {
             format!("model.layers.{i}.")
         }
         Arch::HybridGdn => format!("model.language_model.layers.{i}."),
@@ -3313,7 +3322,38 @@ fn load_layer_at(
             o: QtWeight::load_from(st, &p("self_attn.o_proj.weight"), d, h * vh)?,
         })
     };
+    // The gated-GQA loader, shared by the architectures whose full-attention
+    // lanes read `[query hd | gate hd]` out of a widened q_proj: the hybrid's
+    // full lanes, Qwen4Exp's QSA lanes, and every Step 5 lane (SWA and CSA
+    // alike — the sparse lane differs only in which keys attention reads).
+    let load_gqa = |st: &TensorReader<'_>| -> Result<LayerAttn, Error> {
+        let (nh, nkv, hd) = (
+            cfg.n_heads as usize,
+            cfg.n_kv_heads as usize,
+            cfg.head_dim as usize,
+        );
+        // attn_output_gate widens q_proj to [2*nh*hd, d]: query rows then
+        // gate rows, the flat-chunk layout (Track C contract, gate-pinned).
+        let q_rows = if cfg.attn_gate { 2 * nh * hd } else { nh * hd };
+        Ok(LayerAttn::Gqa {
+            wq: QtWeight::load_from(st, &p("self_attn.q_proj.weight"), q_rows, d)?,
+            wk: QtWeight::load_from(st, &p("self_attn.k_proj.weight"), nkv * hd, d)?,
+            wv: QtWeight::load_from(st, &p("self_attn.v_proj.weight"), nkv * hd, d)?,
+            o: QtWeight::load_from(st, &p("self_attn.o_proj.weight"), d, nh * hd)?,
+            q_norm: if cfg.arch == Arch::HybridGdn {
+                load_norm_zero_centered(st, &p("self_attn.q_norm.weight"), hd)?
+            } else {
+                load_f32(st, &p("self_attn.q_norm.weight"), hd)?
+            },
+            k_norm: if cfg.arch == Arch::HybridGdn {
+                load_norm_zero_centered(st, &p("self_attn.k_norm.weight"), hd)?
+            } else {
+                load_f32(st, &p("self_attn.k_norm.weight"), hd)?
+            },
+        })
+    };
     let attn = match cfg.arch {
+        Arch::Step5 => load_gqa(st)?,
         Arch::GlmMla => load_mla(st)?,
         Arch::Glm5Next if is_full_attn => load_mla(st)?,
         Arch::Glm5Next => {
@@ -3346,32 +3386,7 @@ fn load_layer_at(
                 o: QtWeight::load_from(st, &p("self_attn.o_proj.weight"), d, qkv)?,
             }))
         }
-        Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp if is_full_attn => {
-            let (nh, nkv, hd) = (
-                cfg.n_heads as usize,
-                cfg.n_kv_heads as usize,
-                cfg.head_dim as usize,
-            );
-            // attn_output_gate widens q_proj to [2*nh*hd, d]: query rows then
-            // gate rows, the flat-chunk layout (Track C contract, gate-pinned).
-            let q_rows = if cfg.attn_gate { 2 * nh * hd } else { nh * hd };
-            LayerAttn::Gqa {
-                wq: QtWeight::load_from(st, &p("self_attn.q_proj.weight"), q_rows, d)?,
-                wk: QtWeight::load_from(st, &p("self_attn.k_proj.weight"), nkv * hd, d)?,
-                wv: QtWeight::load_from(st, &p("self_attn.v_proj.weight"), nkv * hd, d)?,
-                o: QtWeight::load_from(st, &p("self_attn.o_proj.weight"), d, nh * hd)?,
-                q_norm: if cfg.arch == Arch::HybridGdn {
-                    load_norm_zero_centered(st, &p("self_attn.q_norm.weight"), hd)?
-                } else {
-                    load_f32(st, &p("self_attn.q_norm.weight"), hd)?
-                },
-                k_norm: if cfg.arch == Arch::HybridGdn {
-                    load_norm_zero_centered(st, &p("self_attn.k_norm.weight"), hd)?
-                } else {
-                    load_f32(st, &p("self_attn.k_norm.weight"), hd)?
-                },
-            }
-        }
+        Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp if is_full_attn => load_gqa(st)?,
         Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp => {
             let (kh, vh_l, kd, vd) = (
                 cfg.lin_k_heads as usize,
@@ -3513,6 +3528,9 @@ fn load_layer_at(
         qwen4: (cfg.arch == Arch::Qwen4Exp)
             .then(|| crate::qwen4::Layer::load(st.index, i, cfg))
             .transpose()?,
+        step5: (cfg.arch == Arch::Step5)
+            .then(|| crate::step5::Layer::load(st.index, i, cfg))
+            .transpose()?,
     })
 }
 
@@ -3583,6 +3601,16 @@ fn collapse_hc_streams(x: &[f32], s_n: usize, d: usize, hc: usize) -> Vec<f32> {
         }
     });
     out
+}
+
+/// Step 5's per-layer indexer key caches: one empty one per layer (the keys
+/// are appended forward-order at attention time), nothing on other arches.
+fn step5_init(cfg: &Cfg) -> Vec<Vec<f32>> {
+    if cfg.arch == Arch::Step5 {
+        (0..cfg.n_layers as usize).map(|_| Vec::new()).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 fn project_logits(
@@ -4528,6 +4556,7 @@ impl Model {
         install_numa_pin_hook();
         let cfg = Cfg::load(dir)?;
         crate::qwen4::require_runtime(&cfg)?;
+        crate::step5::require_runtime(&cfg)?;
         let st = SafeTensors::open(dir)?;
 
         // Decide whether routed experts must be streamed from disk: sum their
@@ -4719,7 +4748,7 @@ impl Model {
         let vocab = cfg.vocab as usize;
 
         let (embed_name, norm_name) = match cfg.arch {
-            Arch::GlmMla | Arch::DenseGqa | Arch::Glm5Next => {
+            Arch::GlmMla | Arch::DenseGqa | Arch::Glm5Next | Arch::Step5 => {
                 ("model.embed_tokens.weight", "model.norm.weight")
             }
             Arch::Qwen4Exp => (
@@ -5408,6 +5437,7 @@ impl Model {
         };
         let mut model = Model {
             route_hist_epoch: std::sync::atomic::AtomicBool::new(false),
+            step5_keys: step5_init(&cfg),
             cfg,
             embed,
             absorb: absorb_enabled(),
@@ -5441,6 +5471,7 @@ impl Model {
             prefetch,
             sweep,
             gdn,
+
             gpu_dense,
             gpu,
             mtp_pins,
@@ -7584,11 +7615,126 @@ impl Model {
     /// Run `tokens` (new positions from `pos_base`) through all layers, appending
     /// to the KV cache, and return the **pre-final-norm** hidden state `[S,
     /// hidden]`. The MTP head reuses the last position's hidden as its draft seed.
+    /// Step 5 Preview single-stream forward: `[s_n, hidden]` embed → per-layer
+    /// (norm → gated GQA, windowed or sparse → norm → dense MLP or sigmoid MoE)
+    /// → final norm → `[s_n, hidden]`. Sequential by construction (KV appends,
+    /// the indexer key cache and the router's per-row top-k all advance in token
+    /// order), so one call over `s_n` rows and `s_n` single-row calls are
+    /// bit-identical — the property `generate` depends on.
+    fn forward_hidden_step5(&mut self, tokens: &[i32], pos_base: usize) -> Result<Vec<f32>, Error> {
+        let s_n = tokens.len();
+        let d = self.cfg.hidden as usize;
+        let vocab = self.cfg.vocab as usize;
+        let eps = self.cfg.eps;
+        let mut x = vec![0f32; s_n * d];
+        for (s, &t) in tokens.iter().enumerate() {
+            let tid = (t.max(0) as usize).min(vocab.saturating_sub(1));
+            self.embed.dequant_row_into(tid, &mut x[s * d..s * d + d]);
+        }
+        {
+            // Split disjoint fields so layers (imm) can be read next to the KV,
+            // indexer-key and per-layer state (mut).
+            let Model {
+                cfg,
+                layers,
+                kv,
+                step5_keys,
+                st,
+                stream_experts,
+                ..
+            } = self;
+            if cfg.step5.is_none() {
+                return Err(Error::Format(
+                    "step5: geometry missing from the parsed config".into(),
+                ));
+            }
+            for li in 0..cfg.n_layers as usize {
+                let l = &layers[li];
+                let normed = rmsnorm_rows(&x, &l.in_ln, s_n, d, eps);
+                let attn_view = match &l.attn {
+                    LayerAttn::Gqa {
+                        wq,
+                        wk,
+                        wv,
+                        o,
+                        q_norm,
+                        k_norm,
+                    } => crate::attention::GqaWeights {
+                        wq,
+                        wk,
+                        wv,
+                        o,
+                        q_norm,
+                        k_norm,
+                        gated: cfg.attn_gate,
+                    },
+                    _ => {
+                        return Err(Error::Format(
+                            "step5: full-attention lane did not load as gated GQA".into(),
+                        ))
+                    }
+                };
+                let attn_out = crate::step5::step5_attention(
+                    crate::step5::Step5Attn {
+                        w: &attn_view,
+                        indexer: l.step5.as_ref().and_then(|s5l| s5l.indexer.as_ref()),
+                        x: &normed,
+                        s_n,
+                        pos_base,
+                        cache: &mut kv[li],
+                        keys: &mut step5_keys[li],
+                    },
+                    cfg,
+                    eps,
+                )
+                .map_err(|e| Error::Format(format!("step5: layer {li} attention failed: {e}")))?;
+                for (o, v) in x.iter_mut().zip(&attn_out) {
+                    *o += v;
+                }
+                let ffn_in = rmsnorm_rows(&x, &l.post_ln, s_n, d, eps);
+                let ffn_out = if let Some(mlp) = &l.dense {
+                    mlp.swiglu(&ffn_in, s_n)
+                } else {
+                    let demand = if *stream_experts {
+                        Some((TensorReader::new(st), li))
+                    } else {
+                        None
+                    };
+                    crate::step5::moe_forward_step5(
+                        &ffn_in,
+                        &l.router,
+                        &l.router_bias,
+                        &l.experts,
+                        l.shared.as_ref(),
+                        cfg,
+                        s_n,
+                        demand.as_ref().map(|(st, l)| (st, *l)),
+                    )
+                    .map_err(|e| Error::Format(format!("step5: layer {li} MoE failed: {e}")))?
+                };
+                for (o, v) in x.iter_mut().zip(&ffn_out) {
+                    *o += v;
+                }
+            }
+        }
+        let normed = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
+        Ok(normed)
+    }
+
     pub fn forward_hidden(&mut self, tokens: &[i32], pos_base: usize) -> Result<Vec<f32>, Error> {
         // Qwen4Exp runs its own stream-form stack (gated residuals, PLE, QSA);
         // the generic single-residual path below cannot execute it.
         if self.cfg.arch == Arch::Qwen4Exp {
             let out = self.forward_hidden_qwen4(tokens, pos_base)?;
+            self.publish_lane_timings();
+            return Ok(out);
+        }
+        // Step 5 runs its own single-residual stack: gated GQA with per-lane
+        // rotary, the sliding-window / sparse-CSA split, dense-FFN or
+        // sigmoid-MoE layers, and a per-layer indexer key cache. The generic
+        // path below has none of those lanes.
+        if self.cfg.arch == Arch::Step5 {
+            let out = self.forward_hidden_step5(tokens, pos_base)?;
             self.publish_lane_timings();
             return Ok(out);
         }
@@ -8012,6 +8158,11 @@ impl Model {
         if self.cfg.arch == Arch::Qwen4Exp {
             return Err(crate::qwen4::unsupported(
                 "RLM recursive replay (replays a [hidden]-wide hidden the stream-form layers cannot consume)",
+            ));
+        }
+        if self.cfg.arch == Arch::Step5 {
+            return Err(crate::step5::unsupported(
+                "RLM recursive replay (the sparse lanes' region selection is not replayable)",
             ));
         }
         let n_layers = self.cfg.n_layers as usize;
@@ -8484,6 +8635,11 @@ impl Model {
                 "batched / concurrent serving (per-sequence GDN/PLE recurrence has no multi-sequence counterpart yet)",
             ));
         }
+        if self.cfg.arch == Arch::Step5 {
+            return Err(crate::step5::unsupported(
+                "batched / concurrent serving (per-sequence indexer key caches have no multi-sequence counterpart yet)",
+            ));
+        }
         let s_n = tokens.len();
         if owner.len() != s_n || pos_of.len() != s_n {
             return Err(Error::Format(format!(
@@ -8873,6 +9029,9 @@ impl Model {
         // supposed to have.
         if self.cfg.arch == Arch::Qwen4Exp {
             return Err(crate::qwen4::mtp_unsupported());
+        }
+        if self.cfg.arch == Arch::Step5 {
+            return Err(crate::step5::mtp_unsupported());
         }
         let d = self.cfg.hidden as usize;
         let eps = self.cfg.eps;
@@ -10564,7 +10723,11 @@ mod tests {
         let shard = dir.join("model.safetensors");
         let bytes = std::fs::read(&shard)?;
         let invalid = || Error::Format("invalid mmap test fixture".into());
-        let header_len = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| invalid())?) as usize;
+        let header_len = u64::from_le_bytes(
+            bytes[..8]
+                .try_into()
+                .map_err(|e| Error::Format(format!("{e}"))),
+        )? as usize;
         let mut header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len])?;
         let entries = header.as_object_mut().ok_or_else(invalid)?;
         let mut names: Vec<String> = entries.keys().cloned().collect();

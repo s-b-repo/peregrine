@@ -54,8 +54,15 @@ impl Mlp {
                 self.up.apply_vec(x, s_n)
             }
         });
-        let mut u = parts.pop().unwrap_or_default();
-        let mut g = parts.pop().unwrap_or_default();
+        // `par_map` returns one value per index (0 = gate, 1 = up), popped last
+        // first, so this yields `(up, gate)`. A short result is a pool defect
+        // rather than an input condition; recomputing both halves in serial
+        // order is the correct fallback either way — same output, and no panic
+        // and no silent zero matrix.
+        let (mut u, mut g) = match (parts.pop(), parts.pop()) {
+            (Some(u), Some(g)) => (u, g),
+            _ => (self.up.apply_vec(x, s_n), self.gate.apply_vec(x, s_n)),
+        };
         if self.limit > 0.0 {
             let lim = self.limit;
             for v in g.iter_mut() {

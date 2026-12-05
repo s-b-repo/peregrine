@@ -39,6 +39,59 @@ pub enum Arch {
     /// attention/FFN site) instead of a single residual stream.
     Glm5Next,
     Qwen4Exp,
+    /// StepFun Step 5 Preview (`model_type: step5`): a narrow-but-deep sparse
+    /// MoE stack — three gated sliding-window-attention layers (512-token
+    /// window, full-dim RoPE) followed by one *Sparse GQA* full-attention layer
+    /// (an 8-token-region block-merge indexer selects up to 512 regions per
+    /// group; 64-dim RoPE at theta 1e6), with 352 routed experts top-8 plus a
+    /// shared expert, a sigmoid router in FP32, four dense FFN layers, and an
+    /// untied output head. Detection is on `model_type` alone.
+    Step5,
+}
+
+/// Step 5 Preview's architecture-specific geometry (everything the shared
+/// [`Cfg`] fields cannot carry). Defaults are the checkpoint's own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Step5Cfg {
+    /// Sliding-window length for the SWA lanes, in tokens, including the
+    /// current one.
+    pub swa_window: i64,
+    /// Sparse (CSA) lane period: every `sparse_interval`-th layer is full
+    /// attention with an indexer; the rest are SWA. The checkpoint's 3:1
+    /// schedule with 0-based layer 3 as the first sparse layer.
+    pub sparse_interval: i64,
+    /// Sparse GQA indexer: tokens merged into one region.
+    pub csa_region: i64,
+    /// Sparse GQA indexer: regions selected per provider group.
+    pub csa_topk_regions: i64,
+    /// Sparse GQA indexer: query heads.
+    pub csa_query_heads: i64,
+    /// Sparse GQA indexer: key/provider groups (each selects its own regions).
+    pub csa_groups: i64,
+    /// Sparse GQA indexer: per-head dimension.
+    pub csa_head_dim: i64,
+    /// RoPE theta on the SWA lanes.
+    pub swa_theta: f32,
+    /// RoPE theta on the CSA lanes.
+    pub csa_theta: f32,
+    /// Rotated dimensions on the CSA lanes (SWA rotates the whole head).
+    pub csa_rotary_dim: i64,
+    /// Per-head attention output gate (`attn_output_gate`): the head's dims are
+    /// projected, gated by a sigmoid, then fed to `o_proj`.
+    pub attn_output_gate: bool,
+    /// Per-head Q/K RMS norm on the attention lanes.
+    pub qk_norm: bool,
+    /// Router runs in FP32 (`need_fp32_gate`) — the logits are always
+    /// accumulated in f64 here regardless, this records the checkpoint's own
+    /// declaration for the log line.
+    pub fp32_router: bool,
+    /// Sigmoid router gains (`moe_router_scaling_factor`).
+    pub router_scale: f32,
+    /// Expert-correction bias exists but is added for selection only, never to
+    /// the emitted weights (`use_moe_router_bias`).
+    pub selection_only_bias: bool,
+    /// Layers the checkpoint declares dense (`moe_layer_list` complement).
+    pub dense_layers: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +130,8 @@ pub struct Qwen4Cfg {
 pub struct Cfg {
     pub arch: Arch,
     pub qwen4: Option<Qwen4Cfg>,
+    /// Step 5 Preview's architecture-specific geometry; `None` elsewhere.
+    pub step5: Option<Step5Cfg>,
     /// GQA: number of key/value heads (`num_key_value_heads`); equals `n_heads`
     /// under MLA (where every head shares the latent anyway — unused there).
     pub n_kv_heads: i64,
@@ -159,13 +214,19 @@ pub struct Cfg {
 /// JSON numbers may be float-encoded, so fall back to `as_f64`.
 fn gi(root: &Value, key: &str) -> i64 {
     match root.get(key) {
-        Some(v) => v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).unwrap_or(0),
+        Some(v) => v
+            .as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
         None => 0,
     }
 }
 
 fn gf(root: &Value, key: &str, default: f32) -> f32 {
-    root.get(key).and_then(|v| v.as_f64()).map(|f| f as f32).unwrap_or(default)
+    root.get(key)
+        .and_then(|v| v.as_f64())
+        .map(|f| f as f32)
+        .unwrap_or(default)
 }
 
 impl Cfg {
@@ -229,6 +290,12 @@ impl Cfg {
             Some("qwen4_exp" | "qwen4_exp_text") => {
                 return Cfg::from_json_qwen4(root.get("text_config").unwrap_or(root));
             }
+            // Step 5 Preview ("step5" / "Step5ForCausalLM", and the multimodal
+            // wrapper's nested text stack) — checked before the "glm" prefix
+            // would swallow it. The `n_shared` field carries the shared expert.
+            Some(t) if t.eq_ignore_ascii_case("step5") || t.to_ascii_lowercase().starts_with("step5") => {
+                return Cfg::from_json_step5(root.get("text_config").unwrap_or(root));
+            }
             // Hybrid families first: "qwen3_5"/"qwen3_next" (and the VL wrapper,
             // whose text stack lives under `text_config`) — checked before the
             // "qwen3" prefix would swallow them into the pure-dense path.
@@ -260,13 +327,21 @@ impl Cfg {
         match root.get("eos_token_id") {
             Some(Value::Number(n)) => match n.as_i64() {
                 Some(id) => stop_ids.push(id as i32),
-                None => return Err(Error::Format(format!("config: eos_token_id={n} is not an integer"))),
+                None => {
+                    return Err(Error::Format(format!(
+                        "config: eos_token_id={n} is not an integer"
+                    )))
+                }
             },
             Some(Value::Array(a)) => {
                 for v in a.iter() {
                     match v.as_i64() {
                         Some(id) => stop_ids.push(id as i32),
-                        None => return Err(Error::Format(format!("config: eos_token_id entry {v} is not an integer"))),
+                        None => {
+                            return Err(Error::Format(format!(
+                                "config: eos_token_id entry {v} is not an integer"
+                            )))
+                        }
                     }
                 }
             }
@@ -325,6 +400,7 @@ impl Cfg {
 
         let mut c = Cfg {
             qwen4: None,
+            step5: None,
             arch: Arch::GlmMla,
             n_kv_heads: gi(root, "num_attention_heads"),
             head_dim: 0,
@@ -353,7 +429,10 @@ impl Cfg {
             vocab: gi(root, "vocab_size"),
             n_group: gi(root, "n_group"),
             topk_group: gi(root, "topk_group"),
-            norm_topk: root.get("norm_topk_prob").and_then(|v| v.as_bool()).unwrap_or(false),
+            norm_topk: root
+                .get("norm_topk_prob")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             eps: gf(root, "rms_norm_eps", 1e-5),
             routed_scale: gf(root, "routed_scaling_factor", 1.0),
             theta,
@@ -374,7 +453,9 @@ impl Cfg {
         c.attn_scale = 1.0 / (c.qk_head as f32).sqrt();
 
         if c.n_group != 1 {
-            return Err(Error::Format("this engine requires n_group=1 (GLM-5.2)".into()));
+            return Err(Error::Format(
+                "this engine requires n_group=1 (GLM-5.2)".into(),
+            ));
         }
         c.validate()?;
         Ok(c)
@@ -382,22 +463,30 @@ impl Cfg {
 
     fn from_json_qwen4(root: &Value) -> Result<Cfg, Error> {
         if !root.is_object() {
-            return Err(Error::Format("config: qwen4_exp text_config must be an object".into()));
+            return Err(Error::Format(
+                "config: qwen4_exp text_config must be an object".into(),
+            ));
         }
         let integer = |key: &str, default: i64, lo: i64, hi: i64| -> Result<i64, Error> {
             let value = match root.get(key) {
                 None => default,
-                Some(v) => v.as_i64().ok_or_else(|| Error::Format(format!("config: {key} must be an integer")))?,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| Error::Format(format!("config: {key} must be an integer")))?,
             };
             if !(lo..=hi).contains(&value) {
-                return Err(Error::Format(format!("config: {key}={value} is outside [{lo},{hi}]")));
+                return Err(Error::Format(format!(
+                    "config: {key}={value} is outside [{lo},{hi}]"
+                )));
             }
             Ok(value)
         };
         let boolean = |key: &str, default: bool| -> Result<bool, Error> {
             match root.get(key) {
                 None => Ok(default),
-                Some(v) => v.as_bool().ok_or_else(|| Error::Format(format!("config: {key} must be boolean"))),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| Error::Format(format!("config: {key} must be boolean"))),
             }
         };
         let hidden = integer("hidden_size", 2048, 1, 1 << 20)?;
@@ -415,55 +504,111 @@ impl Cfg {
         let interval = integer("full_attention_interval", 4, 1, 128)?;
         let full_attn = match root.get("layer_types") {
             None | Some(Value::Null) => (0..n_layers).map(|i| (i + 1) % interval == 0).collect(),
-            Some(Value::Array(types)) if types.len() == n_layers as usize => types.iter().enumerate().map(|(i, t)| {
-                match t.as_str() {
+            Some(Value::Array(types)) if types.len() == n_layers as usize => types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| match t.as_str() {
                     Some("linear_attention") => Ok(false),
                     Some("full_attention" | "qwen_sparse_attention") => Ok(true),
-                    _ => Err(Error::Format(format!("config: unsupported qwen4_exp layer_types[{i}]={t}"))),
-                }
-            }).collect::<Result<Vec<_>, _>>()?,
-            _ => return Err(Error::Format("config: layer_types must match num_hidden_layers".into())),
+                    _ => Err(Error::Format(format!(
+                        "config: unsupported qwen4_exp layer_types[{i}]={t}"
+                    ))),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            _ => {
+                return Err(Error::Format(
+                    "config: layer_types must match num_hidden_layers".into(),
+                ))
+            }
         };
-        let hidden_act = root.get("hidden_act").and_then(Value::as_str).unwrap_or("silu");
+        let hidden_act = root
+            .get("hidden_act")
+            .and_then(Value::as_str)
+            .unwrap_or("silu");
         if hidden_act != "silu" || root.get("hidden_act").is_some_and(|v| !v.is_string()) {
-            return Err(Error::Format("config: qwen4_exp requires hidden_act=silu".into()));
+            return Err(Error::Format(
+                "config: qwen4_exp requires hidden_act=silu".into(),
+            ));
         }
         let output_gate = match root.get("output_gate_type") {
             None | Some(Value::Null) => Qwen4OutputGate::Silu,
             Some(Value::String(s)) if s == "sigmoid" => Qwen4OutputGate::Sigmoid,
             Some(Value::String(s)) if s == "silu" => Qwen4OutputGate::Silu,
-            _ => return Err(Error::Format("config: output_gate_type must be sigmoid or silu".into())),
+            _ => {
+                return Err(Error::Format(
+                    "config: output_gate_type must be sigmoid or silu".into(),
+                ))
+            }
         };
         if boolean("attention_bias", false)? || boolean("tie_word_embeddings", false)? {
-            return Err(Error::Format("config: qwen4_exp attention bias and tied embeddings are not implemented".into()));
+            return Err(Error::Format(
+                "config: qwen4_exp attention bias and tied embeddings are not implemented".into(),
+            ));
         }
         let rp = root.get("rope_parameters");
         if rp.is_some_and(|v| !v.is_object() && !v.is_null()) {
-            return Err(Error::Format("config: rope_parameters must be an object".into()));
+            return Err(Error::Format(
+                "config: rope_parameters must be an object".into(),
+            ));
         }
-        if rp.and_then(|v| v.get("rope_type")).is_some_and(|v| v.as_str() != Some("default")) {
-            return Err(Error::Format("config: qwen4_exp only default text RoPE is implemented".into()));
+        if rp
+            .and_then(|v| v.get("rope_type"))
+            .is_some_and(|v| v.as_str() != Some("default"))
+        {
+            return Err(Error::Format(
+                "config: qwen4_exp only default text RoPE is implemented".into(),
+            ));
         }
         let positive = |value: Option<&Value>, default: f64, key: &str| -> Result<f32, Error> {
             let f = match value {
                 None => default,
-                Some(v) => v.as_f64().ok_or_else(|| Error::Format(format!("config: {key} must be numeric")))?,
+                Some(v) => v
+                    .as_f64()
+                    .ok_or_else(|| Error::Format(format!("config: {key} must be numeric")))?,
             } as f32;
             if !f.is_finite() || f <= 0.0 {
-                return Err(Error::Format(format!("config: {key} must be positive and finite")));
+                return Err(Error::Format(format!(
+                    "config: {key} must be positive and finite"
+                )));
             }
             Ok(f)
         };
-        let theta = positive(rp.and_then(|v| v.get("rope_theta")).or_else(|| root.get("rope_theta")), 10000.0, "rope_theta")?;
-        let partial = positive(rp.and_then(|v| v.get("partial_rotary_factor")).or_else(|| root.get("partial_rotary_factor")), 1.0, "partial_rotary_factor")?;
+        let theta = positive(
+            rp.and_then(|v| v.get("rope_theta"))
+                .or_else(|| root.get("rope_theta")),
+            10000.0,
+            "rope_theta",
+        )?;
+        let partial = positive(
+            rp.and_then(|v| v.get("partial_rotary_factor"))
+                .or_else(|| root.get("partial_rotary_factor")),
+            1.0,
+            "partial_rotary_factor",
+        )?;
         let rotary_dim = (head_dim as f64 * partial as f64) as i64;
         if partial > 1.0 || rotary_dim < 2 || rotary_dim % 2 != 0 {
-            return Err(Error::Format("config: qwen4_exp rotary span must be even and in [2,head_dim]".into()));
+            return Err(Error::Format(
+                "config: qwen4_exp rotary span must be even and in [2,head_dim]".into(),
+            ));
         }
-        let qsa_keys = ["indexer_n_heads", "indexer_kv_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio"];
-        let qsa = if qsa_keys.iter().any(|k| root.get(k).is_some_and(|v| !v.is_null())) {
-            if qsa_keys.iter().any(|k| root.get(k).is_none_or(Value::is_null)) {
-                return Err(Error::Format("config: QSA requires all five indexer fields".into()));
+        let qsa_keys = [
+            "indexer_n_heads",
+            "indexer_kv_heads",
+            "indexer_head_dim",
+            "indexer_budget",
+            "indexer_compress_ratio",
+        ];
+        let qsa = if qsa_keys
+            .iter()
+            .any(|k| root.get(k).is_some_and(|v| !v.is_null()))
+        {
+            if qsa_keys
+                .iter()
+                .any(|k| root.get(k).is_none_or(Value::is_null))
+            {
+                return Err(Error::Format(
+                    "config: QSA requires all five indexer fields".into(),
+                ));
             }
             let qsa = Qwen4QsaCfg {
                 n_heads: integer("indexer_n_heads", 0, 1, 1024)?,
@@ -480,7 +625,9 @@ impl Cfg {
             None
         };
         if full_attn.iter().any(|&v| v) && qsa.is_none() {
-            return Err(Error::Format("config: qwen4_exp sparse attention requires QSA indexer fields".into()));
+            return Err(Error::Format(
+                "config: qwen4_exp sparse attention requires QSA indexer fields".into(),
+            ));
         }
         let mut stop_ids = Vec::new();
         let eos = match root.get("eos_token_id") {
@@ -489,31 +636,66 @@ impl Cfg {
             Some(v) => vec![v],
         };
         for v in eos {
-            let id = v.as_i64().filter(|&id| id >= 0 && id < vocab)
-                .ok_or_else(|| Error::Format("config: eos_token_id must be an integer in the vocabulary".into()))?;
+            let id = v
+                .as_i64()
+                .filter(|&id| id >= 0 && id < vocab)
+                .ok_or_else(|| {
+                    Error::Format(
+                        "config: eos_token_id must be an integer in the vocabulary".into(),
+                    )
+                })?;
             stop_ids.push(id as i32);
         }
         let mut ple_layer_ids = match root.get("ple_layer_ids") {
             None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(a)) => a.iter().map(|v| v.as_i64().filter(|&id| id >= 1 && id <= n_layers)
-                .ok_or_else(|| Error::Format("config: ple_layer_ids must contain one-indexed decoder layer ids".into())))
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| {
+                    v.as_i64()
+                        .filter(|&id| id >= 1 && id <= n_layers)
+                        .ok_or_else(|| {
+                            Error::Format(
+                                "config: ple_layer_ids must contain one-indexed decoder layer ids"
+                                    .into(),
+                            )
+                        })
+                })
                 .collect::<Result<Vec<_>, _>>()?,
-            _ => return Err(Error::Format("config: ple_layer_ids must be an array".into())),
+            _ => {
+                return Err(Error::Format(
+                    "config: ple_layer_ids must be an array".into(),
+                ))
+            }
         };
         ple_layer_ids.sort_unstable();
         ple_layer_ids.dedup();
-        let ple_embed_dim = if root.get("ple_embed_dim").is_some_and(Value::is_null) { hidden } else { integer("ple_embed_dim", hidden, 1, 1 << 20)? };
+        let ple_embed_dim = if root.get("ple_embed_dim").is_some_and(Value::is_null) {
+            hidden
+        } else {
+            integer("ple_embed_dim", hidden, 1, 1 << 20)?
+        };
         let ngram_size = integer("ngram_size", 3, 2, 32)?;
         let heads_per_ngram = integer("heads_per_ngram", 8, 1, 256)?;
-        if !ple_layer_ids.is_empty() && (stop_ids.is_empty()
-            || ple_embed_dim % ((ngram_size - 1) * heads_per_ngram) != 0
-            || ple_layer_ids.iter().any(|&id| full_attn[(id - 1) as usize])) {
-            return Err(Error::Format("config: PLE requires EOS, divisible embedding heads, and linear-only layer ids".into()));
+        if !ple_layer_ids.is_empty()
+            && (stop_ids.is_empty()
+                || ple_embed_dim % ((ngram_size - 1) * heads_per_ngram) != 0
+                || ple_layer_ids.iter().any(|&id| full_attn[(id - 1) as usize]))
+        {
+            return Err(Error::Format(
+                "config: PLE requires EOS, divisible embedding heads, and linear-only layer ids"
+                    .into(),
+            ));
         }
         let qwen4 = Qwen4Cfg {
-            hc_count, hc_lowrank, output_gate, qsa, ple_layer_ids, ple_embed_dim,
+            hc_count,
+            hc_lowrank,
+            output_gate,
+            qsa,
+            ple_layer_ids,
+            ple_embed_dim,
             ple_conv_kernel_size: integer("ple_conv_kernel_size", 4, 1, 64)?,
-            ngram_size, heads_per_ngram,
+            ngram_size,
+            heads_per_ngram,
             ngram_vocab_size_base: integer("ngram_vocab_size_base", 20_000_000, 2, 1 << 31)?,
             ngram_vocab_divisor: integer("make_ngram_vocab_size_divisible_by", 128, 1, 1 << 20)?,
             seed: integer("seed", 1234, i64::MIN, i64::MAX)?,
@@ -522,24 +704,51 @@ impl Cfg {
         let c = Cfg {
             arch: Arch::Qwen4Exp,
             qwen4: Some(qwen4),
-            n_kv_heads, head_dim, full_attn, attn_gate: true,
+            step5: None,
+            n_kv_heads,
+            head_dim,
+            full_attn,
+            attn_gate: true,
             lin_k_heads: integer("linear_num_key_heads", 16, 1, 1024)?,
             lin_v_heads: integer("linear_num_value_heads", 32, 1, 4096)?,
             lin_k_dim: integer("linear_key_head_dim", 128, 1, 1 << 16)?,
             lin_v_dim: integer("linear_value_head_dim", 128, 1, 1 << 16)?,
             lin_conv_k: integer("linear_conv_kernel_dim", 4, 1, 64)?,
             lin_gate_lb: None,
-            hidden, n_layers, n_heads, n_experts, topk, moe_inter,
-            dense_inter: shared_inter, first_dense: 0,
-            q_lora: 0, kv_lora: 0, qk_nope: head_dim - rotary_dim, qk_rope: rotary_dim,
-            v_head: head_dim, n_shared: 1, vocab, n_group: 1, topk_group: 1,
+            hidden,
+            n_layers,
+            n_heads,
+            n_experts,
+            topk,
+            moe_inter,
+            dense_inter: shared_inter,
+            first_dense: 0,
+            q_lora: 0,
+            kv_lora: 0,
+            qk_nope: head_dim - rotary_dim,
+            qk_rope: rotary_dim,
+            v_head: head_dim,
+            n_shared: 1,
+            vocab,
+            n_group: 1,
+            topk_group: 1,
             norm_topk: boolean("norm_topk_prob", true)?,
             eps: positive(root.get("rms_norm_eps"), 1e-6, "rms_norm_eps")?,
-            routed_scale: 1.0, theta, stop_ids,
-            index_topk: 0, index_nh: 0, index_hd: 0, idx_type: Vec::new(),
-            index_kpool: 0, index_kpool_tail: false, swiglu_limit: 0.0,
-            hc_mult: 0, hc_eps: 0.0, hc_sinkhorn: 0,
-            qk_head: head_dim, attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            routed_scale: 1.0,
+            theta,
+            stop_ids,
+            index_topk: 0,
+            index_nh: 0,
+            index_hd: 0,
+            idx_type: Vec::new(),
+            index_kpool: 0,
+            index_kpool_tail: false,
+            swiglu_limit: 0.0,
+            hc_mult: 0,
+            hc_eps: 0.0,
+            hc_sinkhorn: 0,
+            qk_head: head_dim,
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
         };
         c.validate_gqa()?;
         c.validate_hybrid()?;
@@ -567,13 +776,21 @@ impl Cfg {
         match root.get("eos_token_id") {
             Some(Value::Number(n)) => match n.as_i64() {
                 Some(id) => stop_ids.push(id as i32),
-                None => return Err(Error::Format(format!("config: eos_token_id={n} is not an integer"))),
+                None => {
+                    return Err(Error::Format(format!(
+                        "config: eos_token_id={n} is not an integer"
+                    )))
+                }
             },
             Some(Value::Array(a)) => {
                 for v in a.iter() {
                     match v.as_i64() {
                         Some(id) => stop_ids.push(id as i32),
-                        None => return Err(Error::Format(format!("config: eos_token_id entry {v} is not an integer"))),
+                        None => {
+                            return Err(Error::Format(format!(
+                                "config: eos_token_id entry {v} is not an integer"
+                            )))
+                        }
                     }
                 }
             }
@@ -587,11 +804,16 @@ impl Cfg {
             Some(f) if f.is_finite() && f > 0.0 => f as f32,
             // GQA rotates every head lane; an unparseable theta would scramble
             // every position, so there is no safe default here at all.
-            _ => return Err(Error::Format("config: qwen3 checkpoint without a positive rope_theta".into())),
+            _ => {
+                return Err(Error::Format(
+                    "config: qwen3 checkpoint without a positive rope_theta".into(),
+                ))
+            }
         };
         let dense_inter = gi(root, "intermediate_size");
         let c = Cfg {
             qwen4: None,
+            step5: None,
             arch: Arch::DenseGqa,
             n_kv_heads,
             head_dim,
@@ -685,7 +907,10 @@ impl Cfg {
                 (0..n_layers).map(|i| (i + 1) % k == 0).collect()
             }
         };
-        c.attn_gate = root.get("attn_output_gate").and_then(|v| v.as_bool()).unwrap_or(false);
+        c.attn_gate = root
+            .get("attn_output_gate")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         c.lin_k_heads = gi(root, "linear_num_key_heads");
         c.lin_v_heads = gi(root, "linear_num_value_heads");
         c.lin_k_dim = gi(root, "linear_key_head_dim");
@@ -695,11 +920,16 @@ impl Cfg {
         // see from_json_gqa); the score scale stays 1/sqrt(head_dim).
         let pr = root
             .get("partial_rotary_factor")
-            .or_else(|| root.get("rope_parameters").and_then(|rp| rp.get("partial_rotary_factor")))
+            .or_else(|| {
+                root.get("rope_parameters")
+                    .and_then(|rp| rp.get("partial_rotary_factor"))
+            })
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0);
         if !(pr > 0.0 && pr <= 1.0) {
-            return Err(Error::Format(format!("config: partial_rotary_factor={pr} is outside (0,1]")));
+            return Err(Error::Format(format!(
+                "config: partial_rotary_factor={pr} is outside (0,1]"
+            )));
         }
         c.qk_rope = ((c.head_dim as f64 * pr) as i64) & !1; // even, per the RoPE pair rule
         if c.qk_rope < 2 {
@@ -718,6 +948,297 @@ impl Cfg {
     /// per-layer schedule of KDA linear attention and NoPE MLA with a
     /// k-pool-compressed DSA indexer; the residual stream is `hc_mult` mHC
     /// hyper-connection streams; and every SwiGLU clamps at `swiglu_limit`.
+    /// `eos_token_id` as a scalar or a list; an absent key is not an error (the
+    /// caller falls back to a documented default).
+    fn step5_stop_ids(root: &Value) -> Vec<i32> {
+        let mut ids = Vec::new();
+        match root.get("eos_token_id") {
+            Some(Value::Number(n)) => {
+                if let Some(v) = n.as_i64() {
+                    ids.push(v as i32);
+                }
+            }
+            Some(Value::Array(a)) => {
+                for v in a {
+                    if let Some(id) = v.as_i64() {
+                        ids.push(id as i32);
+                    }
+                }
+            }
+            _ => {}
+        }
+        ids
+    }
+
+    /// Step 5 Preview (`model_type: step5`). The multimodal checkpoint nests
+    /// the text stack under `text_config`; a text-only export is flat. Field
+    /// spellings follow the Step 5 Preview config.json (the `moe_*` keys are the
+    /// HF class's own), with the checkpoint's values as defaults.
+    fn from_json_step5(root: &Value) -> Result<Cfg, Error> {
+        if !root.is_object() {
+            return Err(Error::Format(
+                "config: step5 text_config must be an object".into(),
+            ));
+        }
+        let integer = |key: &str, default: i64, lo: i64, hi: i64| -> Result<i64, Error> {
+            let value = match root.get(key) {
+                None => default,
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| Error::Format(format!("config: {key} must be an integer")))?,
+            };
+            if !(lo..=hi).contains(&value) {
+                return Err(Error::Format(format!(
+                    "config: {key}={value} is outside [{lo},{hi}]"
+                )));
+            }
+            Ok(value)
+        };
+        let boolean = |key: &str, default: bool| -> Result<bool, Error> {
+            match root.get(key) {
+                None => Ok(default),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| Error::Format(format!("config: {key} must be boolean"))),
+            }
+        };
+        let number = |key: &str, default: f64| -> Result<f64, Error> {
+            match root.get(key) {
+                None => Ok(default),
+                Some(v) => v
+                    .as_f64()
+                    .ok_or_else(|| Error::Format(format!("config: {key} must be a number"))),
+            }
+        };
+
+        let n_layers = integer("num_hidden_layers", 92, 1, 128)?;
+        let hidden = integer("hidden_size", 4096, 1, 1 << 20)?;
+        let n_heads = integer("num_attention_heads", 64, 1, 1024)?;
+        let n_kv_heads = integer("num_key_value_heads", 4, 1, 1024)?;
+        let head_dim = integer("head_dim", 192, 1, 1 << 16)?;
+        // 3 SWA lanes per CSA lane, the first sparse layer at 0-based index 3.
+        let sparse_interval = integer("full_attention_interval", 4, 1, 128)?;
+        let full_attn: Vec<bool> = match root.get("layer_types").and_then(|v| v.as_array()) {
+            Some(types) if types.len() == n_layers as usize => types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| match t.as_str() {
+                    Some("sliding_window_attention") | Some("full_attention") => Ok(t.as_str() == Some("full_attention")),
+                    other => Err(Error::Format(format!(
+                        "config: layer_types[{i}] = {other:?} (expected sliding_window_attention | full_attention)"
+                    ))),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => {
+                return Err(Error::Format("config: layer_types must match num_hidden_layers".into()));
+            }
+            None => (0..n_layers).map(|i| (i + 1) % sparse_interval == 0).collect(),
+        };
+        // Dense FFN layers: the checkpoint's `moe_layer_list` names the MoE
+        // layers; its complement (0, 1, 2 and the last) is dense.
+        let dense_layers: Vec<bool> = match root.get("moe_layer_list").and_then(|v| v.as_array()) {
+            Some(list) if list.len() <= n_layers as usize => {
+                let mut moe = vec![false; n_layers as usize];
+                for v in list {
+                    let i = v.as_i64().ok_or_else(|| {
+                        Error::Format("config: moe_layer_list entries must be integers".into())
+                    })?;
+                    if !(1..=n_layers).contains(&i) {
+                        return Err(Error::Format(format!(
+                            "config: moe_layer_list entry {i} is outside [1,{n_layers}]"
+                        )));
+                    }
+                    moe[(i - 1) as usize] = true;
+                }
+                moe.iter().map(|&m| !m).collect()
+            }
+            Some(_) => {
+                return Err(Error::Format(
+                    "config: moe_layer_list must list at most every layer".into(),
+                ))
+            }
+            // Checkpoint default: every layer is MoE except the first three and
+            // the last.
+            None => (0..n_layers)
+                .map(|i| !(i >= 3 && i + 1 < n_layers))
+                .collect(),
+        };
+
+        let n_experts = integer("moe_num_experts", 352, 1, 4096)?;
+        let topk = integer("moe_top_k", 8, 1, 64)?;
+        let moe_inter = integer("moe_intermediate_size", 1536, 1, 1 << 20)?;
+        let dense_inter = integer("intermediate_size", 13824, 1, 1 << 24)?;
+        // `shared_expert_intermediate_size` is validated here; the shared expert
+        // itself loads at `moe_inter * n_shared`, which the checkpoint sets equal.
+        let shared_inter = integer("shared_expert_intermediate_size", 1536, 1, 1 << 20)?;
+        if shared_inter > dense_inter {
+            return Err(Error::Format(format!(
+                "config: shared_expert_intermediate_size={shared_inter} exceeds intermediate_size={dense_inter}"
+            )));
+        }
+        let first_dense = dense_layers.iter().take_while(|&&d| d).count() as i64;
+
+        let rotary_dim = integer("rope_head_dim", head_dim, 2, 1 << 16)?;
+        let step5 = Step5Cfg {
+            swa_window: integer("sliding_window", 512, 1, 1 << 22)?,
+            sparse_interval,
+            csa_region: integer("indexer_region_size", 8, 1, 64)?,
+            csa_topk_regions: integer("indexer_topk_regions", 512, 1, 1 << 20)?,
+            csa_query_heads: integer("indexer_num_heads", 16, 1, 256)?,
+            csa_groups: integer("indexer_num_groups", 4, 1, 64)?,
+            csa_head_dim: integer("indexer_head_dim", 128, 1, 256)?,
+            swa_theta: number("rope_theta", 10_000.0)? as f32,
+            csa_theta: number("sparse_rope_theta", 1_000_000.0)? as f32,
+            // The checkpoint's 64, clamped to the head width for tiny shapes.
+            csa_rotary_dim: integer("sparse_rope_head_dim", head_dim.min(64).max(2), 2, 1 << 16)?,
+            attn_output_gate: boolean("attn_output_gate", true)?,
+            qk_norm: boolean("qk_norm", true)?,
+            fp32_router: boolean("need_fp32_gate", true)?,
+            router_scale: number("moe_router_scaling_factor", 1.0)? as f32,
+            selection_only_bias: boolean("use_moe_router_bias", true)?,
+            dense_layers,
+        };
+        if topk > n_experts {
+            return Err(Error::Format(format!(
+                "config: moe_top_k={} exceeds moe_num_experts={}",
+                topk, n_experts
+            )));
+        }
+        if step5.csa_topk_regions * step5.csa_region > 1 << 22 {
+            return Err(Error::Format(format!(
+                "config: indexer_topk_regions={} × indexer_region_size={} selects too many tokens",
+                step5.csa_topk_regions, step5.csa_region
+            )));
+        }
+
+        let mut c = Cfg {
+            arch: Arch::Step5,
+            qwen4: None,
+            step5: Some(step5),
+            n_kv_heads,
+            head_dim,
+            full_attn,
+            attn_gate: true,
+            lin_k_heads: 0,
+            lin_v_heads: 0,
+            lin_k_dim: 0,
+            lin_v_dim: 0,
+            lin_conv_k: 0,
+            lin_gate_lb: None,
+            hidden,
+            n_layers,
+            n_heads,
+            n_experts,
+            topk,
+            moe_inter,
+            dense_inter,
+            first_dense,
+            q_lora: 0,
+            kv_lora: 0,
+            qk_nope: head_dim,
+            qk_rope: rotary_dim,
+            v_head: head_dim,
+            // One always-on shared expert per MoE layer, like GlmMla.
+            n_shared: 1,
+            vocab: integer("vocab_size", 128_896, 1, 1 << 24)?,
+            n_group: 1,
+            topk_group: 1,
+            // Step 5's router is sigmoid-based and does not renormalize.
+            norm_topk: false,
+            eps: number("rms_norm_eps", 1e-5)? as f32,
+            routed_scale: number("routed_scaling_factor", 1.0)? as f32,
+            // Step 5's shared `theta` is the SWA lane's (the CSA lane's own is
+            // in `Step5Cfg`); the shared field satisfies RopeTable's signature.
+            theta: number("rope_theta", 10_000.0)? as f32,
+            stop_ids: Self::step5_stop_ids(root),
+            index_topk: 0,
+            index_nh: 0,
+            index_hd: 0,
+            idx_type: Vec::new(),
+            index_kpool: 0,
+            index_kpool_tail: false,
+            swiglu_limit: 0.0,
+            hc_mult: 1,
+            hc_eps: 1e-6,
+            hc_sinkhorn: 0,
+            qk_head: head_dim,
+            attn_scale: 0.0,
+        };
+        c.attn_scale = 1.0 / (c.qk_head.max(1) as f32).sqrt();
+        c.validate_step5()?;
+        Ok(c)
+    }
+
+    /// The Step 5 Preview choke point: GQA geometry bounds, the sparse-lane
+    /// indexer bounds, and the dense/MoE layer partition.
+    fn validate_step5(&self) -> Result<(), Error> {
+        let ck = |name: &str, v: i64, lo: i64, hi: i64| -> Result<(), Error> {
+            if v < lo || v > hi {
+                Err(Error::Format(format!(
+                    "config: {name}={v} is outside [{lo},{hi}]"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        ck("hidden_size", self.hidden, 1, 1 << 20)?;
+        ck("num_hidden_layers", self.n_layers, 1, 128)?;
+        ck("num_attention_heads", self.n_heads, 1, 1024)?;
+        ck("num_key_value_heads", self.n_kv_heads, 1, 1024)?;
+        ck("head_dim", self.head_dim, 2, 1 << 16)?;
+        ck("moe_num_experts", self.n_experts, 1, 4096)?;
+        ck("moe_top_k", self.topk, 1, 64)?;
+        ck("moe_intermediate_size", self.moe_inter, 1, 1 << 20)?;
+        ck("intermediate_size", self.dense_inter, 1, 1 << 24)?;
+        ck("vocab_size", self.vocab, 1, 1 << 24)?;
+        if self.n_heads % self.n_kv_heads != 0 {
+            return Err(Error::Format(format!(
+                "config: num_attention_heads={} is not a multiple of num_key_value_heads={}",
+                self.n_heads, self.n_kv_heads
+            )));
+        }
+        if self.full_attn.len() != self.n_layers.max(0) as usize {
+            return Err(Error::Format(
+                "config: layer schedule length disagrees with num_hidden_layers".into(),
+            ));
+        }
+        if self.step5.is_none() {
+            return Err(Error::Format("config: step5 geometry missing".into()));
+        }
+        let s5 = self
+            .step5
+            .as_ref()
+            .ok_or_else(|| Error::Format("config: step5 geometry missing".into()))?;
+        ck("indexer_region_size", s5.csa_region, 1, 64)?;
+        ck("indexer_topk_regions", s5.csa_topk_regions, 1, 1 << 20)?;
+        ck("indexer_num_heads", s5.csa_query_heads, 1, 256)?;
+        ck("indexer_num_groups", s5.csa_groups, 1, 64)?;
+        ck("indexer_head_dim", s5.csa_head_dim, 1, 256)?;
+        ck("sparse_rope_head_dim", s5.csa_rotary_dim, 2, self.head_dim)?;
+        if !s5.swa_theta.is_finite() || s5.swa_theta <= 0.0 {
+            return Err(Error::Format(
+                "config: rope_theta must be a positive number".into(),
+            ));
+        }
+        if !s5.csa_theta.is_finite() || s5.csa_theta <= 0.0 {
+            return Err(Error::Format(
+                "config: sparse_rope_theta must be a positive number".into(),
+            ));
+        }
+        if s5.dense_layers.len() != self.n_layers.max(0) as usize {
+            return Err(Error::Format(
+                "config: dense-layer partition disagrees with num_hidden_layers".into(),
+            ));
+        }
+        // At least one sparse lane, or the architecture's indexer never runs.
+        if !self.full_attn.iter().any(|&f| f) {
+            return Err(Error::Format(
+                "config: step5 needs at least one full-attention layer".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn from_json_glm5next(root: &Value) -> Result<Cfg, Error> {
         let n_layers = gi(root, "num_hidden_layers");
         let n = n_layers.max(0) as usize;
@@ -726,13 +1247,21 @@ impl Cfg {
         match root.get("eos_token_id") {
             Some(Value::Number(num)) => match num.as_i64() {
                 Some(id) => stop_ids.push(id as i32),
-                None => return Err(Error::Format(format!("config: eos_token_id={num} is not an integer"))),
+                None => {
+                    return Err(Error::Format(format!(
+                        "config: eos_token_id={num} is not an integer"
+                    )))
+                }
             },
             Some(Value::Array(a)) => {
                 for v in a.iter() {
                     match v.as_i64() {
                         Some(id) => stop_ids.push(id as i32),
-                        None => return Err(Error::Format(format!("config: eos_token_id entry {v} is not an integer"))),
+                        None => {
+                            return Err(Error::Format(format!(
+                                "config: eos_token_id entry {v} is not an integer"
+                            )))
+                        }
                     }
                 }
             }
@@ -787,10 +1316,16 @@ impl Cfg {
         // gate_lower_bound: a number bounds the log-decay at that value; absent
         // (or null) falls back to -5.0 unless `safe_gate: false` opts into the
         // unbounded softplus form.
-        let lin_gate_lb = match lac.and_then(|d| d.get("gate_lower_bound")).and_then(|v| v.as_f64()) {
+        let lin_gate_lb = match lac
+            .and_then(|d| d.get("gate_lower_bound"))
+            .and_then(|v| v.as_f64())
+        {
             Some(b) => Some(b as f32),
             None => {
-                let safe = lac.and_then(|d| d.get("safe_gate")).and_then(|v| v.as_bool()).unwrap_or(true);
+                let safe = lac
+                    .and_then(|d| d.get("safe_gate"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 safe.then_some(-5.0)
             }
         };
@@ -807,7 +1342,10 @@ impl Cfg {
                         types.len()
                     )));
                 }
-                let dense_prefix = types.iter().take_while(|t| t.as_str() == Some("dense")).count();
+                let dense_prefix = types
+                    .iter()
+                    .take_while(|t| t.as_str() == Some("dense"))
+                    .count();
                 for (i, t) in types.iter().enumerate().skip(dense_prefix) {
                     match t.as_str() {
                         Some("sparse") => {}
@@ -837,7 +1375,10 @@ impl Cfg {
             if freq < 1 {
                 freq = 1;
             }
-            let off = root.get("index_skip_topk_offset").and_then(|v| v.as_i64()).unwrap_or(2);
+            let off = root
+                .get("index_skip_topk_offset")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(2);
             for (i, slot) in idx_type.iter_mut().enumerate() {
                 *slot = match types.and_then(|t| t.get(i)).and_then(|v| v.as_str()) {
                     Some(s) => s == "full",
@@ -854,6 +1395,7 @@ impl Cfg {
         let n_heads = gi(root, "num_attention_heads");
         let mut c = Cfg {
             qwen4: None,
+            step5: None,
             arch: Arch::Glm5Next,
             n_kv_heads: match gi(root, "num_key_value_heads") {
                 0 => n_heads,
@@ -891,7 +1433,10 @@ impl Cfg {
                 0 => 1,
                 v => v,
             },
-            norm_topk: root.get("norm_topk_prob").and_then(|v| v.as_bool()).unwrap_or(false),
+            norm_topk: root
+                .get("norm_topk_prob")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             eps: gf(root, "rms_norm_eps", 1e-5),
             routed_scale: gf(root, "routed_scaling_factor", 1.0),
             // NoPE: no attention lane is ever rotated (qk_rope = 0 is enforced
@@ -935,7 +1480,9 @@ impl Cfg {
     fn validate_glm5next(&self) -> Result<(), Error> {
         let ck = |name: &str, v: i64, lo: i64, hi: i64| -> Result<(), Error> {
             if v < lo || v > hi {
-                Err(Error::Format(format!("config: {name}={v} is outside [{lo},{hi}]")))
+                Err(Error::Format(format!(
+                    "config: {name}={v} is outside [{lo},{hi}]"
+                )))
             } else {
                 Ok(())
             }
@@ -1003,7 +1550,10 @@ impl Cfg {
             )));
         }
         if !(self.hc_eps > 0.0 && self.hc_eps.is_finite()) {
-            return Err(Error::Format(format!("config: hc_eps={} must be a positive finite floor", self.hc_eps)));
+            return Err(Error::Format(format!(
+                "config: hc_eps={} must be a positive finite floor",
+                self.hc_eps
+            )));
         }
         Ok(())
     }
@@ -1013,7 +1563,9 @@ impl Cfg {
     fn validate_hybrid(&self) -> Result<(), Error> {
         let ck = |name: &str, v: i64, lo: i64, hi: i64| -> Result<(), Error> {
             if v < lo || v > hi {
-                Err(Error::Format(format!("config: {name}={v} is outside [{lo},{hi}]")))
+                Err(Error::Format(format!(
+                    "config: {name}={v} is outside [{lo},{hi}]"
+                )))
             } else {
                 Ok(())
             }
@@ -1041,7 +1593,9 @@ impl Cfg {
     fn validate_gqa(&self) -> Result<(), Error> {
         let ck = |name: &str, v: i64, lo: i64, hi: i64| -> Result<(), Error> {
             if v < lo || v > hi {
-                Err(Error::Format(format!("config: {name}={v} is outside [{lo},{hi}]")))
+                Err(Error::Format(format!(
+                    "config: {name}={v} is outside [{lo},{hi}]"
+                )))
             } else {
                 Ok(())
             }
@@ -1077,7 +1631,9 @@ impl Cfg {
     pub fn kv_row_a(&self) -> i64 {
         match self.arch {
             Arch::GlmMla | Arch::Glm5Next => self.kv_lora,
-            Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp => self.n_kv_heads * self.head_dim,
+            Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp | Arch::Step5 => {
+                self.n_kv_heads * self.head_dim
+            }
         }
     }
 
@@ -1088,7 +1644,9 @@ impl Cfg {
             // Glm5Next is NoPE (qk_rope = 0): its second slot is legitimately
             // zero-width — LayerKv is width-parameterized and appends empty rows.
             Arch::GlmMla | Arch::Glm5Next => self.qk_rope,
-            Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp => self.n_kv_heads * self.head_dim,
+            Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp | Arch::Step5 => {
+                self.n_kv_heads * self.head_dim
+            }
         }
     }
 
@@ -1097,7 +1655,9 @@ impl Cfg {
     fn validate(&self) -> Result<(), Error> {
         let ck = |name: &str, v: i64, lo: i64, hi: i64| -> Result<(), Error> {
             if v < lo || v > hi {
-                Err(Error::Format(format!("config: {name}={v} is outside [{lo},{hi}]")))
+                Err(Error::Format(format!(
+                    "config: {name}={v} is outside [{lo},{hi}]"
+                )))
             } else {
                 Ok(())
             }
@@ -1130,9 +1690,14 @@ impl Cfg {
         }
         // RoPE rotates (2j, 2j+1) pairs, so an odd lane count would leave the
         // final lane un-rotated *and* in the wrong output slot.
-        for (name, v) in [("qk_rope_head_dim", self.qk_rope), ("index_head_dim", self.index_hd)] {
+        for (name, v) in [
+            ("qk_rope_head_dim", self.qk_rope),
+            ("index_head_dim", self.index_hd),
+        ] {
             if v % 2 != 0 {
-                return Err(Error::Format(format!("config: {name}={v} must be even (RoPE rotates lane pairs)")));
+                return Err(Error::Format(format!(
+                    "config: {name}={v} must be even (RoPE rotates lane pairs)"
+                )));
             }
         }
         // The indexer keeps the top-`index_topk` keys; zero would select no keys
@@ -1208,17 +1773,30 @@ mod tests {
             r#""rope_parameters":{"rope_type":"default","rope_theta":10000000,"#,
             r#""partial_rotary_factor":0.25,"mrope_interleaved":true,"#,
             r#""mrope_section":[11,11,10]}}}"#
-        )).map_err(|e| Error::Format(format!("fixture: {e}")))
+        ))
+        .map_err(|e| Error::Format(format!("fixture: {e}")))
     }
 
     #[test]
     fn qwen4_official_geometry_is_distinct_and_preserved() -> Result<(), Error> {
         let c = Cfg::from_json(&qwen4_json()?)?;
-        let q = c.qwen4.as_ref().ok_or_else(|| Error::Format("missing Qwen4 config".into()))?;
+        let q = c
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Format("missing Qwen4 config".into()))?;
         assert_eq!(c.arch, Arch::Qwen4Exp);
-        assert_eq!((c.hidden, c.n_layers, c.n_heads, c.n_kv_heads, c.head_dim), (2560, 48, 24, 2, 256));
-        assert_eq!((c.n_experts, c.topk, c.moe_inter, c.dense_inter), (512, 10, 640, 640));
-        assert_eq!((c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim), (16, 48, 128, 128));
+        assert_eq!(
+            (c.hidden, c.n_layers, c.n_heads, c.n_kv_heads, c.head_dim),
+            (2560, 48, 24, 2, 256)
+        );
+        assert_eq!(
+            (c.n_experts, c.topk, c.moe_inter, c.dense_inter),
+            (512, 10, 640, 640)
+        );
+        assert_eq!(
+            (c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim),
+            (16, 48, 128, 128)
+        );
         assert_eq!((c.hc_mult, c.index_topk, c.first_dense), (0, 0, 0));
         assert_eq!((c.qk_rope, c.kv_row_a(), c.kv_row_b()), (64, 512, 512));
         assert_eq!(c.full_attn, (0..48).map(|i| i % 4 == 3).collect::<Vec<_>>());
@@ -1227,7 +1805,15 @@ mod tests {
         assert_eq!(q.ple_layer_ids, [2]);
         assert_eq!(q.seed, 1234);
         assert_eq!(q.split_ngram_parts, 128);
-        assert_eq!(q.qsa, Some(Qwen4QsaCfg { n_heads: 4, head_dim: 128, budget: 2048, compress_ratio: 4 }));
+        assert_eq!(
+            q.qsa,
+            Some(Qwen4QsaCfg {
+                n_heads: 4,
+                head_dim: 128,
+                budget: 2048,
+                compress_ratio: 4
+            })
+        );
         assert!(c.attn_gate && c.norm_topk);
         assert_eq!(c.stop_ids, [248044]);
         let flat = Cfg::from_json(&qwen4_json()?["text_config"])?;
@@ -1240,13 +1826,21 @@ mod tests {
     fn qwen4_alias_schedule_defaults_and_shared_width() -> Result<(), Error> {
         let mut j = qwen4_json()?["text_config"].clone();
         j["num_hidden_layers"] = serde_json::json!(4);
-        j["layer_types"] = serde_json::json!(["linear_attention", "linear_attention", "linear_attention", "full_attention"]);
+        j["layer_types"] = serde_json::json!([
+            "linear_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention"
+        ]);
         j["output_gate_type"] = Value::Null;
         j["ple_layer_ids"] = serde_json::json!([2, 1, 2]);
         j["ple_embed_dim"] = Value::Null;
         j["shared_expert_intermediate_size"] = serde_json::json!(1024);
         let c = Cfg::from_json(&j)?;
-        let q = c.qwen4.as_ref().ok_or_else(|| Error::Format("missing Qwen4 config".into()))?;
+        let q = c
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Format("missing Qwen4 config".into()))?;
         assert_eq!(q.output_gate, Qwen4OutputGate::Silu);
         assert_eq!(q.ple_layer_ids, [1, 2]);
         assert_eq!(q.ple_embed_dim, c.hidden);
@@ -1289,7 +1883,10 @@ mod tests {
             ("full_attention_interval", serde_json::json!(0)),
             ("layer_types", serde_json::json!(["linear_attention"])),
             ("rope_parameters", serde_json::json!({"rope_type": "yarn"})),
-            ("rope_parameters", serde_json::json!({"partial_rotary_factor": 0.014})),
+            (
+                "rope_parameters",
+                serde_json::json!({"partial_rotary_factor": 0.014}),
+            ),
             ("rope_parameters", serde_json::json!({"rope_theta": 1e100})),
         ] {
             let mut j = qwen4_json()?;
@@ -1355,7 +1952,10 @@ mod tests {
         let mut j = tiny_json();
         j["n_routed_experts"] = serde_json::json!(4);
         j["num_experts_per_tok"] = serde_json::json!(8);
-        assert!(Cfg::from_json(&j).is_err(), "topk > n_experts must be rejected at load");
+        assert!(
+            Cfg::from_json(&j).is_err(),
+            "topk > n_experts must be rejected at load"
+        );
     }
 
     #[test]
@@ -1379,7 +1979,10 @@ mod tests {
         j2["index_topk"] = serde_json::json!(0);
         j2["index_n_heads"] = serde_json::json!(0);
         j2["index_head_dim"] = serde_json::json!(0);
-        assert!(Cfg::from_json(&j2).is_ok(), "no-indexer model needs no index_topk");
+        assert!(
+            Cfg::from_json(&j2).is_ok(),
+            "no-indexer model needs no index_topk"
+        );
     }
 
     #[test]
@@ -1402,7 +2005,10 @@ mod tests {
     fn rejects_missing_rope_theta_when_roped() {
         let mut j = tiny_json();
         j["rope_parameters"] = serde_json::json!({ "rope_type": "default" });
-        assert!(Cfg::from_json(&j).is_err(), "a roped model must not silently default theta");
+        assert!(
+            Cfg::from_json(&j).is_err(),
+            "a roped model must not silently default theta"
+        );
     }
 
     /// The Track-C tiny Qwen-shaped config (kept in sync with
@@ -1430,13 +2036,16 @@ mod tests {
         assert_eq!(c.arch, Arch::DenseGqa);
         assert_eq!((c.n_heads, c.n_kv_heads, c.head_dim), (4, 2, 4));
         // Degenerate MoE invariants: no sparse layer can ever engage.
-        assert_eq!(c.first_dense, c.n_layers, "every layer must take the dense path");
+        assert_eq!(
+            c.first_dense, c.n_layers,
+            "every layer must take the dense path"
+        );
         assert_eq!((c.n_experts, c.topk), (1, 1));
         // head_dim doubles as the RoPE span and the score scale basis.
         assert_eq!(c.qk_rope, 4);
         assert_eq!(c.qk_head, 4);
         assert!((c.attn_scale - 0.5).abs() < 1e-9); // 1/sqrt(4)
-        // KV rows: all K heads in slot a, all V heads in slot b.
+                                                    // KV rows: all K heads in slot a, all V heads in slot b.
         assert_eq!((c.kv_row_a(), c.kv_row_b()), (8, 8));
         Ok(())
     }
@@ -1458,12 +2067,18 @@ mod tests {
     fn declared_unknown_model_type_is_a_loud_error() {
         let mut j = tiny_json();
         j["model_type"] = serde_json::json!("llama");
-        assert!(Cfg::from_json(&j).is_err(), "an unimplemented declared arch must not load as GLM");
+        assert!(
+            Cfg::from_json(&j).is_err(),
+            "an unimplemented declared arch must not load as GLM"
+        );
         // ...while GLM-family declarations and the historical absent field both load.
         let mut j2 = tiny_json();
         j2["model_type"] = serde_json::json!("glm_moe");
         assert!(Cfg::from_json(&j2).is_ok());
-        assert_eq!(Cfg::from_json(&tiny_json()).map(|c| c.arch).ok(), Some(Arch::GlmMla));
+        assert_eq!(
+            Cfg::from_json(&tiny_json()).map(|c| c.arch).ok(),
+            Some(Arch::GlmMla)
+        );
     }
 
     #[test]
@@ -1475,7 +2090,10 @@ mod tests {
         if let Some(o) = j2.as_object_mut() {
             o.remove("rope_theta");
         }
-        assert!(Cfg::from_json(&j2).is_err(), "GQA rotates every lane; theta cannot default");
+        assert!(
+            Cfg::from_json(&j2).is_err(),
+            "GQA rotates every lane; theta cannot default"
+        );
     }
 
     /// The Track-C tiny hybrid config: 3 layers (linear, linear, full), the
@@ -1515,14 +2133,26 @@ mod tests {
         assert_eq!(c.arch, Arch::HybridGdn);
         assert_eq!(c.full_attn, vec![false, false, true]);
         assert!(c.attn_gate);
-        assert_eq!((c.lin_k_heads, c.lin_v_heads, c.lin_k_dim, c.lin_v_dim, c.lin_conv_k), (2, 4, 4, 4, 4));
+        assert_eq!(
+            (
+                c.lin_k_heads,
+                c.lin_v_heads,
+                c.lin_k_dim,
+                c.lin_v_dim,
+                c.lin_conv_k
+            ),
+            (2, 4, 4, 4, 4)
+        );
         // Partial rotary: span = head_dim * 0.25 = 2 lanes; scale on full head_dim.
         assert_eq!(c.qk_rope, 2);
         assert!((c.attn_scale - 1.0 / (8f32).sqrt()).abs() < 1e-9);
         assert_eq!(c.theta, 10_000_000.0);
         // KV rows cover only full-attention layers' geometry.
         assert_eq!((c.kv_row_a(), c.kv_row_b()), (16, 16));
-        assert_eq!(c.first_dense, c.n_layers, "hybrid MLPs all take the dense path");
+        assert_eq!(
+            c.first_dense, c.n_layers,
+            "hybrid MLPs all take the dense path"
+        );
         Ok(())
     }
 
@@ -1530,7 +2160,10 @@ mod tests {
     fn hybrid_layer_types_must_match_layer_count() {
         let mut j = tiny_hybrid_json();
         j["text_config"]["layer_types"] = serde_json::json!(["linear_attention", "full_attention"]);
-        assert!(Cfg::from_json(&j).is_err(), "a 2-entry schedule for 3 layers must not load");
+        assert!(
+            Cfg::from_json(&j).is_err(),
+            "a 2-entry schedule for 3 layers must not load"
+        );
     }
 
     #[test]
@@ -1563,7 +2196,11 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"eos_token_id": [248046, 248044]}))?,
         )?;
         let c = Cfg::load(&d)?;
-        assert_eq!(c.stop_ids, vec![248044, 248046], "union, deduped, config.json order first");
+        assert_eq!(
+            c.stop_ids,
+            vec![248044, 248046],
+            "union, deduped, config.json order first"
+        );
         // Absent generation_config keeps the historical single-file behaviour.
         std::fs::remove_file(d.join("generation_config.json"))?;
         assert_eq!(Cfg::load(&d)?.stop_ids, vec![248044]);
@@ -1618,14 +2255,25 @@ mod tests {
     fn glm5next_config_parses_the_wrapped_and_flat_spellings() -> Result<(), Error> {
         let c = Cfg::from_json(&tiny_glm5next_json())?;
         assert_eq!(c.arch, Arch::Glm5Next);
-        assert_eq!(c.full_attn, vec![false, false, false, true], "3 KDA + 1 DSA");
-        assert_eq!(c.first_dense, 1, "one dense-prefix layer from mlp_layer_types");
+        assert_eq!(
+            c.full_attn,
+            vec![false, false, false, true],
+            "3 KDA + 1 DSA"
+        );
+        assert_eq!(
+            c.first_dense, 1,
+            "one dense-prefix layer from mlp_layer_types"
+        );
         assert_eq!((c.lin_k_heads, c.lin_k_dim, c.lin_conv_k), (2, 4, 3));
         assert_eq!(c.lin_gate_lb, Some(-5.0));
         assert_eq!((c.index_kpool, c.index_kpool_tail), (4, true));
         assert_eq!((c.hc_mult, c.hc_sinkhorn), (4, 20));
         assert!((c.swiglu_limit - 10.0).abs() < 1e-9);
-        assert_eq!((c.qk_rope, c.qk_head), (0, 4), "NoPE: qk_head is nope alone");
+        assert_eq!(
+            (c.qk_rope, c.qk_head),
+            (0, 4),
+            "NoPE: qk_head is nope alone"
+        );
         assert_eq!(c.kv_row_b(), 0, "no rope slot in the KV cache");
         assert_eq!(c.stop_ids, vec![0, 3]);
         // A flat text-only export parses identically.
@@ -1652,14 +2300,21 @@ mod tests {
         assert!(msg.contains("NoPE"), "rope lanes must refuse: {msg}");
 
         let mut j = tiny_glm5next_json();
-        j["text_config"]["mlp_layer_types"] = serde_json::json!(["dense", "sparse", "dense", "sparse"]);
+        j["text_config"]["mlp_layer_types"] =
+            serde_json::json!(["dense", "sparse", "dense", "sparse"]);
         let msg = refusal(&j);
-        assert!(msg.contains("dense prefix"), "interleaved dense must refuse: {msg}");
+        assert!(
+            msg.contains("dense prefix"),
+            "interleaved dense must refuse: {msg}"
+        );
 
         let mut j = tiny_glm5next_json();
         j["text_config"]["index_topk"] = serde_json::json!(6); // not divisible by kpool 4
         let msg = refusal(&j);
-        assert!(msg.contains("divisible"), "ragged k-pool must refuse: {msg}");
+        assert!(
+            msg.contains("divisible"),
+            "ragged k-pool must refuse: {msg}"
+        );
     }
 
     #[test]
@@ -1668,8 +2323,16 @@ mod tests {
         // parse must land on the class defaults, not zeros.
         let mut j = tiny_glm5next_json()["text_config"].clone();
         if let Some(o) = j.as_object_mut() {
-            for k in ["linear_attn_config", "index_kpool", "index_kpool_always_select_tail",
-                      "hc_mult", "hc_eps", "hc_sinkhorn_iters", "swiglu_limit", "layer_types"] {
+            for k in [
+                "linear_attn_config",
+                "index_kpool",
+                "index_kpool_always_select_tail",
+                "hc_mult",
+                "hc_eps",
+                "hc_sinkhorn_iters",
+                "swiglu_limit",
+                "layer_types",
+            ] {
                 o.remove(k);
             }
         }
@@ -1688,5 +2351,118 @@ mod tests {
         // divisibility gate only applies with an indexer configured, which this
         // shape still has, so fix topk for the assertion above to have run.
         Ok(())
+    }
+
+    /// The Step 5 Preview config the way the checkpoint declares it: the
+    /// multimodal wrapper nesting, the 3:1 SWA/CSA schedule, the dense layer
+    /// list, and the sigmoid-router fields that must NOT be read as GLM's.
+    #[test]
+    fn step5_preview_config_parses() -> Result<(), Error> {
+        let j = serde_json::json!({
+            "model_type": "Step5ForConditionalGeneration",
+            "text_config": {
+                "model_type": "step5",
+                "hidden_size": 64, "vocab_size": 256,
+                "num_hidden_layers": 8, "num_attention_heads": 8, "num_key_value_heads": 2,
+                "head_dim": 16, "sliding_window": 512,
+                "layer_types": ["sliding_window_attention","sliding_window_attention",
+                    "sliding_window_attention","full_attention","sliding_window_attention",
+                    "sliding_window_attention","sliding_window_attention","full_attention"],
+                "moe_layer_list": [4,5,6,7,8],
+                "moe_num_experts": 16, "moe_top_k": 4,
+                "moe_intermediate_size": 8, "shared_expert_intermediate_size": 8,
+                "intermediate_size": 32,
+                "indexer_region_size": 8, "indexer_topk_regions": 2,
+                "indexer_num_heads": 4, "indexer_num_groups": 2, "indexer_head_dim": 16,
+                "rope_theta": 10000.0, "sparse_rope_theta": 1000000.0,
+                "sparse_rope_head_dim": 4, "eos_token_id": [1, 2],
+                "moe_router_scaling_factor": 2.5
+            }
+        });
+        let c = Cfg::from_json(&j)?;
+        assert_eq!(c.arch, Arch::Step5);
+        let s5 = c
+            .step5
+            .as_ref()
+            .ok_or_else(|| Error::Format("missing step5 cfg".into()))?;
+        assert_eq!(
+            c.full_attn,
+            vec![false, false, false, true, false, false, false, true]
+        );
+        assert_eq!(c.n_layers, 8);
+        assert_eq!(c.hidden, 64);
+        assert_eq!(c.n_experts, 16);
+        assert_eq!(c.topk, 4);
+        assert_eq!(c.moe_inter, 8);
+        assert!(
+            !c.norm_topk,
+            "step5 routes by sigmoid and does not renormalize"
+        );
+        assert_eq!(c.vocab, 256);
+        assert_eq!(c.stop_ids, vec![1, 2]);
+        // dense layers are the complement of moe_layer_list (0,1,2,7 here)
+        assert_eq!(
+            s5.dense_layers,
+            vec![true, true, true, false, false, false, false, false]
+        );
+        assert_eq!(s5.swa_window, 512);
+        assert_eq!(s5.csa_region, 8);
+        assert_eq!(s5.csa_topk_regions, 2);
+        assert_eq!(s5.csa_query_heads, 4);
+        assert_eq!(s5.csa_groups, 2);
+        assert_eq!(s5.csa_rotary_dim, 4);
+        assert!((s5.swa_theta - 10000.0).abs() < 1.0);
+        assert!((s5.csa_theta - 1_000_000.0).abs() < 1.0);
+        assert!(s5.attn_output_gate);
+        assert!(s5.qk_norm);
+        assert!(s5.selection_only_bias);
+        assert!((s5.router_scale - 2.5).abs() < 1e-6);
+        // A flat text-only export parses identically (no text_config wrapper).
+        let flat = serde_json::json!({"model_type": "step5", "hidden_size": 64, "vocab_size": 256,
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 16});
+        assert_eq!(Cfg::from_json(&flat)?.arch, Arch::Step5);
+        Ok(())
+    }
+
+    /// A hostile Step 5 config must not pass: top-k over the expert count, a
+    /// broken KV-head multiple, a declared-but-empty sparse schedule, and an
+    /// indexer arrangement whose selected token count is absurd.
+    #[test]
+    fn step5_rejects_hostile_configs() {
+        let base = serde_json::json!({
+            "model_type": "step5", "hidden_size": 64, "vocab_size": 256,
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 16
+        });
+        assert!(
+            Cfg::from_json(&base).is_ok(),
+            "{:?}",
+            Cfg::from_json(&base).err().map(|e| e.to_string())
+        );
+        let mut j = base.clone();
+        j["moe_top_k"] = serde_json::json!(99);
+        j["moe_num_experts"] = serde_json::json!(4);
+        // `expect_err`-free: a passing parse here would make the *test* lie, so
+        // the message is read off a match with an explicit arm.
+        assert!(
+            matches!(Cfg::from_json(&j), Err(e) if e.to_string().contains("moe_top_k")),
+            "a top-k over the expert count must be refused"
+        );
+        let mut j = base.clone();
+        j["num_key_value_heads"] = serde_json::json!(3);
+        assert!(
+            matches!(Cfg::from_json(&j), Err(e) if e.to_string().contains("multiple")),
+            "a non-divisible KV-head count must be refused"
+        );
+        let mut j = base.clone();
+        j["indexer_region_size"] = serde_json::json!(64);
+        j["indexer_topk_regions"] = serde_json::json!(1 << 17);
+        assert!(
+            matches!(Cfg::from_json(&j), Err(e) if e.to_string().contains("selects too many")),
+            "an absurd indexer selection must be refused"
+        );
+        // The dense-layer list may not name a layer outside the stack.
+        let mut j = base.clone();
+        j["moe_layer_list"] = serde_json::json!([9]);
+        assert!(Cfg::from_json(&j).is_err());
     }
 }

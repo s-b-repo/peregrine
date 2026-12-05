@@ -8,7 +8,9 @@
 //!     [--route-stats <path>] [--dry-run] [--verify]
 //! ```
 
-use peregrine_tools::reshard::{parse_groups, plan, plan_layers, verify, write, write_layers, Options, Plan, WriteReport};
+use peregrine_tools::reshard::{
+    parse_groups, plan, plan_layers, verify, write, write_layers, Options, Plan, WriteReport,
+};
 use std::path::{Path, PathBuf};
 
 fn usage() -> i32 {
@@ -52,17 +54,30 @@ fn print_plan(p: &Plan) {
 }
 
 fn print_layer_plan(out: &Path, drives: &[PathBuf], files: &[peregrine_tools::reshard::FilePlan]) {
-    for (group, path) in std::iter::once(out).chain(drives.iter().map(PathBuf::as_path)).enumerate() {
-        let (count, bytes) = files.iter().filter(|f| f.group == group)
-            .fold((0, 0u64), |(count, bytes), f| (count + 1, bytes.saturating_add(f.bytes)));
-        eprintln!("peregrine-reshard: {} holds {count} shard(s), {:.3} GB", path.display(), bytes as f64 / 1e9);
+    for (group, path) in std::iter::once(out)
+        .chain(drives.iter().map(PathBuf::as_path))
+        .enumerate()
+    {
+        let (count, bytes) = files
+            .iter()
+            .filter(|f| f.group == group)
+            .fold((0, 0u64), |(count, bytes), f| {
+                (count + 1, bytes.saturating_add(f.bytes))
+            });
+        eprintln!(
+            "peregrine-reshard: {} holds {count} shard(s), {:.3} GB",
+            path.display(),
+            bytes as f64 / 1e9
+        );
     }
 }
 
 fn print_written(rep: WriteReport) {
     eprintln!(
         "peregrine-reshard: wrote {} file(s), {:.3} GB, manifest {}",
-        rep.files.len(), rep.bytes_written as f64 / 1e9, rep.manifest.display()
+        rep.files.len(),
+        rep.bytes_written as f64 / 1e9,
+        rep.manifest.display()
     );
 }
 
@@ -126,34 +141,35 @@ fn main() -> std::process::ExitCode {
     let (Some(model), Some(out)) = (model, out) else {
         return std::process::ExitCode::from(usage() as u8);
     };
-    let result = if let Some(groups_spec) = groups_spec.as_deref().filter(|_| layer_drives.is_empty()) {
-        let groups = match parse_groups(groups_spec) {
-            Ok(g) => g,
-            Err(e) => {
-                eprintln!("peregrine-reshard: {e}");
-                return std::process::ExitCode::from(2);
-            }
+    let result =
+        if let Some(groups_spec) = groups_spec.as_deref().filter(|_| layer_drives.is_empty()) {
+            let groups = match parse_groups(groups_spec) {
+                Ok(g) => g,
+                Err(e) => {
+                    eprintln!("peregrine-reshard: {e}");
+                    return std::process::ExitCode::from(2);
+                }
+            };
+            let mut opts = Options::new(groups);
+            opts.route_stats = route_stats;
+            plan(&model, &opts).and_then(|p| {
+                print_plan(&p);
+                if !dry_run {
+                    print_written(write(&model, &out, &p)?);
+                }
+                Ok(())
+            })
+        } else if !layer_drives.is_empty() && groups_spec.is_none() && route_stats.is_none() {
+            plan_layers(&model, layer_drives.len()).and_then(|p| {
+                print_layer_plan(&out, &layer_drives, &p);
+                if !dry_run {
+                    print_written(write_layers(&model, &out, &layer_drives, &p)?);
+                }
+                Ok(())
+            })
+        } else {
+            return std::process::ExitCode::from(usage() as u8);
         };
-        let mut opts = Options::new(groups);
-        opts.route_stats = route_stats;
-        plan(&model, &opts).and_then(|p| {
-            print_plan(&p);
-            if !dry_run {
-                print_written(write(&model, &out, &p)?);
-            }
-            Ok(())
-        })
-    } else if !layer_drives.is_empty() && groups_spec.is_none() && route_stats.is_none() {
-        plan_layers(&model, layer_drives.len()).and_then(|p| {
-            print_layer_plan(&out, &layer_drives, &p);
-            if !dry_run {
-                print_written(write_layers(&model, &out, &layer_drives, &p)?);
-            }
-            Ok(())
-        })
-    } else {
-        return std::process::ExitCode::from(usage() as u8);
-    };
     if let Err(e) = result {
         eprintln!("peregrine-reshard: {e}");
         return std::process::ExitCode::FAILURE;
@@ -167,7 +183,10 @@ fn main() -> std::process::ExitCode {
             Ok(rep) => {
                 for f in &rep.files {
                     if f.mismatches.is_empty() {
-                        eprintln!("peregrine-reshard: verify {} OK ({} tensors)", f.file, f.tensors);
+                        eprintln!(
+                            "peregrine-reshard: verify {} OK ({} tensors)",
+                            f.file, f.tensors
+                        );
                     } else {
                         for m in &f.mismatches {
                             eprintln!("peregrine-reshard: verify {} MISMATCH: {m}", f.file);

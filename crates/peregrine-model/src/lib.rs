@@ -42,6 +42,7 @@ pub mod router;
 pub mod sample;
 pub mod ssdclock;
 pub mod statefp;
+pub mod step5;
 pub mod telemetry;
 pub mod testkit;
 pub mod topic;
@@ -190,10 +191,15 @@ pub fn startup_banner() -> String {
             link.speed, link.width
         ));
     }
-    if let Ok(v) = std::env::var("HSA_OVERRIDE_GFX_VERSION") {
-        if !v.is_empty() {
-            s.push_str(&format!("\nperegrine: hsa_override_gfx={v}"));
+    match std::env::var("HSA_OVERRIDE_GFX_VERSION") {
+        Ok(v) => {
+            if !v.is_empty() {
+                s.push_str(&format!("\nperegrine: hsa_override_gfx={v}"));
+            }
         }
+        // NotUTF8 is the only error a live variable can raise, and it means the
+        // value cannot be printed — report it rather than dropping it.
+        Err(e) => peregrine_io::note_advisory_err("HSA_OVERRIDE_GFX_VERSION read", &e),
     }
     s
 }

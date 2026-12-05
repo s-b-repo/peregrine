@@ -114,7 +114,11 @@ pub struct ProcessIdentity {
 impl ProcessIdentity {
     pub fn current() -> ProcessIdentity {
         let pid = std::process::id();
-        ProcessIdentity { pid, start_ticks: proc_start_ticks(pid), boot_id: boot_id() }
+        ProcessIdentity {
+            pid,
+            start_ticks: proc_start_ticks(pid),
+            boot_id: boot_id(),
+        }
     }
 }
 
@@ -133,12 +137,17 @@ fn proc_start_ticks(pid: u32) -> Option<u64> {
 }
 
 fn boot_id() -> Option<String> {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 /// Wall-clock milliseconds since the epoch.
 pub fn now_unix_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// How a reader probes whether the recorded writer still exists. A trait so
@@ -174,7 +183,11 @@ pub fn classify(record: &Value, now_ms: u64, live: &dyn Liveness) -> Derived {
     if record.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
         return Derived::Unreadable;
     }
-    let Some(state) = record.get("state").and_then(Value::as_str).and_then(RunState::parse) else {
+    let Some(state) = record
+        .get("state")
+        .and_then(Value::as_str)
+        .and_then(RunState::parse)
+    else {
         return Derived::Unreadable;
     };
     if state.is_terminal() {
@@ -186,7 +199,11 @@ pub fn classify(record: &Value, now_ms: u64, live: &dyn Liveness) -> Derived {
             return Derived::Interrupted;
         }
     }
-    if let Some(pid) = record.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()) {
+    if let Some(pid) = record
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+    {
         match live.pid_start_ticks(pid) {
             None => return Derived::Interrupted,
             Some(ticks) => {
@@ -199,8 +216,14 @@ pub fn classify(record: &Value, now_ms: u64, live: &dyn Liveness) -> Derived {
             }
         }
     }
-    let hb = record.get("heartbeat_unix_ms").and_then(Value::as_u64).unwrap_or(0);
-    let stale_after = record.get("stale_after_ms").and_then(Value::as_u64).unwrap_or(30_000);
+    let hb = record
+        .get("heartbeat_unix_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let stale_after = record
+        .get("stale_after_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(30_000);
     if now_ms.saturating_sub(hb) > stale_after {
         return Derived::Stale;
     }
@@ -353,44 +376,86 @@ mod tests {
     }
 
     fn alive() -> Fake {
-        Fake { boot: Some("boot-a".into()), alive: vec![(4242, Some(77))] }
+        Fake {
+            boot: Some("boot-a".into()),
+            alive: vec![(4242, Some(77))],
+        }
     }
 
     #[test]
     fn a_fresh_heartbeat_from_a_live_writer_is_current() {
-        assert_eq!(classify(&rec("ready", 10_000), 11_000, &alive()), Derived::Live(RunState::Ready));
+        assert_eq!(
+            classify(&rec("ready", 10_000), 11_000, &alive()),
+            Derived::Live(RunState::Ready)
+        );
     }
 
     #[test]
     fn a_killed_writer_reads_as_interrupted_not_ready() {
         // The exact failure the finding describes: the file still says
         // "ready" with a heartbeat that looked recent when it was written.
-        let gone = Fake { boot: Some("boot-a".into()), alive: vec![] };
-        assert_eq!(classify(&rec("ready", 10_000), 10_500, &gone), Derived::Interrupted);
+        let gone = Fake {
+            boot: Some("boot-a".into()),
+            alive: vec![],
+        };
+        assert_eq!(
+            classify(&rec("ready", 10_000), 10_500, &gone),
+            Derived::Interrupted
+        );
         // A reused pid is the same death in disguise.
-        let reused = Fake { boot: Some("boot-a".into()), alive: vec![(4242, Some(999))] };
-        assert_eq!(classify(&rec("ready", 10_000), 10_500, &reused), Derived::Interrupted);
+        let reused = Fake {
+            boot: Some("boot-a".into()),
+            alive: vec![(4242, Some(999))],
+        };
+        assert_eq!(
+            classify(&rec("ready", 10_000), 10_500, &reused),
+            Derived::Interrupted
+        );
         // And so is a reboot.
-        let rebooted = Fake { boot: Some("boot-b".into()), alive: vec![(4242, Some(77))] };
-        assert_eq!(classify(&rec("loading", 10_000), 10_500, &rebooted), Derived::Interrupted);
+        let rebooted = Fake {
+            boot: Some("boot-b".into()),
+            alive: vec![(4242, Some(77))],
+        };
+        assert_eq!(
+            classify(&rec("loading", 10_000), 10_500, &rebooted),
+            Derived::Interrupted
+        );
     }
 
     #[test]
     fn a_live_writer_that_stops_heartbeating_is_stale() {
-        assert_eq!(classify(&rec("ready", 10_000), 13_001, &alive()), Derived::Stale);
-        assert_eq!(classify(&rec("ready", 10_000), 13_000, &alive()), Derived::Live(RunState::Ready));
+        assert_eq!(
+            classify(&rec("ready", 10_000), 13_001, &alive()),
+            Derived::Stale
+        );
+        assert_eq!(
+            classify(&rec("ready", 10_000), 13_000, &alive()),
+            Derived::Live(RunState::Ready)
+        );
     }
 
     #[test]
     fn terminal_states_are_reported_as_written_however_old() {
-        let gone = Fake { boot: Some("boot-b".into()), alive: vec![] };
-        assert_eq!(classify(&rec("stopped", 0), u64::MAX, &gone), Derived::Terminal(RunState::Stopped));
-        assert_eq!(classify(&rec("failed", 0), u64::MAX, &gone), Derived::Terminal(RunState::Failed));
+        let gone = Fake {
+            boot: Some("boot-b".into()),
+            alive: vec![],
+        };
+        assert_eq!(
+            classify(&rec("stopped", 0), u64::MAX, &gone),
+            Derived::Terminal(RunState::Stopped)
+        );
+        assert_eq!(
+            classify(&rec("failed", 0), u64::MAX, &gone),
+            Derived::Terminal(RunState::Failed)
+        );
     }
 
     #[test]
     fn foreign_or_malformed_records_are_unreadable() {
-        assert_eq!(classify(&json!({"state": "ready"}), 0, &alive()), Derived::Unreadable);
+        assert_eq!(
+            classify(&json!({"state": "ready"}), 0, &alive()),
+            Derived::Unreadable
+        );
         let mut r = rec("ready", 0);
         r["state"] = json!("running");
         assert_eq!(classify(&r, 0, &alive()), Derived::Unreadable);
@@ -412,7 +477,11 @@ mod tests {
         s.set_extra("model_id", json!("tiny"));
         s.set_state(RunState::Loading)?;
         let (v, d) = read_status(&path)?.ok_or_else(|| Error::Format("status missing".into()))?;
-        assert_eq!(d, Derived::Live(RunState::Loading), "this very process is alive and fresh");
+        assert_eq!(
+            d,
+            Derived::Live(RunState::Loading),
+            "this very process is alive and fresh"
+        );
         assert_eq!(v["model_id"], json!("tiny"));
         assert_eq!(v["run_id"], json!(s.run_id()));
         s.fail("weights digest mismatch")?;

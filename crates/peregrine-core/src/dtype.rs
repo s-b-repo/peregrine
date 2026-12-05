@@ -156,7 +156,13 @@ pub fn f32_to_f16(v: f32) -> u16 {
 
     if exp == 0xFF - 112 {
         // inf, or NaN — which must not round down into an infinity.
-        return sign | 0x7C00 | if man != 0 { ((man >> 13) as u16).max(1) } else { 0 };
+        return sign
+            | 0x7C00
+            | if man != 0 {
+                ((man >> 13) as u16).max(1)
+            } else {
+                0
+            };
     }
     if exp >= 0x1F {
         return sign | 0x7C00; // beyond f16's largest finite value
@@ -214,12 +220,23 @@ mod tests {
         assert_eq!(f32_to_f16(1e6), 0x7C00);
         assert_eq!(f32_to_f16(-1e6), 0xFC00);
         assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
-        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan(), "NaN must not round into an infinity");
+        assert!(
+            f16_to_f32(f32_to_f16(f32::NAN)).is_nan(),
+            "NaN must not round into an infinity"
+        );
         // Midway between two representable values rounds to the even one, both ways.
         let (a, b) = (f16_to_f32(0x3C00), f16_to_f32(0x3C01)); // 1.0 and its successor
-        assert_eq!(f32_to_f16((a + b) * 0.5), 0x3C00, "tie below rounds to even");
+        assert_eq!(
+            f32_to_f16((a + b) * 0.5),
+            0x3C00,
+            "tie below rounds to even"
+        );
         let c = f16_to_f32(0x3C02);
-        assert_eq!(f32_to_f16((b + c) * 0.5), 0x3C02, "tie above rounds to even");
+        assert_eq!(
+            f32_to_f16((b + c) * 0.5),
+            0x3C02,
+            "tie above rounds to even"
+        );
         // f32 subnormals are far below f16's range and must not produce garbage.
         assert_eq!(f32_to_f16(f32::from_bits(1)), 0x0000);
     }

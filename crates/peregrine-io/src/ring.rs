@@ -144,7 +144,10 @@ pub fn pread_many_threaded(reqs: &mut [ReadReq], threads: usize) -> Vec<i64> {
             let res = match h.join() {
                 Ok(v) => v,
                 Err(panic) => {
-                    crate::note_advisory_err("pread worker panicked; chunk reported as EIO", &format!("{panic:?}"));
+                    crate::note_advisory_err(
+                        "pread worker panicked; chunk reported as EIO",
+                        &format!("{panic:?}"),
+                    );
                     vec![-5i64; chunk]
                 }
             };
@@ -183,7 +186,8 @@ pub fn fadvise_many(regions: &[(RawFd, u64, usize)], advice: i32) -> std::io::Re
             // SAFETY: `posix_fadvise` takes no pointers and only advises the
             // kernel about a range of an fd the caller owns; it cannot alias or
             // free anything, and an invalid fd is reported as an errno.
-            let rc = unsafe { libc::posix_fadvise(fd, off as libc::off_t, len as libc::off_t, advice) };
+            let rc =
+                unsafe { libc::posix_fadvise(fd, off as libc::off_t, len as libc::off_t, advice) };
             // Unlike most libc calls this returns the errno directly rather than
             // setting `errno` and returning -1.
             if rc != 0 && first_err.is_none() {
@@ -255,9 +259,17 @@ mod uring {
         fn finish(self) -> RegionDone {
             let bytes = match self.buf {
                 LandingBuf::Plain(v) => Bytes::Vec(v),
-                LandingBuf::Aligned(buf) => Bytes::Aligned { buf, head: self.head, len: self.want },
+                LandingBuf::Aligned(buf) => Bytes::Aligned {
+                    buf,
+                    head: self.head,
+                    len: self.want,
+                },
             };
-            RegionDone { idx: self.idx, tag: self.tag, bytes }
+            RegionDone {
+                idx: self.idx,
+                tag: self.tag,
+                bytes,
+            }
         }
     }
 
@@ -333,8 +345,11 @@ mod uring {
                 // A fatal ring error can leave ownership unconfirmed. Keep
                 // those landing allocations alive if no CQE was observed.
                 if !self.pending.is_empty() {
-                    static RETAINED_LANDINGS: std::sync::Mutex<Vec<LandingBuf>> = std::sync::Mutex::new(Vec::new());
-                    let mut retained = RETAINED_LANDINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    static RETAINED_LANDINGS: std::sync::Mutex<Vec<LandingBuf>> =
+                        std::sync::Mutex::new(Vec::new());
+                    let mut retained = RETAINED_LANDINGS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     retained.extend(self.pending.drain().map(|(_, read)| read.buf));
                 }
             }
@@ -390,12 +405,17 @@ mod uring {
         /// A kernel that refuses the flags falls back to the plain
         /// `COOP_TASKRUN` ring with an advisory note — same bytes either way.
         pub fn new_streaming(entries: u32) -> io::Result<Reactor> {
-            let sqpoll = if matches!(std::env::var("COLI_SQPOLL").as_deref(), Ok("1") | Ok("true")) {
+            let sqpoll = if matches!(
+                std::env::var("COLI_SQPOLL").as_deref(),
+                Ok("1") | Ok("true")
+            ) {
                 let idle_ms = std::env::var("COLI_SQPOLL_IDLE_MS")
                     .ok()
                     .and_then(|s| s.trim().parse::<u32>().ok())
                     .unwrap_or(2000);
-                let cpu = std::env::var("COLI_SQPOLL_CPU").ok().and_then(|s| s.trim().parse::<u32>().ok());
+                let cpu = std::env::var("COLI_SQPOLL_CPU")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok());
                 Some(SqpollOpts { idle_ms, cpu })
             } else {
                 None
@@ -446,7 +466,8 @@ mod uring {
                 force_async: !sqpoll_active,
                 sqpoll: sqpoll_active,
                 sq_full: 0,
-                latency: crate::latency::enabled().then(|| Box::new(crate::latency::FaultWindow::new())),
+                latency: crate::latency::enabled()
+                    .then(|| Box::new(crate::latency::FaultWindow::new())),
                 registered: Vec::new(),
                 registered_bufs: Vec::new(),
                 slab: SlabPool::new(ALIGN, 1),
@@ -515,7 +536,6 @@ mod uring {
             }
         }
 
-
         /// Push one submission entry, counting a queue-full rejection into
         /// [`Self::take_sq_full`]'s counter before surfacing the error.
         ///
@@ -531,7 +551,9 @@ mod uring {
         fn errno_from_result(n: i64) -> io::Error {
             match n.checked_neg().and_then(|e| i32::try_from(e).ok()) {
                 Some(e) => io::Error::from_raw_os_error(e),
-                None => io::Error::other(format!("io_uring returned an unrepresentable result code {n}")),
+                None => io::Error::other(format!(
+                    "io_uring returned an unrepresentable result code {n}"
+                )),
             }
         }
 
@@ -580,7 +602,12 @@ mod uring {
             let mut done = 0usize;
             while done < total {
                 let n = {
-                    let mut reqs = [ReadReq { fd, offset: off + done as u64, buf: &mut buf[done..], tag: 0 }];
+                    let mut reqs = [ReadReq {
+                        fd,
+                        offset: off + done as u64,
+                        buf: &mut buf[done..],
+                        tag: 0,
+                    }];
                     self.read_many(&mut reqs)?[0]
                 };
                 if n < 0 {
@@ -638,7 +665,10 @@ mod uring {
             }
             let iovecs: Vec<libc::iovec> = bufs
                 .iter()
-                .map(|b| libc::iovec { iov_base: b.as_ptr() as *mut libc::c_void, iov_len: b.len() })
+                .map(|b| libc::iovec {
+                    iov_base: b.as_ptr() as *mut libc::c_void,
+                    iov_len: b.len(),
+                })
                 .collect();
             // SAFETY: each iovec points into a buffer in `bufs`, which we move into
             // `self.registered_bufs` and keep alive (never reallocated) for as long
@@ -669,7 +699,11 @@ mod uring {
         /// undersized slot in the pool caps every request, so reporting the max
         /// would let a caller size a batch that then fails mid-wave.
         pub fn fixed_buffer_capacity(&self) -> usize {
-            self.registered_bufs.iter().map(|b| b.len()).min().unwrap_or(0)
+            self.registered_bufs
+                .iter()
+                .map(|b| b.len())
+                .min()
+                .unwrap_or(0)
         }
 
         /// Read exactly `out.len()` bytes at `off` from `fd` **through the
@@ -677,16 +711,32 @@ mod uring {
         /// Loops to complete a short read. Byte-identical to [`Reactor::read_exact`];
         /// the copy-out is the trade-off of the owned-buffer hand-off (which is why
         /// the streaming path keeps the plain read by default — see `COLI_REGBUF`).
-        pub fn read_fixed(&mut self, fd: RawFd, off: u64, buf_index: u16, out: &mut [u8]) -> io::Result<()> {
+        pub fn read_fixed(
+            &mut self,
+            fd: RawFd,
+            off: u64,
+            buf_index: u16,
+            out: &mut [u8],
+        ) -> io::Result<()> {
             if !self.owned_idle() {
                 return Err(Self::err_owned_busy("read_fixed"));
             }
             let bi = buf_index as usize;
-            let cap = self.registered_bufs.get(bi).map(|b| b.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "read_fixed: buffer index not registered")
-            })?;
+            let cap = self
+                .registered_bufs
+                .get(bi)
+                .map(|b| b.len())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "read_fixed: buffer index not registered",
+                    )
+                })?;
             if out.len() > cap {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "read_fixed: out exceeds registered buffer"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "read_fixed: out exceeds registered buffer",
+                ));
             }
             let total = out.len();
             let mut done = 0usize;
@@ -695,10 +745,15 @@ mod uring {
                 // SAFETY: `base` is the registered buffer `bi`; `done < total <= cap`
                 // so `base+done` and length `total-done` stay within it. The op is
                 // waited on below before the buffer is read, so it outlives the read.
-                let e = opcode::ReadFixed::new(types::Fd(fd), unsafe { base.add(done) }, (total - done) as u32, buf_index)
-                    .offset(off + done as u64)
-                    .build()
-                    .user_data(0);
+                let e = opcode::ReadFixed::new(
+                    types::Fd(fd),
+                    unsafe { base.add(done) },
+                    (total - done) as u32,
+                    buf_index,
+                )
+                .offset(off + done as u64)
+                .build()
+                .user_data(0);
                 // SAFETY: buffer outlives the op — completion reaped below.
                 unsafe { self.push_counted(&e) }?;
                 self.submit_and_wait(1)?;
@@ -716,7 +771,10 @@ mod uring {
                     return Err(Self::errno_from_result(n));
                 }
                 if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read_fixed hit EOF"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "read_fixed hit EOF",
+                    ));
                 }
                 done += n as usize;
             }
@@ -758,7 +816,12 @@ mod uring {
                     "read_fixed_many: no registered buffers (call register_read_buffers first)",
                 ));
             }
-            let cap = self.registered_bufs.iter().map(|b| b.len()).min().unwrap_or(0);
+            let cap = self
+                .registered_bufs
+                .iter()
+                .map(|b| b.len())
+                .min()
+                .unwrap_or(0);
             if let Some(bad) = reqs.iter().position(|r| r.buf.len() > cap) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -780,7 +843,9 @@ mod uring {
                 for (bi, req) in reqs[i..end].iter().enumerate() {
                     let j = i + bi; // absolute request index; `bi` is the buffer slot
                     let Ok(len32) = u32::try_from(req.buf.len()) else {
-                        push_err = Some(io::Error::other(format!("read request {j} exceeds u32 bytes")));
+                        push_err = Some(io::Error::other(format!(
+                            "read request {j} exceeds u32 bytes"
+                        )));
                         break;
                     };
                     let base = self.registered_bufs[bi].as_mut_ptr();
@@ -801,7 +866,10 @@ mod uring {
                 }
                 if let Some(err) = push_err {
                     if let Err(drain_err) = self.drain_pushed(pushed) {
-                        crate::note_advisory_err("io_uring drain after failed fixed submit", &drain_err);
+                        crate::note_advisory_err(
+                            "io_uring drain after failed fixed submit",
+                            &drain_err,
+                        );
                     }
                     return Err(err);
                 }
@@ -818,7 +886,9 @@ mod uring {
                     got += 1;
                 }
                 if got < pushed {
-                    return Err(io::Error::other("io_uring read_fixed_many: missing completions"));
+                    return Err(io::Error::other(
+                        "io_uring read_fixed_many: missing completions",
+                    ));
                 }
                 // Copy out only after every op in the wave has completed — a
                 // buffer read while its op is still in flight is a torn read.
@@ -899,7 +969,9 @@ mod uring {
                             return Err(e);
                         }
                         last = e;
-                        std::thread::sleep(std::time::Duration::from_millis(10u64 * (attempt as u64 + 1)));
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            10u64 * (attempt as u64 + 1),
+                        ));
                     }
                 }
             }
@@ -922,12 +994,16 @@ mod uring {
                 let mut pushed = 0usize;
                 let mut push_err = None;
                 for (j, &(fd, off, len)) in regions.iter().enumerate().take(end).skip(i) {
-                    let e = opcode::Fadvise::new(types::Fd(fd), len as libc::off_t, POSIX_FADV_WILLNEED)
-                        .offset(off)
-                        .build()
-                        // Advisory ops live in their own user_data namespace so a
-                        // stray completion can never be mistaken for a read's.
-                        .user_data(Self::ADVISORY_TAG | j as u64);
+                    let e = opcode::Fadvise::new(
+                        types::Fd(fd),
+                        len as libc::off_t,
+                        POSIX_FADV_WILLNEED,
+                    )
+                    .offset(off)
+                    .build()
+                    // Advisory ops live in their own user_data namespace so a
+                    // stray completion can never be mistaken for a read's.
+                    .user_data(Self::ADVISORY_TAG | j as u64);
                     // SAFETY: Fadvise entries carry no buffer.
                     match unsafe { self.push_counted(&e) } {
                         Ok(()) => pushed += 1,
@@ -1026,8 +1102,12 @@ mod uring {
                     // registered fd → fixed-file read (skips per-op fd lookup)
                     let fixed = self.registered.iter().position(|&f| f == req.fd);
                     let mut e = match fixed {
-                        Some(idx) => opcode::Read::new(types::Fixed(idx as u32), ptr, len32).offset(off).build(),
-                        None => opcode::Read::new(types::Fd(req.fd), ptr, len32).offset(off).build(),
+                        Some(idx) => opcode::Read::new(types::Fixed(idx as u32), ptr, len32)
+                            .offset(off)
+                            .build(),
+                        None => opcode::Read::new(types::Fd(req.fd), ptr, len32)
+                            .offset(off)
+                            .build(),
                     }
                     .user_data(j as u64);
                     if self.force_async {
@@ -1077,7 +1157,9 @@ mod uring {
                             Some(slot) => {
                                 *slot = Some(cqe.result() as i64);
                                 if let Some(t) = wave_start {
-                                    completed_us.push(t.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+                                    completed_us
+                                        .push(t.elapsed().as_micros().min(u128::from(u64::MAX))
+                                            as u64);
                                 }
                                 got += 1;
                                 progressed = true;
@@ -1120,7 +1202,9 @@ mod uring {
                 match r {
                     Some(v) => out.push(v),
                     None => {
-                        return Err(io::Error::other(format!("io_uring completion missing for request {j}")))
+                        return Err(io::Error::other(format!(
+                            "io_uring completion missing for request {j}"
+                        )))
                     }
                 }
             }
@@ -1161,8 +1245,12 @@ mod uring {
                     let off = req.offset;
                     let fixed = self.registered.iter().position(|&f| f == req.fd);
                     let mut e = match fixed {
-                        Some(idx) => opcode::Write::new(types::Fixed(idx as u32), ptr, len32).offset(off).build(),
-                        None => opcode::Write::new(types::Fd(req.fd), ptr, len32).offset(off).build(),
+                        Some(idx) => opcode::Write::new(types::Fixed(idx as u32), ptr, len32)
+                            .offset(off)
+                            .build(),
+                        None => opcode::Write::new(types::Fd(req.fd), ptr, len32)
+                            .offset(off)
+                            .build(),
                     }
                     .user_data(j as u64);
                     if self.force_async {
@@ -1184,7 +1272,10 @@ mod uring {
                     // buffer the caller is about to drop — drain before surfacing
                     // the error, exactly as the read path does.
                     if let Err(drain_err) = self.drain_pushed(pushed) {
-                        crate::note_advisory_err("io_uring drain after failed write submit", &drain_err);
+                        crate::note_advisory_err(
+                            "io_uring drain after failed write submit",
+                            &drain_err,
+                        );
                     }
                     return Err(err);
                 }
@@ -1248,7 +1339,12 @@ mod uring {
             let mut done = 0usize;
             while done < total {
                 let n = {
-                    let reqs = [WriteReq { fd, offset: off + done as u64, buf: &buf[done..], tag: 0 }];
+                    let reqs = [WriteReq {
+                        fd,
+                        offset: off + done as u64,
+                        buf: &buf[done..],
+                        tag: 0,
+                    }];
                     self.write_many(&reqs)?[0]
                 };
                 if n < 0 {
@@ -1284,7 +1380,12 @@ mod uring {
             self.fsync_inner(fd, types::FsyncFlags::DATASYNC, "fdatasync")
         }
 
-        fn fsync_inner(&mut self, fd: RawFd, flags: types::FsyncFlags, what: &str) -> io::Result<()> {
+        fn fsync_inner(
+            &mut self,
+            fd: RawFd,
+            flags: types::FsyncFlags,
+            what: &str,
+        ) -> io::Result<()> {
             if !self.owned_idle() {
                 return Err(Self::err_owned_busy(what));
             }
@@ -1317,7 +1418,9 @@ mod uring {
                     // An advisory completion can satisfy the wait in place of the
                     // sync; wait again rather than reporting a lost completion.
                     if !progressed {
-                        return Err(io::Error::other(format!("io_uring returned no completion for {what}")));
+                        return Err(io::Error::other(format!(
+                            "io_uring returned no completion for {what}"
+                        )));
                     }
                     self.submit_and_wait(1)?;
                 }
@@ -1350,7 +1453,12 @@ mod uring {
                 }
                 out.resize(base + CHUNK, 0);
                 let n = {
-                    let mut reqs = [ReadReq { fd, offset: off, buf: &mut out[base..], tag: 0 }];
+                    let mut reqs = [ReadReq {
+                        fd,
+                        offset: off,
+                        buf: &mut out[base..],
+                        tag: 0,
+                    }];
                     self.read_many(&mut reqs)?[0]
                 };
                 if n < 0 {
@@ -1487,7 +1595,10 @@ mod uring {
         /// `O_DIRECT`; the buffer/offset/length alignment is handled here. Each buffer
         /// is owned by its returned `Bytes` (it outlives the read into the weight), so
         /// this path allocates per region rather than using the reusable slab pool.
-        pub fn read_direct_aligned(&mut self, reqs: &[(RawFd, u64, usize)]) -> io::Result<Vec<Bytes>> {
+        pub fn read_direct_aligned(
+            &mut self,
+            reqs: &[(RawFd, u64, usize)],
+        ) -> io::Result<Vec<Bytes>> {
             // Every region's aligned window is submitted in ONE `read_many` call, so
             // the ring runs at the caller's batch depth (a 16-expert batch is 96
             // regions) instead of one region per `submit_and_wait`. The per-region
@@ -1518,11 +1629,21 @@ mod uring {
                 let head = (off - a_off) as usize;
                 let a_len = (align_up(off + want as u64, a) - a_off) as usize;
                 bufs.push(
-                    AlignedBuf::with_capacity(a_len).ok_or_else(|| io::Error::other("aligned alloc failed"))?,
+                    AlignedBuf::with_capacity(a_len)
+                        .ok_or_else(|| io::Error::other("aligned alloc failed"))?,
                 );
                 // `need` is what must land before the region is complete; the tail
                 // padding past it may legally EOF-short and is never read.
-                spans.push(Span { orig, fd, a_off, a_len, head, need: head + want, want, done: 0 });
+                spans.push(Span {
+                    orig,
+                    fd,
+                    a_off,
+                    a_len,
+                    head,
+                    need: head + want,
+                    want,
+                    done: 0,
+                });
             }
             // Re-submit only the regions still short. A positioned read may return
             // short, so this converges rather than assuming one pass suffices.
@@ -1547,7 +1668,9 @@ mod uring {
                 };
                 for (k, &i) in idx.iter().enumerate() {
                     let n = results.get(k).copied().ok_or_else(|| {
-                        io::Error::other("io_uring returned fewer results than submitted direct reads")
+                        io::Error::other(
+                            "io_uring returned fewer results than submitted direct reads",
+                        )
                     })?;
                     if n < 0 {
                         return Err(Self::errno_from_result(n));
@@ -1562,7 +1685,11 @@ mod uring {
                 }
             }
             for (s, buf) in spans.into_iter().zip(bufs) {
-                slots[s.orig] = Some(Bytes::Aligned { buf, head: s.head, len: s.want });
+                slots[s.orig] = Some(Bytes::Aligned {
+                    buf,
+                    head: s.head,
+                    len: s.want,
+                });
             }
             slots
                 .into_iter()
@@ -1623,16 +1750,23 @@ mod uring {
             let mut accepted: Vec<InFlight> = Vec::with_capacity(reqs.size_hint().0);
             for (idx, (r, direct)) in reqs.enumerate() {
                 if r.len == 0 {
-                    ready.push(RegionDone { idx, tag: r.tag, bytes: Bytes::Vec(Vec::new()) });
+                    ready.push(RegionDone {
+                        idx,
+                        tag: r.tag,
+                        bytes: Bytes::Vec(Vec::new()),
+                    });
                     continue;
                 }
-                let end = r.offset.checked_add(r.len as u64)
+                let end = r
+                    .offset
+                    .checked_add(r.len as u64)
                     .ok_or_else(|| io::Error::other("owned read range overflows"))?;
                 let inf = if direct {
                     let a = ALIGN as u64;
                     let a_off = align_down(r.offset, a);
                     let head = (r.offset - a_off) as usize;
-                    let a_end = end.checked_add((a - end % a) % a)
+                    let a_end = end
+                        .checked_add((a - end % a) % a)
                         .ok_or_else(|| io::Error::other("aligned owned read range overflows"))?;
                     let a_len = usize::try_from(a_end - a_off).map_err(io::Error::other)?;
                     let buf = AlignedBuf::with_capacity(a_len)
@@ -1693,8 +1827,12 @@ mod uring {
             // registered fd → fixed-file read (skips per-op fd lookup)
             let fixed = self.registered.iter().position(|&f| f == inf.fd);
             let mut e = match fixed {
-                Some(i) => opcode::Read::new(types::Fixed(i as u32), ptr, len32).offset(off).build(),
-                None => opcode::Read::new(types::Fd(inf.fd), ptr, len32).offset(off).build(),
+                Some(i) => opcode::Read::new(types::Fixed(i as u32), ptr, len32)
+                    .offset(off)
+                    .build(),
+                None => opcode::Read::new(types::Fd(inf.fd), ptr, len32)
+                    .offset(off)
+                    .build(),
             }
             .user_data(ud);
             if self.force_async {
@@ -1709,7 +1847,9 @@ mod uring {
         fn pump(&mut self) -> io::Result<bool> {
             let mut pushed_any = false;
             while self.pending.len() < self.cap {
-                let Some(mut inf) = self.queued.pop_front() else { break };
+                let Some(mut inf) = self.queued.pop_front() else {
+                    break;
+                };
                 let ud = Self::OWNED_TAG | self.next_ud;
                 let e = self.owned_sqe(&mut inf, ud);
                 // SAFETY: the landing buffer is owned by `inf`, which moves into
@@ -1735,7 +1875,9 @@ mod uring {
             }
             if self.queued.is_empty() {
                 while self.pending.len() + self.advisory_inflight < self.cap {
-                    let Some(e) = self.advisory.pop_front() else { break };
+                    let Some(e) = self.advisory.pop_front() else {
+                        break;
+                    };
                     // SAFETY: advisory entries (fadvise) carry no buffer.
                     match unsafe { self.push_counted(&e) } {
                         Ok(()) => {
@@ -1798,8 +1940,9 @@ mod uring {
                 let n = cqe.result() as i64;
                 let Some(mut inf) = self.pending.remove(&ud) else {
                     if first_err.is_none() {
-                        first_err =
-                            Some(io::Error::other(format!("io_uring completion for unknown owned request {ud}")));
+                        first_err = Some(io::Error::other(format!(
+                            "io_uring completion for unknown owned request {ud}"
+                        )));
                     }
                     continue;
                 };
@@ -1813,7 +1956,10 @@ mod uring {
                     if first_err.is_none() {
                         first_err = Some(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            format!("owned read hit EOF after {} of {} bytes", inf.done, inf.need),
+                            format!(
+                                "owned read hit EOF after {} of {} bytes",
+                                inf.done, inf.need
+                            ),
                         ));
                     }
                     continue;
@@ -1828,7 +1974,9 @@ mod uring {
                     }
                     out.push(inf.finish());
                     reaped += 1;
-                } else if matches!(inf.buf, LandingBuf::Aligned(_)) && !inf.done.is_multiple_of(ALIGN) {
+                } else if matches!(inf.buf, LandingBuf::Aligned(_))
+                    && !inf.done.is_multiple_of(ALIGN)
+                {
                     // O_DIRECT only returns an unaligned count at EOF; a
                     // continuation from an unaligned offset would EINVAL with no
                     // hint of the real cause (same rule as the wave lane).
@@ -2002,7 +2150,10 @@ pub struct Reactor;
 #[cfg(not(target_os = "linux"))]
 impl Reactor {
     fn unsupported<T>() -> std::io::Result<T> {
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "io_uring requires Linux"))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "io_uring requires Linux",
+        ))
     }
     pub fn new(_entries: u32) -> std::io::Result<Reactor> {
         Self::unsupported()
@@ -2060,7 +2211,13 @@ impl Reactor {
     pub fn fixed_buffer_capacity(&self) -> usize {
         0
     }
-    pub fn read_fixed(&mut self, _fd: RawFd, _off: u64, _buf_index: u16, _out: &mut [u8]) -> std::io::Result<()> {
+    pub fn read_fixed(
+        &mut self,
+        _fd: RawFd,
+        _off: u64,
+        _buf_index: u16,
+        _out: &mut [u8],
+    ) -> std::io::Result<()> {
         Self::unsupported()
     }
     pub fn read_fixed_many(&mut self, _reqs: &mut [ReadReq]) -> std::io::Result<Vec<i64>> {
@@ -2072,10 +2229,19 @@ impl Reactor {
     pub fn fadvise_dontneed(&mut self, _fd: RawFd, _off: u64, _len: usize) -> std::io::Result<()> {
         Self::unsupported()
     }
-    pub fn fadvise_willneed_many(&mut self, _regions: &[(RawFd, u64, usize)]) -> std::io::Result<()> {
+    pub fn fadvise_willneed_many(
+        &mut self,
+        _regions: &[(RawFd, u64, usize)],
+    ) -> std::io::Result<()> {
         Self::unsupported()
     }
-    pub fn read_exact_retry(&mut self, _fd: RawFd, _off: u64, _buf: &mut [u8], _max_retries: u32) -> std::io::Result<()> {
+    pub fn read_exact_retry(
+        &mut self,
+        _fd: RawFd,
+        _off: u64,
+        _buf: &mut [u8],
+        _max_retries: u32,
+    ) -> std::io::Result<()> {
         Self::unsupported()
     }
     pub fn take_sq_full(&mut self) -> u64 {
@@ -2085,7 +2251,10 @@ impl Reactor {
     pub fn read_direct_many(&mut self, _reqs: &mut [ReadReq]) -> std::io::Result<Vec<i64>> {
         Self::unsupported()
     }
-    pub fn read_direct_aligned(&mut self, _reqs: &[(RawFd, u64, usize)]) -> std::io::Result<Vec<crate::Bytes>> {
+    pub fn read_direct_aligned(
+        &mut self,
+        _reqs: &[(RawFd, u64, usize)],
+    ) -> std::io::Result<Vec<crate::Bytes>> {
         Self::unsupported()
     }
     pub fn submit_owned(&mut self, _reqs: Vec<OwnedReadReq>, _direct: bool) -> std::io::Result<()> {
@@ -2128,8 +2297,12 @@ mod mmap_read {
 
     impl Window {
         fn map(fd: RawFd, a_off: u64, map_len: usize) -> std::io::Result<Window> {
-            let offset = libc::off_t::try_from(a_off)
-                .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            let offset = libc::off_t::try_from(a_off).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("window offset: {e}"),
+                )
+            })?;
             let p = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
@@ -2159,7 +2332,12 @@ mod mmap_read {
 
     impl Drop for Window {
         fn drop(&mut self) {
-            let _ = unsafe { libc::munmap(self.addr, self.map_len) };
+            // A failed munmap leaks the mapping, which the process is about to
+            // tear down anyway — reported (COLI_DEBUG) rather than ignored.
+            let rc = unsafe { libc::munmap(self.addr, self.map_len) };
+            if rc != 0 {
+                crate::note_advisory_err("munmap", &std::io::Error::last_os_error());
+            }
         }
     }
 
@@ -2171,7 +2349,9 @@ mod mmap_read {
         if st.st_mode & libc::S_IFMT != libc::S_IFREG {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
-        u64::try_from(st.st_size).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+        u64::try_from(st.st_size).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("file size: {e}"))
+        })
     }
 
     pub(super) fn page_size() -> std::io::Result<usize> {
@@ -2179,7 +2359,12 @@ mod mmap_read {
         if p <= 0 {
             return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
         }
-        usize::try_from(p).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+        usize::try_from(p).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("mmap pointer: {e}"),
+            )
+        })
     }
 
     fn cached_page_size() -> std::io::Result<usize> {
@@ -2188,19 +2373,29 @@ mod mmap_read {
             return Ok(ps);
         }
         let ps = page_size()?;
-        let _ = CACHED.set(ps);
-        Ok(CACHED.get().copied().unwrap_or(ps))
+        match CACHED.set(ps) {
+            Ok(()) => Ok(ps),
+            // Another thread cached it first — same value, so serve it.
+            Err(cached) => Ok(cached),
+        }
     }
 
     pub(super) fn read_one(r: &mut ReadReq) -> std::io::Result<i64> {
         let invalid = || std::io::Error::from_raw_os_error(libc::EINVAL);
         let fsize = regular_len(r.fd)?;
-        let want = u64::try_from(r.buf.len()).map_err(|_| invalid())?;
+        let want = u64::try_from(r.buf.len()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("read length: {e}"),
+            )
+        })?;
         let end = r.offset.checked_add(want).ok_or_else(invalid)?;
         if end > fsize {
             return Err(invalid());
         }
-        let count = i64::try_from(want).map_err(|_| invalid())?;
+        let count = i64::try_from(want).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("read count: {e}"))
+        })?;
         if want == 0 {
             return Ok(0);
         }
@@ -2258,7 +2453,10 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
             // this runs a handful of times at load, and "why is this host on
             // pread?" should be answerable from the log.
             Err(e) => {
-                crate::note_advisory_err("io_uring unavailable for whole-file read (using pread)", &e);
+                crate::note_advisory_err(
+                    "io_uring unavailable for whole-file read (using pread)",
+                    &e,
+                );
                 std::os::unix::fs::FileExt::read_exact_at(&f, &mut buf, 0)?
             }
         }
@@ -2289,7 +2487,10 @@ pub fn write_open_file(f: &std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
             reactor.fsync(f.as_raw_fd())?;
         }
         Err(e) => {
-            crate::note_advisory_err("io_uring unavailable for whole-file write (using pwrite)", &e);
+            crate::note_advisory_err(
+                "io_uring unavailable for whole-file write (using pwrite)",
+                &e,
+            );
             if !bytes.is_empty() {
                 std::os::unix::fs::FileExt::write_all_at(f, bytes, 0)?;
             }
@@ -2315,13 +2516,20 @@ pub fn read_region(path: &std::path::Path, offset: u64, max: usize) -> std::io::
     let got = match Reactor::new(1) {
         Ok(mut reactor) => {
             let n = {
-                let mut reqs = [ReadReq { fd: f.as_raw_fd(), offset, buf: &mut buf, tag: 0 }];
+                let mut reqs = [ReadReq {
+                    fd: f.as_raw_fd(),
+                    offset,
+                    buf: &mut buf,
+                    tag: 0,
+                }];
                 reactor.read_many(&mut reqs)?[0]
             };
             if n < 0 {
                 return Err(match n.checked_neg().and_then(|e| i32::try_from(e).ok()) {
                     Some(e) => std::io::Error::from_raw_os_error(e),
-                    None => std::io::Error::other(format!("io_uring returned an unrepresentable result code {n}")),
+                    None => std::io::Error::other(format!(
+                        "io_uring returned an unrepresentable result code {n}"
+                    )),
                 });
             }
             n as usize
@@ -2373,13 +2581,17 @@ mod tests {
     ) -> std::io::Result<(std::fs::File, std::path::PathBuf, Vec<u8>)> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("peregrine_io_{}_{}_{}", std::process::id(), n, id));
+        let path =
+            std::env::temp_dir().join(format!("peregrine_io_{}_{}_{}", std::process::id(), n, id));
         let mut data = Vec::new();
         while data.len() < n {
             data.extend_from_slice(pattern);
         }
         data.truncate(n);
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
         f.write_all(&data)?;
         f.sync_all()?;
         let rf = std::fs::File::open(&path)?;
@@ -2395,9 +2607,24 @@ mod tests {
         let mut b1 = [0u8; 16];
         let mut b2 = [0u8; 8];
         let mut reqs = vec![
-            ReadReq { fd, offset: 0, buf: &mut b0, tag: 0 },
-            ReadReq { fd, offset: 100, buf: &mut b1, tag: 1 },
-            ReadReq { fd, offset: 500, buf: &mut b2, tag: 2 },
+            ReadReq {
+                fd,
+                offset: 0,
+                buf: &mut b0,
+                tag: 0,
+            },
+            ReadReq {
+                fd,
+                offset: 100,
+                buf: &mut b1,
+                tag: 1,
+            },
+            ReadReq {
+                fd,
+                offset: 500,
+                buf: &mut b2,
+                tag: 2,
+            },
         ];
         let res = pread_many(&mut reqs);
         assert_eq!(res, vec![10, 16, 8]);
@@ -2427,23 +2654,43 @@ mod tests {
                 let mut wr: Vec<ReadReq> = want
                     .iter_mut()
                     .enumerate()
-                    .map(|(k, b)| ReadReq { fd, offset: off(k), buf: b.as_mut_slice(), tag: k as u64 })
+                    .map(|(k, b)| ReadReq {
+                        fd,
+                        offset: off(k),
+                        buf: b.as_mut_slice(),
+                        tag: k as u64,
+                    })
                     .collect();
                 let rs = pread_many(&mut wr);
 
                 let mut gr: Vec<ReadReq> = got
                     .iter_mut()
                     .enumerate()
-                    .map(|(k, b)| ReadReq { fd, offset: off(k), buf: b.as_mut_slice(), tag: k as u64 })
+                    .map(|(k, b)| ReadReq {
+                        fd,
+                        offset: off(k),
+                        buf: b.as_mut_slice(),
+                        tag: k as u64,
+                    })
                     .collect();
                 let rt = pread_many_threaded(&mut gr, threads);
 
-                assert_eq!(rs, rt, "n={n_reqs} t={threads}: byte counts must match the serial reader");
-                assert_eq!(want, got, "n={n_reqs} t={threads}: contents must match the serial reader");
+                assert_eq!(
+                    rs, rt,
+                    "n={n_reqs} t={threads}: byte counts must match the serial reader"
+                );
+                assert_eq!(
+                    want, got,
+                    "n={n_reqs} t={threads}: contents must match the serial reader"
+                );
                 // …and match the file, so a shared bug in both readers still fails.
                 for (k, b) in got.iter().enumerate() {
                     let s = off(k) as usize;
-                    assert_eq!(&b[..], &data[s..s + b.len()], "n={n_reqs} t={threads} req {k}");
+                    assert_eq!(
+                        &b[..],
+                        &data[s..s + b.len()],
+                        "n={n_reqs} t={threads} req {k}"
+                    );
                 }
             }
         }
@@ -2476,7 +2723,12 @@ mod tests {
         let mut reqs: Vec<ReadReq> = bufs
             .iter_mut()
             .enumerate()
-            .map(|(k, b)| ReadReq { fd, offset: offs[k], buf: b.as_mut_slice(), tag: k as u64 })
+            .map(|(k, b)| ReadReq {
+                fd,
+                offset: offs[k],
+                buf: b.as_mut_slice(),
+                tag: k as u64,
+            })
             .collect();
         let res = reactor.read_many(&mut reqs)?;
 
@@ -2484,7 +2736,11 @@ mod tests {
             let len = 64 + k;
             assert_eq!(res[k], len as i64, "read {k} short");
             let off = offs[k] as usize;
-            assert_eq!(&bufs[k][..], &data[off..off + len], "read {k} data mismatch");
+            assert_eq!(
+                &bufs[k][..],
+                &data[off..off + len],
+                "read {k} data mismatch"
+            );
         }
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2514,8 +2770,18 @@ mod tests {
         let mut b0 = vec![0u8; 32];
         let mut b1 = vec![0u8; 40];
         let mut reqs = vec![
-            ReadReq { fd, offset: 10, buf: &mut b0, tag: 0 },
-            ReadReq { fd, offset: 100, buf: &mut b1, tag: 1 },
+            ReadReq {
+                fd,
+                offset: 10,
+                buf: &mut b0,
+                tag: 0,
+            },
+            ReadReq {
+                fd,
+                offset: 100,
+                buf: &mut b1,
+                tag: 1,
+            },
         ];
         let res = reactor.read_many(&mut reqs)?;
         assert_eq!(res, vec![32, 40]);
@@ -2546,7 +2812,10 @@ mod tests {
             }
         };
         // 3 buffers, 7 requests → 3 waves, the last one partial.
-        if reactor.register_read_buffers(vec![vec![0u8; 512]; 3]).is_err() {
+        if reactor
+            .register_read_buffers(vec![vec![0u8; 512]; 3])
+            .is_err()
+        {
             std::fs::remove_file(&path)?; // kernel without buffer registration → skip
             return Ok(());
         }
@@ -2557,21 +2826,38 @@ mod tests {
             let mut reqs: Vec<ReadReq> = bufs
                 .iter_mut()
                 .enumerate()
-                .map(|(k, b)| ReadReq { fd, offset: off(k), buf: b.as_mut_slice(), tag: k as u64 })
+                .map(|(k, b)| ReadReq {
+                    fd,
+                    offset: off(k),
+                    buf: b.as_mut_slice(),
+                    tag: k as u64,
+                })
                 .collect();
             reactor.read_fixed_many(&mut reqs)?
         };
         for (k, b) in bufs.iter().enumerate() {
             assert_eq!(counts[k], b.len() as i64, "request {k} must read fully");
             let s = off(k) as usize;
-            assert_eq!(&b[..], &data[s..s + b.len()], "request {k} bytes must match the file");
+            assert_eq!(
+                &b[..],
+                &data[s..s + b.len()],
+                "request {k} bytes must match the file"
+            );
         }
 
         // A request larger than the registered buffer is refused, not silently
         // truncated — a short read here would be indistinguishable from EOF.
         let mut big = vec![0u8; 513];
-        let mut one = vec![ReadReq { fd, offset: 0, buf: big.as_mut_slice(), tag: 0 }];
-        assert!(reactor.read_fixed_many(&mut one).is_err(), "oversized request must be refused");
+        let mut one = vec![ReadReq {
+            fd,
+            offset: 0,
+            buf: big.as_mut_slice(),
+            tag: 0,
+        }];
+        assert!(
+            reactor.read_fixed_many(&mut one).is_err(),
+            "oversized request must be refused"
+        );
 
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2648,7 +2934,11 @@ mod tests {
         use std::os::unix::io::AsRawFd;
         let (f, path, data) = temp_file_with(b"O_DIRECT-alignment-payload!", 40000)?;
         drop(f); // buffered fd not needed — reads go through the O_DIRECT fd below
-        let df = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&path) {
+        let df = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
             Ok(df) => df,
             Err(e) => {
                 eprintln!("skipping: filesystem rejects O_DIRECT open: {e}");
@@ -2671,10 +2961,21 @@ mod tests {
         };
         reactor.configure_slab(4096 * 12, 2);
         // (offset, len): unaligned head, block-spanning, exact block, big span, EOF tail
-        let cases = [(100u64, 7usize), (4090, 20), (0, 4096), (8191, 4098), (39997, 3)];
+        let cases = [
+            (100u64, 7usize),
+            (4090, 20),
+            (0, 4096),
+            (8191, 4098),
+            (39997, 3),
+        ];
         for &(off, len) in &cases {
             let mut got = vec![0u8; len];
-            let mut reqs = [ReadReq { fd: dfd, offset: off, buf: &mut got, tag: 0 }];
+            let mut reqs = [ReadReq {
+                fd: dfd,
+                offset: off,
+                buf: &mut got,
+                tag: 0,
+            }];
             match reactor.read_direct_many(&mut reqs) {
                 Ok(res) => assert_eq!(res[0], len as i64, "off={off} len={len}"),
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
@@ -2684,7 +2985,11 @@ mod tests {
                 Err(e) => return Err(e),
             }
             let o = off as usize;
-            assert_eq!(&got[..], &data[o..o + len], "direct off={off} len={len} bytes mismatch");
+            assert_eq!(
+                &got[..],
+                &data[o..o + len],
+                "direct off={off} len={len} bytes mismatch"
+            );
         }
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2703,7 +3008,11 @@ mod tests {
         // unique size ⇒ unique temp path (avoids colliding with other tests).
         let (f, path, data) = temp_file_with(b"zero-copy-aligned-DMA-payload!", 41000)?;
         drop(f); // buffered fd not needed — reads go through the O_DIRECT fd below
-        let df = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&path) {
+        let df = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
             Ok(df) => df,
             Err(e) => {
                 eprintln!("skipping: filesystem rejects O_DIRECT open: {e}");
@@ -2725,7 +3034,13 @@ mod tests {
             }
         };
         // (offset, len): unaligned head, block-spanning, exact block, big span, EOF tail
-        let cases = [(100u64, 7usize), (4090, 20), (0, 4096), (8191, 4098), (40997, 3)];
+        let cases = [
+            (100u64, 7usize),
+            (4090, 20),
+            (0, 4096),
+            (8191, 4098),
+            (40997, 3),
+        ];
         let reqs: Vec<_> = cases.iter().map(|&(off, len)| (dfd, off, len)).collect();
         let got = match reactor.read_direct_aligned(&reqs) {
             Ok(g) => g,
@@ -2738,7 +3053,11 @@ mod tests {
         for (k, &(off, len)) in cases.iter().enumerate() {
             assert_eq!(got[k].len(), len, "region {k} wrong len");
             let o = off as usize;
-            assert_eq!(&got[k][..], &data[o..o + len], "aligned off={off} len={len} bytes mismatch");
+            assert_eq!(
+                &got[k][..],
+                &data[o..o + len],
+                "aligned off={off} len={len} bytes mismatch"
+            );
         }
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2756,7 +3075,11 @@ mod tests {
         use std::os::unix::io::AsRawFd;
         let (f, path, data) = temp_file_with(b"batched-direct-submission-oracle", 43000)?;
         drop(f);
-        let df = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&path) {
+        let df = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
             Ok(df) => df,
             Err(e) => {
                 eprintln!("skipping: filesystem rejects O_DIRECT open: {e}");
@@ -2778,8 +3101,9 @@ mod tests {
                 return Ok(());
             }
         };
-        let cases: Vec<(RawFd, u64, usize)> =
-            (0..40u64).map(|i| (dfd, i * 1013 + 7, 100 + (i as usize % 37))).collect();
+        let cases: Vec<(RawFd, u64, usize)> = (0..40u64)
+            .map(|i| (dfd, i * 1013 + 7, 100 + (i as usize % 37)))
+            .collect();
         let batched = match reactor.read_direct_aligned(&cases) {
             Ok(g) => g,
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
@@ -2788,12 +3112,24 @@ mod tests {
             }
             Err(e) => return Err(e),
         };
-        assert_eq!(batched.len(), cases.len(), "one result per region, in order");
+        assert_eq!(
+            batched.len(),
+            cases.len(),
+            "one result per region, in order"
+        );
         for (k, &(_, off, len)) in cases.iter().enumerate() {
             let serial = reactor.read_direct_aligned(&[(dfd, off, len)])?;
             let o = off as usize;
-            assert_eq!(&batched[k][..], &data[o..o + len], "batched region {k} bytes mismatch");
-            assert_eq!(&batched[k][..], &serial[0][..], "batched region {k} differs from serial read");
+            assert_eq!(
+                &batched[k][..],
+                &data[o..o + len],
+                "batched region {k} bytes mismatch"
+            );
+            assert_eq!(
+                &batched[k][..],
+                &serial[0][..],
+                "batched region {k} differs from serial read"
+            );
         }
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2814,7 +3150,12 @@ mod tests {
         let reqs: Vec<OwnedReadReq> = cases
             .iter()
             .enumerate()
-            .map(|(k, &(off, len))| OwnedReadReq { fd, offset: off, len, tag: k as u64 * 7 })
+            .map(|(k, &(off, len))| OwnedReadReq {
+                fd,
+                offset: off,
+                len,
+                tag: k as u64 * 7,
+            })
             .collect();
         reactor.submit_owned(reqs, false)?;
         // Reap incrementally (the production shape), then quiesce the tail.
@@ -2823,7 +3164,11 @@ mod tests {
             reactor.reap_some(&mut done)?;
         }
         reactor.quiesce_owned(&mut done)?;
-        assert_eq!(done.len(), cases.len(), "every region delivered exactly once");
+        assert_eq!(
+            done.len(),
+            cases.len(),
+            "every region delivered exactly once"
+        );
         done.sort_by_key(|d| d.idx);
         for (k, d) in done.iter().enumerate() {
             assert_eq!(d.idx, k, "regions keyed by submission index");
@@ -2853,8 +3198,14 @@ mod tests {
                 return Ok(());
             }
         };
-        let cases: Vec<(u64, usize)> =
-            vec![(0, 10), (100, 0), (999, 1), (4096, 4096), (12345, 678), (50011, 10)];
+        let cases: Vec<(u64, usize)> = vec![
+            (0, 10),
+            (100, 0),
+            (999, 1),
+            (4096, 4096),
+            (12345, 678),
+            (50011, 10),
+        ];
         owned_roundtrip_asserts(&mut reactor, fd, &cases, &data)?;
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2877,8 +3228,9 @@ mod tests {
                 return Ok(());
             }
         };
-        let cases: Vec<(u64, usize)> =
-            (0..48u64).map(|i| ((i * 1327) % 60000, 17 + (i as usize % 900))).collect();
+        let cases: Vec<(u64, usize)> = (0..48u64)
+            .map(|i| ((i * 1327) % 60000, 17 + (i as usize % 900)))
+            .collect();
         owned_roundtrip_asserts(&mut reactor, fd, &cases, &data)?;
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2900,8 +3252,9 @@ mod tests {
                 return Ok(());
             }
         };
-        let cases: Vec<(u64, usize)> =
-            (0..64u64).map(|i| ((i * 499) % 32000, 13 + (i as usize % 400))).collect();
+        let cases: Vec<(u64, usize)> = (0..64u64)
+            .map(|i| ((i * 499) % 32000, 13 + (i as usize % 400)))
+            .collect();
         owned_roundtrip_asserts(&mut reactor, fd, &cases, &data)?;
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2925,8 +3278,18 @@ mod tests {
             }
         };
         let reqs = vec![
-            OwnedReadReq { fd, offset: 0, len: 100, tag: 0 },
-            OwnedReadReq { fd, offset: 4900, len: 500, tag: 1 }, // ends 397 bytes past EOF
+            OwnedReadReq {
+                fd,
+                offset: 0,
+                len: 100,
+                tag: 0,
+            },
+            OwnedReadReq {
+                fd,
+                offset: 4900,
+                len: 500,
+                tag: 1,
+            }, // ends 397 bytes past EOF
         ];
         reactor.submit_owned(reqs, false)?;
         let mut done: Vec<RegionDone> = Vec::new();
@@ -2946,8 +3309,17 @@ mod tests {
             }
         }
         assert!(saw_err, "a region past EOF must error");
-        assert_eq!(reactor.pending_owned(), 0, "the error drain leaves the lane empty");
-        let reqs = vec![OwnedReadReq { fd, offset: 10, len: 64, tag: 9 }];
+        assert_eq!(
+            reactor.pending_owned(),
+            0,
+            "the error drain leaves the lane empty"
+        );
+        let reqs = vec![OwnedReadReq {
+            fd,
+            offset: 10,
+            len: 64,
+            tag: 9,
+        }];
         reactor.submit_owned(reqs, false)?;
         let mut done2: Vec<RegionDone> = Vec::new();
         reactor.quiesce_owned(&mut done2)?;
@@ -2968,7 +3340,11 @@ mod tests {
         use std::os::unix::io::AsRawFd;
         let (f, path, data) = temp_file_with(b"owned-direct-DMA-payload", 41999)?;
         drop(f); // buffered fd not needed — reads go through the O_DIRECT fd below
-        let df = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(&path) {
+        let df = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
             Ok(df) => df,
             Err(e) => {
                 eprintln!("skipping: filesystem rejects O_DIRECT open: {e}");
@@ -2989,11 +3365,22 @@ mod tests {
                 return Ok(());
             }
         };
-        let cases = [(100u64, 7usize), (4090, 20), (0, 4096), (8191, 4098), (41996, 3)];
+        let cases = [
+            (100u64, 7usize),
+            (4090, 20),
+            (0, 4096),
+            (8191, 4098),
+            (41996, 3),
+        ];
         let reqs: Vec<OwnedReadReq> = cases
             .iter()
             .enumerate()
-            .map(|(k, &(off, len))| OwnedReadReq { fd: dfd, offset: off, len, tag: k as u64 })
+            .map(|(k, &(off, len))| OwnedReadReq {
+                fd: dfd,
+                offset: off,
+                len,
+                tag: k as u64,
+            })
             .collect();
         reactor.submit_owned(reqs, true)?;
         let mut done: Vec<RegionDone> = Vec::new();
@@ -3011,7 +3398,11 @@ mod tests {
             let (off, len) = cases[k];
             let o = off as usize;
             assert_eq!(d.bytes.len(), len, "direct region {k} wrong length");
-            assert_eq!(&d.bytes[..], &data[o..o + len], "direct region {k} bytes mismatch");
+            assert_eq!(
+                &d.bytes[..],
+                &data[o..o + len],
+                "direct region {k} bytes mismatch"
+            );
         }
         std::fs::remove_file(&path)?;
         Ok(())
@@ -3036,12 +3427,18 @@ mod tests {
         };
         // hints queued while idle flush immediately (and harmlessly)
         reactor.queue_willneed(&[(fd, 0, 8192)]);
-        let cases: Vec<(u64, usize)> =
-            (0..24u64).map(|i| ((i * 997) % 26000, 33 + (i as usize % 250))).collect();
+        let cases: Vec<(u64, usize)> = (0..24u64)
+            .map(|i| ((i * 997) % 26000, 33 + (i as usize % 250)))
+            .collect();
         let reqs: Vec<OwnedReadReq> = cases
             .iter()
             .enumerate()
-            .map(|(k, &(off, len))| OwnedReadReq { fd, offset: off, len, tag: k as u64 })
+            .map(|(k, &(off, len))| OwnedReadReq {
+                fd,
+                offset: off,
+                len,
+                tag: k as u64,
+            })
             .collect();
         reactor.submit_owned(reqs, false)?;
         // more hints while reads are in flight: they wait behind reads and must
@@ -3049,7 +3446,12 @@ mod tests {
         reactor.queue_willneed(&[(fd, 8192, 8192), (fd, 16384, 8192)]);
         // the wave lane must refuse to interleave
         let mut probe = [0u8; 8];
-        let mut wave = [ReadReq { fd, offset: 0, buf: &mut probe, tag: 0 }];
+        let mut wave = [ReadReq {
+            fd,
+            offset: 0,
+            buf: &mut probe,
+            tag: 0,
+        }];
         assert!(
             reactor.read_many(&mut wave).is_err(),
             "wave read must refuse while owned reads are in flight"
@@ -3068,7 +3470,12 @@ mod tests {
         let mut done2: Vec<RegionDone> = Vec::new();
         reactor.quiesce_owned(&mut done2)?;
         let mut after = vec![0u8; 40];
-        let mut wave2 = [ReadReq { fd, offset: 5, buf: &mut after, tag: 0 }];
+        let mut wave2 = [ReadReq {
+            fd,
+            offset: 5,
+            buf: &mut after,
+            tag: 0,
+        }];
         let res = reactor.read_many(&mut wave2)?;
         assert_eq!(res, vec![40], "wave lane usable after quiesce");
         assert_eq!(&after[..], &data[5..45]);
@@ -3087,7 +3494,15 @@ mod tests {
         use std::os::unix::io::AsRawFd;
         let (f, path, data) = temp_file_with(b"sqpoll-vs-plain-payload", 29009)?;
         let fd = f.as_raw_fd();
-        let mut sq = match Reactor::new_with(8, RingOpts { sqpoll: Some(SqpollOpts { idle_ms: 100, cpu: None }) }) {
+        let mut sq = match Reactor::new_with(
+            8,
+            RingOpts {
+                sqpoll: Some(SqpollOpts {
+                    idle_ms: 100,
+                    cpu: None,
+                }),
+            },
+        ) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("skipping: io_uring unavailable: {e}");
@@ -3104,16 +3519,27 @@ mod tests {
         let mut b0 = vec![0u8; 100];
         let mut b1 = vec![0u8; 999];
         let mut reqs = vec![
-            ReadReq { fd, offset: 11, buf: &mut b0, tag: 0 },
-            ReadReq { fd, offset: 20000, buf: &mut b1, tag: 1 },
+            ReadReq {
+                fd,
+                offset: 11,
+                buf: &mut b0,
+                tag: 0,
+            },
+            ReadReq {
+                fd,
+                offset: 20000,
+                buf: &mut b1,
+                tag: 1,
+            },
         ];
         let res = sq.read_many(&mut reqs)?;
         assert_eq!(res, vec![100, 999]);
         assert_eq!(&b0[..], &data[11..111]);
         assert_eq!(&b1[..], &data[20000..20999]);
         // owned lane
-        let cases: Vec<(u64, usize)> =
-            (0..20u64).map(|i| ((i * 1409) % 28000, 21 + (i as usize % 300))).collect();
+        let cases: Vec<(u64, usize)> = (0..20u64)
+            .map(|i| ((i * 1409) % 28000, 21 + (i as usize % 300)))
+            .collect();
         owned_roundtrip_asserts(&mut sq, fd, &cases, &data)?;
         std::fs::remove_file(&path)?;
         Ok(())
@@ -3161,7 +3587,9 @@ mod tests {
 
         // 20 writes at scattered, non-overlapping offsets, > ring depth 8 so the
         // chunking loop is exercised.
-        let payloads: Vec<Vec<u8>> = (0..20usize).map(|k| vec![(k as u8).wrapping_mul(37); 64 + k]).collect();
+        let payloads: Vec<Vec<u8>> = (0..20usize)
+            .map(|k| vec![(k as u8).wrapping_mul(37); 64 + k])
+            .collect();
         let offs: Vec<u64> = (0..20u64).map(|k| k * 4096).collect();
 
         let mut reactor = match Reactor::new(8) {
@@ -3177,7 +3605,12 @@ mod tests {
             payloads
                 .iter()
                 .enumerate()
-                .map(|(k, b)| WriteReq { fd, offset: offs[k], buf: b.as_slice(), tag: k as u64 })
+                .map(|(k, b)| WriteReq {
+                    fd,
+                    offset: offs[k],
+                    buf: b.as_slice(),
+                    tag: k as u64,
+                })
                 .collect()
         };
         let res_ring = reactor.write_many(&mk(ring_f.as_raw_fd()))?;
@@ -3189,7 +3622,11 @@ mod tests {
         }
         ring_f.sync_all()?;
         pw_f.sync_all()?;
-        assert_eq!(std::fs::read(&p_ring)?, std::fs::read(&p_pw)?, "ring and pwrite must produce the same file");
+        assert_eq!(
+            std::fs::read(&p_ring)?,
+            std::fs::read(&p_pw)?,
+            "ring and pwrite must produce the same file"
+        );
         std::fs::remove_file(&p_ring)?;
         std::fs::remove_file(&p_pw)?;
         Ok(())
@@ -3220,7 +3657,11 @@ mod tests {
             reactor.write_all(f.as_raw_fd(), 0, &data)?;
             reactor.fsync(f.as_raw_fd())?;
         }
-        assert_eq!(std::fs::read(&path)?, data, "write_all must land every byte");
+        assert_eq!(
+            std::fs::read(&path)?,
+            data,
+            "write_all must land every byte"
+        );
 
         let rf = std::fs::File::open(&path)?;
         let mut back = vec![0u8; data.len()];
@@ -3237,12 +3678,20 @@ mod tests {
         // `std::fs::write` would have.
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        for (n, payload) in [(0usize, Vec::new()), (1, vec![7u8]), (2, vec![0xABu8; 100_000])] {
+        for (n, payload) in [
+            (0usize, Vec::new()),
+            (1, vec![7u8]),
+            (2, vec![0xABu8; 100_000]),
+        ] {
             let a = dir.join(format!("peregrine_wf_a_{pid}_{n}"));
             let b = dir.join(format!("peregrine_wf_b_{pid}_{n}"));
             write_file(&a, &payload)?;
             std::fs::write(&b, &payload)?;
-            assert_eq!(std::fs::read(&a)?, std::fs::read(&b)?, "case {n}: write_file must match std::fs::write");
+            assert_eq!(
+                std::fs::read(&a)?,
+                std::fs::read(&b)?,
+                "case {n}: write_file must match std::fs::write"
+            );
             assert_eq!(std::fs::read(&a)?, payload, "case {n}: contents");
             std::fs::remove_file(&a)?;
             std::fs::remove_file(&b)?;
@@ -3282,13 +3731,19 @@ mod tests {
         // The kernel regenerates these between the two reads, so the field
         // *count* is the stable comparison, not the byte string.
         let got = String::from_utf8_lossy(&got).into_owned();
-        assert!(!got.is_empty(), "read_file_seq returned nothing for /proc/self/statm");
+        assert!(
+            !got.is_empty(),
+            "read_file_seq returned nothing for /proc/self/statm"
+        );
         assert_eq!(
             got.split_whitespace().count(),
             want.split_whitespace().count(),
             "read_file_seq: {got:?} vs read_to_string {want:?}"
         );
-        assert!(got.split_whitespace().all(|f| f.parse::<u64>().is_ok()), "statm fields must parse: {got:?}");
+        assert!(
+            got.split_whitespace().all(|f| f.parse::<u64>().is_ok()),
+            "statm fields must parse: {got:?}"
+        );
         Ok(())
     }
 
@@ -3317,9 +3772,16 @@ mod tests {
         let (f, path, data) = temp_file_with(b"mmap-oracle-payload", n)?;
         let fd = f.as_raw_fd();
         let cases = [
-            (0, 17), (1, ps - 1), ((ps - 6) as u64, 30),
-            ((2 * ps - 3) as u64, 33), (0, n), ((n - 1) as u64, 1),
-            (0, 0), (1, 0), (n as u64, 0), ((n - 13) as u64, 13),
+            (0, 17),
+            (1, ps - 1),
+            ((ps - 6) as u64, 30),
+            ((2 * ps - 3) as u64, 33),
+            (0, n),
+            ((n - 1) as u64, 1),
+            (0, 0),
+            (1, 0),
+            (n as u64, 0),
+            ((n - 13) as u64, 13),
         ];
         let mut want: Vec<Vec<u8>> = cases.iter().map(|&(_, l)| vec![0u8; l]).collect();
         let mut got: Vec<Vec<u8>> = cases.iter().map(|&(_, l)| vec![0u8; l]).collect();
@@ -3328,7 +3790,12 @@ mod tests {
                 .iter()
                 .zip(want.iter_mut())
                 .enumerate()
-                .map(|(k, (&(off, _), b))| ReadReq { fd, offset: off, buf: b.as_mut_slice(), tag: k as u64 })
+                .map(|(k, (&(off, _), b))| ReadReq {
+                    fd,
+                    offset: off,
+                    buf: b.as_mut_slice(),
+                    tag: k as u64,
+                })
                 .collect();
             mmap_many(&mut reqs)
         };
@@ -3337,7 +3804,12 @@ mod tests {
                 .iter()
                 .zip(got.iter_mut())
                 .enumerate()
-                .map(|(k, (&(off, _), b))| ReadReq { fd, offset: off, buf: b.as_mut_slice(), tag: k as u64 })
+                .map(|(k, (&(off, _), b))| ReadReq {
+                    fd,
+                    offset: off,
+                    buf: b.as_mut_slice(),
+                    tag: k as u64,
+                })
                 .collect();
             pread_many(&mut reqs)
         };
@@ -3346,16 +3818,44 @@ mod tests {
         for (k, &(off, len)) in cases.iter().enumerate() {
             assert_eq!(rw[k], len as i64, "request {k} must read fully");
             let o = off as usize;
-            assert_eq!(&want[k][..], &data[o..o + len], "request {k} bytes must match the file");
+            assert_eq!(
+                &want[k][..],
+                &data[o..o + len],
+                "request {k} bytes must match the file"
+            );
         }
         let mut empty: Vec<u8> = Vec::new();
-        let mut empty_reqs = [ReadReq { fd, offset: 0, buf: &mut empty, tag: 0 }];
-        assert_eq!(mmap_many(&mut empty_reqs)[0], 0, "zero-length read returns 0");
-        let mut past_eof = [ReadReq { fd, offset: n as u64, buf: &mut [0u8; 4][..], tag: 0 }];
+        let mut empty_reqs = [ReadReq {
+            fd,
+            offset: 0,
+            buf: &mut empty,
+            tag: 0,
+        }];
+        assert_eq!(
+            mmap_many(&mut empty_reqs)[0],
+            0,
+            "zero-length read returns 0"
+        );
+        let mut past_eof = [ReadReq {
+            fd,
+            offset: n as u64,
+            buf: &mut [0u8; 4][..],
+            tag: 0,
+        }];
         assert_eq!(mmap_many(&mut past_eof), vec![-(libc::EINVAL as i64)]);
-        let mut empty_past_eof = [ReadReq { fd, offset: n as u64 + 1, buf: &mut [], tag: 0 }];
+        let mut empty_past_eof = [ReadReq {
+            fd,
+            offset: n as u64 + 1,
+            buf: &mut [],
+            tag: 0,
+        }];
         assert_eq!(mmap_many(&mut empty_past_eof), vec![-(libc::EINVAL as i64)]);
-        let mut straddle = [ReadReq { fd, offset: (n - 2) as u64, buf: &mut [0u8; 8][..], tag: 0 }];
+        let mut straddle = [ReadReq {
+            fd,
+            offset: (n - 2) as u64,
+            buf: &mut [0u8; 8][..],
+            tag: 0,
+        }];
         assert_eq!(
             mmap_many(&mut straddle)[0],
             -(libc::EINVAL as i64),
@@ -3372,14 +3872,24 @@ mod tests {
         let (r, w) = std::os::unix::net::UnixStream::pair()?;
         let fd = r.as_raw_fd();
         let mut buf = [0u8; 4];
-        let mut reqs = [ReadReq { fd, offset: 0, buf: &mut buf, tag: 0 }];
+        let mut reqs = [ReadReq {
+            fd,
+            offset: 0,
+            buf: &mut buf,
+            tag: 0,
+        }];
         assert_eq!(
             mmap_many(&mut reqs)[0],
             -(libc::EINVAL as i64),
             "mmap of a socket must be refused"
         );
         drop(w);
-        let mut bad = [ReadReq { fd: -1, offset: 0, buf: &mut buf, tag: 0 }];
+        let mut bad = [ReadReq {
+            fd: -1,
+            offset: 0,
+            buf: &mut buf,
+            tag: 0,
+        }];
         assert_eq!(
             mmap_many(&mut bad)[0],
             -(libc::EBADF as i64),
@@ -3397,11 +3907,29 @@ mod tests {
         let mut bad = [0u8; 4];
         let mut good = [0u8; 4];
         let mut reqs = [
-            ReadReq { fd: write_only.as_raw_fd(), offset: 0, buf: &mut bad, tag: 0 },
-            ReadReq { fd: f.as_raw_fd(), offset: 1, buf: &mut good, tag: 1 },
-            ReadReq { fd: -1, offset: 0, buf: &mut [], tag: 2 },
+            ReadReq {
+                fd: write_only.as_raw_fd(),
+                offset: 0,
+                buf: &mut bad,
+                tag: 0,
+            },
+            ReadReq {
+                fd: f.as_raw_fd(),
+                offset: 1,
+                buf: &mut good,
+                tag: 1,
+            },
+            ReadReq {
+                fd: -1,
+                offset: 0,
+                buf: &mut [],
+                tag: 2,
+            },
         ];
-        assert_eq!(mmap_many(&mut reqs), vec![-(libc::EACCES as i64), 4, -(libc::EBADF as i64)]);
+        assert_eq!(
+            mmap_many(&mut reqs),
+            vec![-(libc::EACCES as i64), 4, -(libc::EBADF as i64)]
+        );
         assert_eq!(&good, &data[1..5]);
         assert_eq!(bad, [0; 4]);
         assert!(mmap_many(&mut []).is_empty());
@@ -3417,7 +3945,12 @@ mod tests {
             let (f, path, data) = temp_file_with(b"multi-file-parity-", n)?;
             let fd = f.as_raw_fd();
             let mut buf = vec![0u8; 128];
-            let mut reqs = vec![ReadReq { fd, offset: (n / 3) as u64, buf: &mut buf, tag: 0 }];
+            let mut reqs = vec![ReadReq {
+                fd,
+                offset: (n / 3) as u64,
+                buf: &mut buf,
+                tag: 0,
+            }];
             let got = mmap_many(&mut reqs);
             assert_eq!(got, vec![128], "file sized {n}");
             assert_eq!(&buf[..], &data[n / 3..n / 3 + 128], "file sized {n}");
@@ -3439,8 +3972,18 @@ mod tests {
         for (off, len) in [(0, MMAP_WINDOW), (1, MMAP_WINDOW + 1), (123, n - 123)] {
             let mut got = vec![0u8; len];
             let mut want = vec![0u8; len];
-            let res = mmap_many(&mut [ReadReq { fd, offset: off as u64, buf: &mut got, tag: 0 }]);
-            let expected = pread_many(&mut [ReadReq { fd, offset: off as u64, buf: &mut want, tag: 0 }]);
+            let res = mmap_many(&mut [ReadReq {
+                fd,
+                offset: off as u64,
+                buf: &mut got,
+                tag: 0,
+            }]);
+            let expected = pread_many(&mut [ReadReq {
+                fd,
+                offset: off as u64,
+                buf: &mut want,
+                tag: 0,
+            }]);
             assert_eq!(res, expected);
             assert_eq!(res, vec![len as i64]);
             assert_eq!(got, want);
@@ -3458,7 +4001,12 @@ mod tests {
         for _ in 0..16 {
             for (f, data) in [(&a, &da), (&b, &db)] {
                 let mut buf = vec![0u8; 100];
-                let mut reqs = [ReadReq { fd: f.as_raw_fd(), offset: 511, buf: &mut buf, tag: 0 }];
+                let mut reqs = [ReadReq {
+                    fd: f.as_raw_fd(),
+                    offset: 511,
+                    buf: &mut buf,
+                    tag: 0,
+                }];
                 assert_eq!(mmap_many(&mut reqs), vec![100]);
                 assert_eq!(&buf[..], &data[511..611]);
             }
@@ -3469,7 +4017,12 @@ mod tests {
             let f = std::fs::File::open(path)?;
             let data = std::fs::read(path)?;
             let mut buf = [0u8; 100];
-            let mut reqs = [ReadReq { fd: f.as_raw_fd(), offset: 1, buf: &mut buf, tag: 0 }];
+            let mut reqs = [ReadReq {
+                fd: f.as_raw_fd(),
+                offset: 1,
+                buf: &mut buf,
+                tag: 0,
+            }];
             assert_eq!(mmap_many(&mut reqs), vec![100]);
             assert_eq!(&buf[..], &data[1..101]);
         }
@@ -3486,11 +4039,25 @@ mod tests {
         let mut b0 = [0u8; 4];
         let mut b1 = [0u8; 4];
         let mut reqs = vec![
-            ReadReq { fd: f.as_raw_fd(), offset: u64::MAX, buf: &mut b0, tag: 0 },
-            ReadReq { fd: f.as_raw_fd(), offset: u64::MAX - 8, buf: &mut b1, tag: 1 },
+            ReadReq {
+                fd: f.as_raw_fd(),
+                offset: u64::MAX,
+                buf: &mut b0,
+                tag: 0,
+            },
+            ReadReq {
+                fd: f.as_raw_fd(),
+                offset: u64::MAX - 8,
+                buf: &mut b1,
+                tag: 1,
+            },
         ];
         let res = mmap_many(&mut reqs);
-        assert_eq!(res, vec![-(libc::EINVAL as i64); 2], "checked range must refuse overflow");
+        assert_eq!(
+            res,
+            vec![-(libc::EINVAL as i64); 2],
+            "checked range must refuse overflow"
+        );
         std::fs::remove_file(&path)?;
         Ok(())
     }

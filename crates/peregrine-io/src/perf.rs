@@ -23,7 +23,7 @@ struct PerfEventAttr {
     sample_period: u64, // union with sample_freq
     sample_type: u64,
     read_format: u64,
-    flags: u64, // bitfield: bit0 disabled, bit5 exclude_kernel, bit6 exclude_hv, …
+    flags: u64,         // bitfield: bit0 disabled, bit5 exclude_kernel, bit6 exclude_hv, …
     wakeup_events: u32, // union with wakeup_watermark
     bp_type: u32,
     bp_addr: u64, // union with config1
@@ -118,7 +118,10 @@ impl PerfCounter {
             // SAFETY: valid owned fd; the ioctl takes no pointer argument.
             let rc = unsafe { libc::ioctl(self.fd, PERF_EVENT_IOC_RESET, 0) };
             if rc == -1 {
-                crate::note_advisory_err("perf counter reset ioctl", &std::io::Error::last_os_error());
+                crate::note_advisory_err(
+                    "perf counter reset ioctl",
+                    &std::io::Error::last_os_error(),
+                );
             }
         }
     }
