@@ -64,7 +64,12 @@ pub fn stats() -> PinStats {
 /// where `cudaHostRegister` misbehaves.
 pub fn enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !matches!(std::env::var("COLI_GPU_PINNED").as_deref(), Ok("0") | Ok("false")))
+    *V.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_GPU_PINNED").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 /// Install the CUDA pin hook into `peregrine-io`'s aligned allocator.
@@ -98,14 +103,20 @@ mod tests {
         // allocator; on a CUDA host it installs the hook. Either way it must not
         // panic and must agree with `enabled()`.
         let active = super::install();
-        assert!(!active || super::enabled(), "the lane cannot be active while the knob is off");
+        assert!(
+            !active || super::enabled(),
+            "the lane cannot be active while the knob is off"
+        );
     }
 
     #[test]
     fn stats_start_empty_or_consistent() {
         let s = super::stats();
         // bytes and buffers move together: no buffers means no bytes.
-        assert!(s.buffers > 0 || s.bytes == 0, "byte count without any pinned buffer: {s:?}");
+        assert!(
+            s.buffers > 0 || s.bytes == 0,
+            "byte count without any pinned buffer: {s:?}"
+        );
     }
 
     /// The chain the whole lane rests on: install the hook, allocate an aligned
@@ -131,8 +142,14 @@ mod tests {
         };
         let s = super::stats();
         if buf.is_pinned() {
-            assert!(s.buffers > 0, "a pinned buffer must show in the stats: {s:?}");
-            assert!(s.bytes >= LEN as u64, "its bytes must show in the stats: {s:?}");
+            assert!(
+                s.buffers > 0,
+                "a pinned buffer must show in the stats: {s:?}"
+            );
+            assert!(
+                s.bytes >= LEN as u64,
+                "its bytes must show in the stats: {s:?}"
+            );
         } else {
             // A driver refusal is a legitimate outcome; a silently-missing hook
             // is not. Distinguish them.

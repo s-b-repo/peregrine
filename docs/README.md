@@ -13,10 +13,14 @@ engine that drives CPU, GPU, RAM, and SSD concurrently. New here? Start with
 | [Portability](portability.md) | what varies from one Linux box to the next — io_uring, page size, SIMD, O_DIRECT — and which fallbacks are tested |
 | [`peregrine` CLI reference](cli-peregrine.md) | every subcommand (`demo`, `build`, `build-info`, `bench`, `build-automaton`, `dump-routes`, `galactic`, `compile-plan`), the stdio serve protocol |
 | [Serving (`peregrine-serve`)](serving.md) | CLI flags, the OpenAI-compatible HTTP API, SSE streaming, auth, priority header, continuous batching; Omni suite and Nina expert-module store modes; opt-in serving manifest, `/info`, attribution, resource envelope, status file and parity canary |
+| [sPTC — speculative tool calling](sptc.md) | hosted tools executed while the model is still streaming the call: the pure-by-construction decorator, exact-key verification, the shadow executor, the `peregrine_result` wire extension |
+| [AirLLM-style Qwen4 expert streaming](airllm-qwen4-streaming.md) | memory-first demand loading for only the routed `qwen4_exp` experts selected by each forward, tradeoffs, usage, and parity checks |
 | [Layout tools](layout-tools.md) | `peregrine-layout-reorg` and `peregrine-prune`: routing traces → disk schedules → physical checkpoint rewrite |
 | [Tools](tools.md) | `peregrine-gen` (watch and time generation), `peregrine-requantize` (fewer bytes per expert), `peregrine-skipbound`, `peregrine-basisfit` (cross-expert factorization, priced as rate–distortion on activations) |
 | [Configuration](configuration.md) | the complete env-var reference — every tuning knob, none of which can change the token stream |
 | [Performance tuning](performance-tuning.md) | "decode is slow, what do I check" — the levers in **measured** order, including the ones that look like levers and are not |
+| [GLM-5.3-Flash deployment](deployment-glm53-flash.md) | native `glm5_next` support (KDA + NoPE MLA + k-pool DSA + mHC + clamped SwiGLU), the FP8 import pipeline, 4-SSD deployment, and issue #9's bytes/token arithmetic |
+| [AirLLM-style Qwen4 expert streaming](airllm-qwen4-streaming.md) | memory-first demand loading for only the routed `qwen4_exp` experts selected by each forward, tradeoffs, usage, and parity checks |
 | [Model format & artifacts](model-format.md) | model directory layout, weight naming, QT quant formats, safetensors extensions, every artifact JSON |
 | [Measurement discipline](measurement.md) | how to get a number that means something here: medians over single runs, duty cycles over thread-summed counters, the page-cache trap, **the byte ledger** (11.3 GB/token is not one number) |
 | [Benchmarks](benchmarks.md) | headline numbers + how to reproduce; summary of the full [peregrine-vs-colibri study](peregrine-vs-colibri.md) |
@@ -32,6 +36,7 @@ engine that drives CPU, GPU, RAM, and SSD concurrently. New here? Start with
 | [Prefetch & caching](prefetch-and-caching.md) | the prediction spine, two-tier speculation, the warm RAM cache, GPU residency |
 | [I/O & storage](io-and-storage.md) | the io_uring reactor, O_DIRECT lane, slab pool, zstd, hugepages, NUMA, topology probe, perf counters, **per-read latency distribution** and device-geometry alignment |
 | [GPU / CUDA lane](gpu-cuda.md) | building with `cuda`, runtime gates, pinned staging & graphs, autotuning, what still needs hardware |
+| [GPU vendors](gpu-vendors.md) | one kernel source for NVIDIA (production) and AMD/HIP (compiles-by-construction, awaiting hardware): the WMMA/shuffle bracketing, build selection, and the first-run-on-ROCm validation runbook |
 | [Tokenizer](tokenizer.md) | the vendored gigatoken BPE fast path: what's vendored, what's dropped, parity gates |
 
 ## Project
@@ -62,7 +67,7 @@ take.
 | [Expert decomposition](expert-decomposition.md) · [Token-equivalence adaptive precision](token-equivalence-adaptive-precision.md) · [Residual algebra](residual-algebra.md) · [Speed vs bytes](speed-vs-bytes.md) | moving fewer bytes at the representation level |
 | [Expert address prediction](expert-address-prediction.md) · [Compute before read](compute-before-read.md) · [Geometric cache](geometric-cache.md) · [Physical checkpoint](physical-checkpoint.md) | prediction, staging and layout |
 | [Three most promising ideas](three-most-promising-ideas.md) · [Advanced optimization directions](advanced-optimization-directions.md) | the two summary pages |
-| [What peregrine took from DFlash](dflash.md) | the 2026-08-22 cross-read of [z-lab/dflash](https://github.com/z-lab/dflash): three mechanisms shipped (sparse draft distributions, `top_k`, a truncation that is no longer a full vocabulary sort), the measurements, and why block-diffusion drafting is buildable on the *resident* track and not the streaming one |
+| [What peregrine took from DFlash](dflash.md) | the 2026-08-22 cross-read of [z-lab/dflash](https://github.com/z-lab/dflash): three mechanisms shipped (sparse draft distributions, `top_k`, a truncation that is no longer a full vocabulary sort), the measurements, and why block-diffusion drafting is buildable on the *resident* track and not the streaming one — plus the 2026-09-02 [AngelSpec](https://arxiv.org/abs/2607.25852) cross-read: six drafter architectures (DFly/DFlash/DFlare/EAGLE-3/DSpark/MTP) behind one training config, DFly's composed-drafter numbers, D-cut verification budgeting vs `COLI_SPEC_UNION_MAX`, and the checkpoint-scarcity reading of the 74:1 attention gap |
 
 ## Long-form working documents
 
@@ -77,6 +82,9 @@ top level.
 | [`todo.txt`](todo.txt) | the older plain-text predecessor of `todo.md`, kept for its early reasoning |
 | [`ideas-tokens-per-sec-2026-08-15.md`](ideas-tokens-per-sec-2026-08-15.md) | ranked throughput ideas, and the **closed negatives — do NOT re-propose** list |
 | [`ideas-from-colibri.md`](ideas-from-colibri.md) | what was worth taking from the predecessor engine |
+| [`ideas-github-issue-7-2026-08-23.md`](ideas-github-issue-7-2026-08-23.md) | upstream issue #7: the fifteen-technique survey (similarity routing, learned cache replacement, transition-aware placement, …) with its field papers, plus local status annotations |
+| [`ideas-github-issue-8-2026-08-23.md`](ideas-github-issue-8-2026-08-23.md) | upstream issue #8: the ten experiment-shaped streamed-bytes research candidates, byte-ledger instrumentation requirements, and the suggested first experiments |
+| [`ideas-github-issue-9-2026-08-27.md`](ideas-github-issue-9-2026-08-27.md) | upstream issue #9 ("path to 2 tok/s"): every item triaged against the tree after the GLM-5.3-Flash landing — shipped / partial / open / closed, and what to measure first when the checkpoint arrives |
 
 Elsewhere: [`README.md`](../README.md) (project overview) ·
 [`crates/peregrine-token/README.md`](../crates/peregrine-token/README.md)

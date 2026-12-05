@@ -49,8 +49,10 @@ pub struct Arm {
 impl Arm {
     fn exercised(&self) -> bool {
         self.outputs.iter().any(Option::is_some)
-            && (matches!(self.name, "no_kv_cache" | "kv_cache" | "engine_cold" | "memo")
-                || self.reused.iter().any(|&n| n > 0))
+            && (matches!(
+                self.name,
+                "no_kv_cache" | "kv_cache" | "engine_cold" | "memo"
+            ) || self.reused.iter().any(|&n| n > 0))
     }
 }
 
@@ -92,12 +94,22 @@ impl ParityReport {
 /// tokens) prompt of in-vocabulary ids. Content is irrelevant to parity.
 pub fn default_prompts(vocab: usize) -> Vec<Vec<i32>> {
     let v = vocab.max(2) as i64;
-    let mk = |n: i64, a: i64, b: i64| (0..n).map(|k| ((k * a + b) % (v - 1) + 1) as i32).collect::<Vec<_>>();
+    let mk = |n: i64, a: i64, b: i64| {
+        (0..n)
+            .map(|k| ((k * a + b) % (v - 1) + 1) as i32)
+            .collect::<Vec<_>>()
+    };
     vec![mk(5, 3, 7), mk(96, 5, 1), mk(400, 3, 1)]
 }
 
 /// Greedy continuation of `logits`' last row, then incremental decode.
-fn decode_from(model: &Model, seq: &mut SeqKv, last_logits: &[f32], start: usize, n: usize) -> Result<Vec<u32>, Error> {
+fn decode_from(
+    model: &Model,
+    seq: &mut SeqKv,
+    last_logits: &[f32],
+    start: usize,
+    n: usize,
+) -> Result<Vec<u32>, Error> {
     let vocab = model.cfg.vocab as usize;
     let stop = &model.cfg.stop_ids;
     let mut tok = argmax(last_logits) as i32;
@@ -124,7 +136,13 @@ fn last_row(logits: &[f32], vocab: usize) -> &[f32] {
 fn kv_cache_decode(model: &Model, prompt: &[i32], n: usize) -> Result<Vec<u32>, Error> {
     let mut seq = SeqKv::new(&model.cfg);
     let logits = model.forward_prefill_seq(prompt, &mut seq, 0)?;
-    decode_from(model, &mut seq, last_row(&logits, model.cfg.vocab as usize), prompt.len(), n)
+    decode_from(
+        model,
+        &mut seq,
+        last_row(&logits, model.cfg.vocab as usize),
+        prompt.len(),
+        n,
+    )
 }
 
 /// No KV reuse at all: every token re-prefills the whole context.
@@ -183,20 +201,34 @@ fn shutdown(handle: batch::EngineHandle, join: std::thread::JoinHandle<()>) -> R
         Ok(()) => Ok(()),
         Err(payload) => Err(Error::Format(format!(
             "parity engine thread panicked: {}",
-            payload.downcast_ref::<&str>().copied().unwrap_or("non-string panic payload")
+            payload
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("non-string panic payload")
         ))),
     }
 }
 
 /// Run every arm over `prompts` on the model in `model_dir`. `scratch` is a
 /// writable directory for the disk KV store arm (created and removed here).
-pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Path) -> Result<ParityReport, Error> {
+pub fn run(
+    model_dir: &Path,
+    prompts: &[Vec<i32>],
+    max_new: usize,
+    scratch: &Path,
+) -> Result<ParityReport, Error> {
     let model = Model::load(model_dir)?;
     let mut reference = Vec::new();
-    let mut no_kv = Arm { name: "no_kv_cache", outputs: Vec::new(), reused: Vec::new() };
+    let mut no_kv = Arm {
+        name: "no_kv_cache",
+        outputs: Vec::new(),
+        reused: Vec::new(),
+    };
     for p in prompts {
         reference.push(kv_cache_decode(&model, p, max_new)?);
-        no_kv.outputs.push(Some(no_kv_cache_decode(&model, p, max_new)?));
+        no_kv
+            .outputs
+            .push(Some(no_kv_cache_decode(&model, p, max_new)?));
         no_kv.reused.push(0);
     }
     let kv_arm = Arm {
@@ -207,12 +239,17 @@ pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Pat
 
     // The batching engine, prefix cache off, every prompt in flight at once.
     let knobs = EngineKnobs::from_env();
-    let (handle, join) = batch::spawn_with_knobs(Model::load(model_dir)?, 8, knobs.with_prefix_cache(0))?;
+    let (handle, join) =
+        batch::spawn_with_knobs(Model::load(model_dir)?, 8, knobs.with_prefix_cache(0))?;
     let mut pending = Vec::new();
     for p in prompts {
         pending.push(engine_generate(&handle, p, max_new)?);
     }
-    let mut cold = Arm { name: "engine_cold", outputs: Vec::new(), reused: Vec::new() };
+    let mut cold = Arm {
+        name: "engine_cold",
+        outputs: Vec::new(),
+        reused: Vec::new(),
+    };
     for (rx, attr) in pending {
         cold.outputs.push(Some(collect(rx)?));
         let (_, pc, ks) = attr.snapshot();
@@ -222,9 +259,18 @@ pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Pat
 
     // The engine with a prefix cache: each prompt twice, sequentially, so the
     // second run can be seeded from what the first one left behind.
-    let budget = if knobs.prefix_cache_bytes() > 0 { knobs.prefix_cache_bytes() } else { 64 << 20 };
-    let (handle, join) = batch::spawn_with_knobs(Model::load(model_dir)?, 8, knobs.with_prefix_cache(budget))?;
-    let mut warm = Arm { name: "engine_prefix_cache", outputs: Vec::new(), reused: Vec::new() };
+    let budget = if knobs.prefix_cache_bytes() > 0 {
+        knobs.prefix_cache_bytes()
+    } else {
+        64 << 20
+    };
+    let (handle, join) =
+        batch::spawn_with_knobs(Model::load(model_dir)?, 8, knobs.with_prefix_cache(budget))?;
+    let mut warm = Arm {
+        name: "engine_prefix_cache",
+        outputs: Vec::new(),
+        reused: Vec::new(),
+    };
     for p in prompts {
         let (rx, _) = engine_generate(&handle, p, max_new)?;
         collect(rx)?;
@@ -237,7 +283,11 @@ pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Pat
 
     // Disk KV store: save from one store, restore through a fresh one (the
     // restart), continue decoding from the restored KV.
-    let mut store_arm = Arm { name: "kvstore_restore", outputs: Vec::new(), reused: Vec::new() };
+    let mut store_arm = Arm {
+        name: "kvstore_restore",
+        outputs: Vec::new(),
+        reused: Vec::new(),
+    };
     let store_dir = scratch.join("kvstore");
     if store_dir.exists() {
         std::fs::remove_dir_all(&store_dir)?;
@@ -252,14 +302,22 @@ pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Pat
         let mut live = SeqKv::new(&model.cfg);
         model.forward_prefill_seq(p, &mut live, 0)?;
         {
-            let mut store = crate::kvstore::KvSessionStore::open(&store_dir, &model, 1 << 30, 32, 64, true)?;
+            let mut store =
+                crate::kvstore::KvSessionStore::open(&store_dir, &model, 1 << 30, 32, 64, true)?;
             store.save(p, &live);
         }
-        let mut fresh = crate::kvstore::KvSessionStore::open(&store_dir, &model, 1 << 30, 32, 64, true)?;
+        let mut fresh =
+            crate::kvstore::KvSessionStore::open(&store_dir, &model, 1 << 30, 32, 64, true)?;
         match fresh.load_longest(p) {
             Some((mut kv, n)) => {
                 let logits = model.forward_prefill_seq(&p[n..], &mut kv, n)?;
-                store_arm.outputs.push(Some(decode_from(&model, &mut kv, last_row(&logits, vocab), p.len(), max_new)?));
+                store_arm.outputs.push(Some(decode_from(
+                    &model,
+                    &mut kv,
+                    last_row(&logits, vocab),
+                    p.len(),
+                    max_new,
+                )?));
                 store_arm.reused.push(n);
             }
             None => {
@@ -274,7 +332,11 @@ pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Pat
 
     // The response memo: what a repeated greedy request is answered with.
     let mut memo = crate::memo::ResponseMemo::new(64, 64 << 20);
-    let mut memo_arm = Arm { name: "memo", outputs: Vec::new(), reused: Vec::new() };
+    let mut memo_arm = Arm {
+        name: "memo",
+        outputs: Vec::new(),
+        reused: Vec::new(),
+    };
     for (p, out) in prompts.iter().zip(&cold.outputs) {
         let Some(out) = out else {
             memo_arm.outputs.push(None);
@@ -296,7 +358,13 @@ pub fn run(model_dir: &Path, prompts: &[Vec<i32>], max_new: usize, scratch: &Pat
 
     let arms = vec![no_kv, kv_arm, cold, warm, store_arm, memo_arm];
     let divergences = divergences(&arms, &reference, prompts);
-    Ok(ParityReport { prompts: prompts.to_vec(), max_new, reference, arms, divergences })
+    Ok(ParityReport {
+        prompts: prompts.to_vec(),
+        max_new,
+        reference,
+        arms,
+        divergences,
+    })
 }
 
 /// Every place an arm's output differs from the reference, with the first
@@ -307,7 +375,11 @@ fn divergences(arms: &[Arm], reference: &[Vec<u32>], prompts: &[Vec<i32>]) -> Ve
         for (i, (got, want)) in arm.outputs.iter().zip(reference).enumerate() {
             let Some(got) = got else { continue };
             if got != want {
-                let at = got.iter().zip(want).position(|(a, b)| a != b).unwrap_or(got.len().min(want.len()));
+                let at = got
+                    .iter()
+                    .zip(want)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(got.len().min(want.len()));
                 out.push(format!(
                     "{}: prompt {i} ({} tokens) diverges from kv_cache at output token {at}: got {:?}, want {:?}",
                     arm.name,
@@ -326,7 +398,8 @@ mod tests {
     use super::*;
 
     fn scratch(tag: &str) -> Result<std::path::PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_parity_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_parity_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -335,11 +408,21 @@ mod tests {
     }
 
     fn check(report: &ParityReport, must_exercise: &[&str]) {
-        assert!(report.passed(), "parity divergences:\n{}", report.divergences.join("\n"));
-        assert!(report.reference.iter().all(|r| !r.is_empty()), "the reference must decode something");
+        assert!(
+            report.passed(),
+            "parity divergences:\n{}",
+            report.divergences.join("\n")
+        );
+        assert!(
+            report.reference.iter().all(|r| !r.is_empty()),
+            "the reference must decode something"
+        );
         for name in must_exercise {
             let arm = report.arms.iter().find(|a| a.name == *name);
-            assert!(arm.is_some_and(Arm::exercised), "arm {name} never engaged its reuse path: {arm:?}");
+            assert!(
+                arm.is_some_and(Arm::exercised),
+                "arm {name} never engaged its reuse path: {arm:?}"
+            );
         }
     }
 
@@ -351,13 +434,23 @@ mod tests {
         let report = run(&model_dir, &default_prompts(32), 6, &d)?;
         check(
             &report,
-            &["no_kv_cache", "kv_cache", "engine_cold", "engine_prefix_cache", "kvstore_restore", "memo"],
+            &[
+                "no_kv_cache",
+                "kv_cache",
+                "engine_cold",
+                "engine_prefix_cache",
+                "kvstore_restore",
+                "memo",
+            ],
         );
         // The short prompt is below the prefix cache's 64-token floor, so its
         // warm run must report no reuse — the canary does not overclaim.
         let warm = report.arms.iter().find(|a| a.name == "engine_prefix_cache");
         assert_eq!(warm.map(|a| a.reused[0]), Some(0));
-        assert!(warm.is_some_and(|a| a.reused[1] > 0 && a.reused[2] > 0), "{warm:?}");
+        assert!(
+            warm.is_some_and(|a| a.reused[1] > 0 && a.reused[2] > 0),
+            "{warm:?}"
+        );
         let v = report.to_json();
         assert_eq!(v["pass"], json!(true));
         std::fs::remove_dir_all(&d)?;
@@ -374,14 +467,22 @@ mod tests {
         // Dense GQA keeps per-position KV, so every reuse path applies.
         check(
             &report,
-            &["no_kv_cache", "kv_cache", "engine_cold", "engine_prefix_cache", "kvstore_restore", "memo"],
+            &[
+                "no_kv_cache",
+                "kv_cache",
+                "engine_cold",
+                "engine_prefix_cache",
+                "kvstore_restore",
+                "memo",
+            ],
         );
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }
 
     #[test]
-    fn hybrid_tiny_recurrent_state_decodes_identically_with_and_without_kv_reuse() -> Result<(), Error> {
+    fn hybrid_tiny_recurrent_state_decodes_identically_with_and_without_kv_reuse(
+    ) -> Result<(), Error> {
         // The recurrent arch disables the prefix cache and disk store (its
         // context is a point state); the arms that remain must still agree,
         // and the disabled ones must say they never engaged.
@@ -393,7 +494,10 @@ mod tests {
         check(&report, &["no_kv_cache", "kv_cache", "engine_cold", "memo"]);
         for name in ["engine_prefix_cache", "kvstore_restore"] {
             let arm = report.arms.iter().find(|a| a.name == name);
-            assert!(arm.is_some_and(|a| !a.exercised()), "{name} cannot engage on a recurrent arch: {arm:?}");
+            assert!(
+                arm.is_some_and(|a| !a.exercised()),
+                "{name} cannot engage on a recurrent arch: {arm:?}"
+            );
         }
         std::fs::remove_dir_all(&d)?;
         Ok(())
@@ -404,21 +508,53 @@ mod tests {
         // The comparison itself, with no model: a canary that cannot fail
         // proves nothing.
         let arms = vec![
-            Arm { name: "kv_cache", outputs: vec![Some(vec![4, 5, 6])], reused: vec![0] },
-            Arm { name: "memo", outputs: vec![Some(vec![4, 9, 6])], reused: vec![3] },
-            Arm { name: "kvstore_restore", outputs: vec![None], reused: vec![0] },
+            Arm {
+                name: "kv_cache",
+                outputs: vec![Some(vec![4, 5, 6])],
+                reused: vec![0],
+            },
+            Arm {
+                name: "memo",
+                outputs: vec![Some(vec![4, 9, 6])],
+                reused: vec![3],
+            },
+            Arm {
+                name: "kvstore_restore",
+                outputs: vec![None],
+                reused: vec![0],
+            },
         ];
         let d = divergences(&arms, &[vec![4, 5, 6]], &[vec![1, 2]]);
         assert_eq!(d.len(), 1, "{d:?}");
-        assert!(d[0].starts_with("memo: prompt 0 (2 tokens) diverges from kv_cache at output token 1"), "{d:?}");
+        assert!(
+            d[0].starts_with("memo: prompt 0 (2 tokens) diverges from kv_cache at output token 1"),
+            "{d:?}"
+        );
         // A shorter output diverges where it ends.
-        let short = vec![Arm { name: "engine_cold", outputs: vec![Some(vec![4, 5])], reused: vec![0] }];
+        let short = vec![Arm {
+            name: "engine_cold",
+            outputs: vec![Some(vec![4, 5])],
+            reused: vec![0],
+        }];
         let d = divergences(&short, &[vec![4, 5, 6]], &[vec![1]]);
         assert!(d[0].contains("at output token 2"), "{d:?}");
-        let report = ParityReport { prompts: vec![], max_new: 3, reference: vec![], arms, divergences: d };
+        let report = ParityReport {
+            prompts: vec![],
+            max_new: 3,
+            reference: vec![],
+            arms,
+            divergences: d,
+        };
         assert!(!report.passed());
         assert_eq!(report.to_json()["pass"], json!(false));
-        let not_engaged = Arm { name: "engine_prefix_cache", outputs: vec![Some(vec![1])], reused: vec![0] };
-        assert!(!not_engaged.exercised(), "a reuse arm with no reuse is not exercised");
+        let not_engaged = Arm {
+            name: "engine_prefix_cache",
+            outputs: vec![Some(vec![1])],
+            reused: vec![0],
+        };
+        assert!(
+            !not_engaged.exercised(),
+            "a reuse arm with no reuse is not exercised"
+        );
     }
 }

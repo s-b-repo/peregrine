@@ -132,7 +132,12 @@ impl PlanOptimizer {
         // would make the first delta the *cumulative* count since process start
         // (including model load and warm-up) and halve both caps on the very
         // first adjustment.
-        PlanOptimizer { ticks: 0, io_tune_period: 16, last_sq_full: 0, seeded: false }
+        PlanOptimizer {
+            ticks: 0,
+            io_tune_period: 16,
+            last_sq_full: 0,
+            seeded: false,
+        }
     }
 
     /// Called once per forward: folds `lane` into the bubble tuner and steps the
@@ -171,14 +176,21 @@ impl PlanOptimizer {
         lane: LaneTimings,
         cache: Option<CacheCounters>,
     ) -> RuntimeTelemetry {
-        let ratio = |num: u64, den: u64| if den == 0 { None } else { Some(num as f32 / den as f32) };
+        let ratio = |num: u64, den: u64| {
+            if den == 0 {
+                None
+            } else {
+                Some(num as f32 / den as f32)
+            }
+        };
         RuntimeTelemetry {
             lane,
             bias,
             io_ewma_us: io.ewma_us(),
             io_sq_full: io.sq_full(),
             iowq: io.recommend(),
-            prefetch_accuracy: cache.and_then(|c| ratio(c.prefetch_used, c.prefetch_used + c.prefetch_wasted)),
+            prefetch_accuracy: cache
+                .and_then(|c| ratio(c.prefetch_used, c.prefetch_used + c.prefetch_wasted)),
             cache_hit_rate: cache.and_then(|c| ratio(c.hits, c.hits + c.misses)),
             gpu: GpuTransferStats::read(),
             // The optimizer has no view of routing; `Model::publish_lane_timings`
@@ -223,7 +235,10 @@ impl Default for PlanOptimizer {
 /// therefore misses the io_uring and `peregrine-par` workers that actually move
 /// expert bytes. `Model::llc_trend` carries the argument and the test.
 pub fn open_l3_miss_counter() -> Option<peregrine_io::PerfCounter> {
-    if !matches!(std::env::var("COLI_PERF_COUNTERS").as_deref(), Ok("1") | Ok("true")) {
+    if !matches!(
+        std::env::var("COLI_PERF_COUNTERS").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
         return None;
     }
     peregrine_io::PerfCounter::open_cache_misses()
@@ -238,17 +253,32 @@ mod tests {
         // The counters tick without COLI_CUDA_PROFILE, but the millisecond fields
         // stay zero — reporting 0% transfer then would read as "compute-bound"
         // when the truth is "not measured".
-        let counted = GpuTransferStats { calls: 12, experts: 300, rows: 900, ..Default::default() };
+        let counted = GpuTransferStats {
+            calls: 12,
+            experts: 300,
+            rows: 900,
+            ..Default::default()
+        };
         assert!(counted.transfer_fraction().is_none());
         assert!(GpuTransferStats::default().transfer_fraction().is_none());
     }
 
     #[test]
     fn transfer_fraction_splits_movement_from_compute() {
-        let g = GpuTransferStats { h2d_ms: 3.0, kernel_ms: 2.0, d2h_ms: 5.0, ..Default::default() };
+        let g = GpuTransferStats {
+            h2d_ms: 3.0,
+            kernel_ms: 2.0,
+            d2h_ms: 5.0,
+            ..Default::default()
+        };
         // 8 ms moving bytes out of 10 ms total → PCIe-bound.
         assert_eq!(g.transfer_fraction(), Some(0.8));
-        let compute_bound = GpuTransferStats { h2d_ms: 0.0, kernel_ms: 4.0, d2h_ms: 0.0, ..Default::default() };
+        let compute_bound = GpuTransferStats {
+            h2d_ms: 0.0,
+            kernel_ms: 4.0,
+            d2h_ms: 0.0,
+            ..Default::default()
+        };
         assert_eq!(compute_bound.transfer_fraction(), Some(0.0));
     }
 
@@ -257,7 +287,14 @@ mod tests {
         // Zeros on a CPU-only build, but the field must be populated rather than
         // silently absent — that is the gap this closes.
         let opt = PlanOptimizer::new();
-        let io = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 1, 16);
+        let io = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            1,
+            16,
+        );
         let t = opt.snapshot(Bias::Balanced, &io, LaneTimings::default(), None);
         assert_eq!(t.gpu.calls, 0);
         assert!(t.gpu.transfer_fraction().is_none());
@@ -266,9 +303,30 @@ mod tests {
     #[test]
     fn optimizer_returns_telemetry_each_tick() {
         let mut b = BubbleTuner::new(0.3, 1.5, 3);
-        let io = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 1, 16);
+        let io = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            1,
+            16,
+        );
         let mut o = PlanOptimizer::new();
-        let t = o.tick(&mut b, &io, LaneTimings { io_us: 100, cpu_us: 50, gpu_us: 50, reduce_us: 5, cpu_bytes: 0, lane_wall_us: 0, cache_wait_us: 0 }, 1000, None);
+        let t = o.tick(
+            &mut b,
+            &io,
+            LaneTimings {
+                io_us: 100,
+                cpu_us: 50,
+                gpu_us: 50,
+                reduce_us: 5,
+                cpu_bytes: 0,
+                lane_wall_us: 0,
+                cache_wait_us: 0,
+            },
+            1000,
+            None,
+        );
         assert_eq!(t.lane.io_us, 100);
     }
 
@@ -277,9 +335,21 @@ mod tests {
         // These two fields were hardcoded `None`, so a scrape always read
         // "warm cache off" no matter what the cache was doing.
         let b = BubbleTuner::new(0.3, 1.5, 3);
-        let io = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 1, 16);
+        let io = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            1,
+            16,
+        );
         let o = PlanOptimizer::new();
-        let c = CacheCounters { hits: 3, misses: 1, prefetch_used: 1, prefetch_wasted: 3 };
+        let c = CacheCounters {
+            hits: 3,
+            misses: 1,
+            prefetch_used: 1,
+            prefetch_wasted: 3,
+        };
         let t = o.snapshot(b.bias(), &io, LaneTimings::default(), Some(c));
         assert_eq!(t.cache_hit_rate, Some(0.75));
         assert_eq!(t.prefetch_accuracy, Some(0.25));
@@ -293,14 +363,38 @@ mod tests {
         // `last_sq_full` starting at 0 made the first delta the whole cumulative
         // count since process start, which reads as sudden queue pressure.
         let mut b = BubbleTuner::new(0.3, 1.5, 3);
-        let io = IoTuner::new(IowqCap { bounded: 8, unbounded: 8 }, 1, 16);
+        let io = IoTuner::new(
+            IowqCap {
+                bounded: 8,
+                unbounded: 8,
+            },
+            1,
+            16,
+        );
         io.note_read(100, 50); // 50 rejections accumulated during warm-up
         let mut o = PlanOptimizer::new();
         for _ in 0..16 {
-            o.tick(&mut b, &io, LaneTimings { io_us: 100, cpu_us: 1, gpu_us: 1, reduce_us: 0, cpu_bytes: 0, lane_wall_us: 0, cache_wait_us: 0 }, 1000, None);
+            o.tick(
+                &mut b,
+                &io,
+                LaneTimings {
+                    io_us: 100,
+                    cpu_us: 1,
+                    gpu_us: 1,
+                    reduce_us: 0,
+                    cpu_bytes: 0,
+                    lane_wall_us: 0,
+                    cache_wait_us: 0,
+                },
+                1000,
+                None,
+            );
         }
         if let Some(rec) = io.recommend() {
-            assert_eq!(rec.bounded, 8, "warm-up rejections must not halve the cap on the first adjustment");
+            assert_eq!(
+                rec.bounded, 8,
+                "warm-up rejections must not halve the cap on the first adjustment"
+            );
         }
     }
 }

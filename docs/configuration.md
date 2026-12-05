@@ -136,7 +136,7 @@ Error: ... 6.8 GB short, so the kernel would OOM-kill this run part-way through 
 |---|---|---|
 | `COLI_IO_RINGS` | 4 | io_uring rings, each on its own thread — [note](#coli_io_rings) |
 | `COLI_IO_BATCH` | 16 | **upper bound** on experts claimed per ring — [note](#coli_io_batch) |
-| `COLI_IO_ENGINE` | auto | `uring` \| `pread` \| `regbuf`; unset probes io_uring and falls back to `pread` — [note](#coli_io_engine) |
+| `COLI_IO_ENGINE` | auto | `uring` \| `pread` \| `mmap` \| `regbuf`; unset probes io_uring and falls back to `pread` — [note](#coli_io_engine) |
 | `COLI_IO_COMPLETION` | on | forward each expert as its own reads complete (uring only); `0` restores the blocking whole-wave submit — [note](#coli_io_completion) |
 | `COLI_IO_PROCFS` | ring | whether `/proc` and `/sys` reads go through the ring; `direct` restores a plain `read(2)` — [note](#coli_io_procfs) |
 | `COLI_SQPOLL` | off | kernel submission-polling thread on the streaming rings: no enter syscall per submit — [note](#coli_sqpoll) |
@@ -158,6 +158,8 @@ Error: ... 6.8 GB short, so the kernel would OOM-kill this run part-way through 
 | `COLI_MOE_ENGINE` | `concurrent` | `concurrent` (3-lane) or `sched` — [note](#coli_moe_engine) |
 | `COLI_IO_DEVICE_SCHED` | off | device-aware ring scheduling: claims are grouped per physical device instead of taken off one device-blind cursor, with cross-device work stealing. Built only when it can differ — streaming, >1 ring, shards genuinely on >1 device |
 | `COLI_IO_DEVICE_MAP` | probed | override the shard→device-ordinal mapping the above schedules on, for a topology the prober reads wrongly. Read once per model open, not latched |
+| `COLI_SSD_AWARE_SCHED` | off | learned SSD clock: per-device bandwidth EWMA from completed claim windows, then (a) shortest-job-first claim order **within** each device-pure group and (b) ring homes spread by predicted **seconds** instead of expert count — a slow device earns more rings per byte. Reorders queued work only; output is bit-identical (`ssd_aware_scheduling_is_bit_identical_to_the_blind_cursor`). Weights equal the historical ones until the clock has measured a spread |
+| `COLI_ROUTER_LOOKAHEAD_K` | 1 | how many layers ahead the router look-ahead reaches: at the end of layer `L`, layers `L+1…L+k`' routers are applied to `L`'s output and each ranking warms its own layer. Horizon 1 is the historical Δ=1 behaviour slot-for-slot; deeper horizons halve the window each step out (`6 → 3 → 1 → 0`), trading residual-stream drift for schedule lead, bounded by the stale-drop gate. Advisory only — cannot change a token |
 
 ### `COLI_IO_RINGS`
 
@@ -238,6 +240,33 @@ The often-quoted *"0.84 GB/s against colibrì's 2.02"* was **a two-variable
 comparison** — `pread` implies no O_DIRECT, so it pitted uring-*with* against
 pread-*without*. Working:
 [`M5-io-engine.md`](../bench-data/2026-08-09-prefetch-causes/M5-io-engine.md).
+
+### `COLI_IO_ENGINE=mmap`
+
+Opt-in Linux expert-streaming backend for the concurrent MoE engine. Uses read-only,
+page-aligned mappings of at most 8 MiB each, copies into the existing owned landing
+buffers, and unmaps each window immediately. It is not whole-checkpoint zero-copy
+loading: landing buffers, warm-cache entries and the kernel page cache still consume
+memory. No persistent mapping or raw-fd cache is retained. Other platforms resolve
+the selection to `pread` and report that engine.
+
+No streaming rings or O_DIRECT reads are used. The ring-backed speculative prefetch
+pool is disabled on ringless engines; demand reads and existing fadvise hints remain.
+The default engine is unchanged. Files must stay immutable for the entire read:
+size checks reject already-truncated ranges, but concurrent truncation can still
+cause SIGBUS between the check and mapped access. Never rewrite a loaded checkpoint
+in place. Use `pread` if immutability cannot be guaranteed.
+
+The existing benchmark takes an explicit engine argument, not this environment variable:
+
+```bash
+cargo run --release -p peregrine-io --example iobench -- "$SHARD" 8 4 4 0 mmap 5
+cargo run --release -p peregrine-io --example iobench -- "$SHARD" 8 4 4 0 pread 5
+```
+
+Compare equal workloads and record warm/cold cache, RSS, page faults and latency.
+Synthetic byte/logit parity is tested; real-shard throughput and model quality are
+not established by the small-file benchmark smoke test.
 
 ### `COLI_REGBUF`
 
@@ -506,6 +535,7 @@ finally the one in force. Only takes effect with `COLI_PREDICT_SOURCE=phase-awar
 | `COLI_ADAPTIVE_WINDOW` | 1 | run prefill every Nth engine tick (decode-heavy window) |
 | `COLI_FUSE_PREFILL` | **on** (2026-08-13) | prefill chunk rides the decode batch's forward; `=0` restores two forwards — [note](#coli_fuse_prefill) |
 | `COLI_MEMO_ENTRIES` / `COLI_MEMO_MB` | 32 / 64 | exact response memo — [note](#coli_memo_entries--coli_memo_mb) |
+| `COLI_SPTC` | **on** (when `--host-tool` is used) | sPTC tool speculation — `0`/`false`/`off` stops guessing while keeping hosted execution at close; see [sptc.md](sptc.md). Read once at boot |
 | `COLI_KV_BUDGET_MB` | 0 | resident-KV byte ceiling for admission — [note](#coli_kv_budget_mb) |
 | `COLI_KV_POOL_MB` | 0 | recycle a retired sequence's KV allocations — [note](#coli_kv_pool_mb) |
 | `COLI_PREFIX_CACHE_MB` | **2048** (2026-08-13) | cross-request KV prefix cache (`0` disables); caches prompts *and* generated tokens, matched by comparing tokens, not hashing |
@@ -516,6 +546,7 @@ finally the one in force. Only takes effect with `COLI_PREDICT_SOURCE=phase-awar
 | `COLI_DRAFT_SAMPLED` | off | extend speculation to temperature > 0 — [note](#coli_draft_sampled) |
 | `COLI_SPEC_GDN` | off | allow speculation on a **recurrent** (Qwen3.5-hybrid) arch — [note](#coli_spec_gdn) |
 | `COLI_SPEC_GDN_MAX_B` | 0 | batch width above which `COLI_SPEC_GDN` stops drafting; `0` = uncapped |
+| `COLI_SPEC_CONF` | 0 | confidence floor for MTP drafting: stop a draft early when the head's top-token probability drops under it — [note](#coli_spec_conf) |
 | `COLI_DRAFT_NGRAM` | 0 | prompt-lookup drafting: match suffixes up to this length — [note](#coli_draft_ngram) |
 | `COLI_SPEC_UNION_MAX` | 0 | ceiling on a tick's projected routed-expert union, in expert-read requests — [note](#coli_spec_union_max) |
 | `COLI_DRAFT_TREE` | off | verify both draft sources as a token tree instead of choosing one — [note](#coli_draft_tree) |
@@ -761,6 +792,30 @@ unaffected — `accept_run` still decides by argmax identity, asserted by
 checkpoint, `prompt_lookup_speculates_without_an_mtp_head`.
 
 
+### `COLI_SPEC_CONF`
+
+The **acceptance-side** gate on MTP drafting. Default **off** (`0`).
+
+A draft that will be rejected still costs its verify row's expert reads, so
+the cheapest draft is the one the head itself does not believe in. This knob
+stops an MTP draft early when the head's top-token probability drops under
+the floor. Depth-only: `accept_run` is untouched, so greedy output is
+bit-identical by construction (`the_confidence_floor_never_changes_a_greedy_stream`) —
+it prunes *rows*, never changes a token.
+
+**CONFIRMED, REPEATS=3 (2026-08-16):** `COLI_DRAFT=5` + floor **0.65** measured
+**0.060 → 0.082 median tok/s (+37 %) with −22 % disk reads** at B=16 on the
+streaming GLM container — the `COLI_DRAFT=4` regression inverts once
+low-confidence drafts stop paying for verify rows, and the win is
+bytes-shaped, not cache-shaped. Defaults stay off on purpose: both confirmed
+arms drafted at depth 5, so the measurement licenses "if you speculate, floor
+it", not "speculate by default" — the controlled draft0-vs-floored sweep
+decides that (`performance-tuning.md`).
+
+`/metrics` reports `spec.conf_stops` beside `spec.union_stops` (its
+[cost-side twin](#coli_spec_union_max)): together they say which term of
+`speedup = (1 + accepted) / union_growth` is actually limiting a run.
+
 ### `COLI_SPEC_UNION_MAX`
 
 The **cost-side** twin of [`COLI_SPEC_CONF`](#coli_spec_conf). Default **off**.
@@ -802,7 +857,11 @@ together they say which term of the fraction is actually limiting a run.
 `decode.tokens_emitted` against `ecache`, measured on the real container.
 Picking a ceiling before that measurement exists would be tuning against a
 quantity nobody has measured, which is the failure
-[`measurement.md`](measurement.md) opens with.
+[`measurement.md`](measurement.md) opens with. Outside corroboration that the
+term is real on live serving loads: Tencent AngelSpec's **D-cut**
+(batch-level dynamic verification budgeting, reported +15.7 % live-serving
+throughput; [arXiv:2607.25852](https://arxiv.org/abs/2607.25852)) — see
+[the AngelSpec cross-read](dflash.md#the-angelspec-cross-read-2026-09-02).
 
 
 ### `COLI_DRAFT_TREE`
@@ -966,6 +1025,22 @@ guessed.
 Drop trailing routed experts carrying less than this share of a position's gate mass,
 renormalizing the survivors. It removes a real (if small) term from the MoE sum. Size
 it with `COLI_GATE_STATS`. `0` disables it.
+
+### `COLI_ROUTE_TOPP`
+
+Keep each position's leading selections until the kept mass reaches this fraction of
+the position's total (cumulative-mass trim, colibri `TOPP`), renormalizing the
+survivors. Always keeps at least one expert. Composes with `COLI_ROUTE_MIN_SHARE`
+(per-expert floor) and `COLI_EXPERT_BUDGET` (union cap below). `0`/unset disables it.
+
+### `COLI_EXPERT_BUDGET`
+
+Cap the batch union at this many distinct experts per layer, keeping the top experts
+by aggregate gate weight across the batch (colibri `EXPERT_BUDGET`). Per-position
+selections compact to the survivors and renormalize. `0`/unset disables it. This is
+the cross-position lever where `COLI_ROUTE_MIN_SHARE`/`COLI_ROUTE_TOPP` trim within
+one position; all three change token values, so size with `COLI_GATE_STATS` /
+`COLI_UNION_STATS` and gate with `peregrine flip-rate --candidate-env`.
 
 ### `COLI_DSA`
 

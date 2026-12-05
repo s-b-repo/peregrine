@@ -11,7 +11,8 @@ use peregrine_core::safetensors::TensorReader;
 use peregrine_core::{Error, QtFmt, QtInfo, SafeTensors};
 use peregrine_io::Bytes;
 use peregrine_kernels::{
-    dot_i2i8, dot_i2i8_g64, dot_i3i8_g64, matmul_i4_from_f32, matmul_i4g_from_f32, matmul_i8_from_f32, qrow_i8, ActScratch, MatShape,
+    dot_i2i8, dot_i2i8_g64, dot_i3i8_g64, matmul_i4_from_f32, matmul_i4g_from_f32,
+    matmul_i8_from_f32, qrow_i8, ActScratch, MatShape,
 };
 
 /// The quantized formats the compute path supports. F32 is rejected at load, so
@@ -59,7 +60,6 @@ pub type DevMatrix = peregrine_cuda::GpuMatrix;
 #[cfg(not(feature = "cuda"))]
 pub type DevMatrix = std::convert::Infallible;
 
-
 /// The landing buffer for a quantized payload: page-aligned when the caller
 /// wants the GPU lane (see [`QtWeight::load_aligned`]), a plain `Vec` otherwise.
 ///
@@ -68,7 +68,11 @@ pub type DevMatrix = std::convert::Infallible;
 fn landing(nb: usize, aligned: bool) -> Bytes {
     if aligned {
         if let Some(buf) = peregrine_io::AlignedBuf::with_capacity(nb) {
-            return Bytes::Aligned { buf, head: 0, len: nb };
+            return Bytes::Aligned {
+                buf,
+                head: 0,
+                len: nb,
+            };
         }
         peregrine_io::note_advisory_err(
             "aligned landing buffer for the GPU lane",
@@ -113,26 +117,69 @@ pub struct QtWeight {
 /// comparison it produces for serving knobs.
 fn act_f32() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| matches!(std::env::var("COLI_ACT_F32").as_deref(), Ok("1") | Ok("true")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_ACT_F32").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 impl QtWeight {
     /// Build from already-quantized per-row data (also the test constructor).
     /// For grouped-int4 use [`Self::new_grouped`].
-    pub fn new(fmt: QuantFmt, o: usize, i: usize, q: impl Into<Bytes>, scale: Vec<f32>) -> QtWeight {
+    pub fn new(
+        fmt: QuantFmt,
+        o: usize,
+        i: usize,
+        q: impl Into<Bytes>,
+        scale: Vec<f32>,
+    ) -> QtWeight {
         debug_assert!(
-            matches!(fmt, QuantFmt::Int8 | QuantFmt::Int4 | QuantFmt::Int2 | QuantFmt::Int3G64 | QuantFmt::Int2G64),
+            matches!(
+                fmt,
+                QuantFmt::Int8
+                    | QuantFmt::Int4
+                    | QuantFmt::Int2
+                    | QuantFmt::Int3G64
+                    | QuantFmt::Int2G64
+            ),
             "QtWeight::new is for formats with an implicit group layout (got {fmt:?}); \
              use new_grouped for grouped int4, whose group size is a runtime value"
         );
-        QtWeight { fmt, o, i, q: q.into(), scale, gs: 0, dev: None }
+        QtWeight {
+            fmt,
+            o,
+            i,
+            q: q.into(),
+            scale,
+            gs: 0,
+            dev: None,
+        }
     }
 
     /// Build a grouped-int4 weight: `scale` holds `o*ceil(i/gs)` entries laid out
     /// `scale[o*ng + g]`.
-    pub fn new_grouped(o: usize, i: usize, q: impl Into<Bytes>, scale: Vec<f32>, gs: usize) -> QtWeight {
-        debug_assert!(gs > 0 && gs.is_multiple_of(16), "grouped-int4 gs must be a positive multiple of 16");
-        QtWeight { fmt: QuantFmt::Int4Grouped, o, i, q: q.into(), scale, gs, dev: None }
+    pub fn new_grouped(
+        o: usize,
+        i: usize,
+        q: impl Into<Bytes>,
+        scale: Vec<f32>,
+        gs: usize,
+    ) -> QtWeight {
+        debug_assert!(
+            gs > 0 && gs.is_multiple_of(16),
+            "grouped-int4 gs must be a positive multiple of 16"
+        );
+        QtWeight {
+            fmt: QuantFmt::Int4Grouped,
+            o,
+            i,
+            q: q.into(),
+            scale,
+            gs,
+            dev: None,
+        }
     }
 
     /// Load a container weight `[O, I]` (`name` + `name.qs`) from a model dir.
@@ -152,15 +199,31 @@ impl QtWeight {
     /// Only worth asking for when the bytes are bound for VRAM as-is. A weight
     /// that will be dequantized on the host gains nothing — the f32 the GPU
     /// receives is computed, not read, so no read can land in the pinned buffer.
-    pub fn load_aligned(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<QtWeight, Error> {
+    pub fn load_aligned(
+        st: &SafeTensors,
+        name: &str,
+        o: usize,
+        i: usize,
+    ) -> Result<QtWeight, Error> {
         Self::load_into(&TensorReader::new(st), name, o, i, true)
     }
 
-    pub(crate) fn load_from(st: &TensorReader<'_>, name: &str, o: usize, i: usize) -> Result<QtWeight, Error> {
+    pub(crate) fn load_from(
+        st: &TensorReader<'_>,
+        name: &str,
+        o: usize,
+        i: usize,
+    ) -> Result<QtWeight, Error> {
         Self::load_into(st, name, o, i, false)
     }
 
-    fn load_into(st: &TensorReader<'_>, name: &str, o: usize, i: usize, aligned: bool) -> Result<QtWeight, Error> {
+    fn load_into(
+        st: &TensorReader<'_>,
+        name: &str,
+        o: usize,
+        i: usize,
+        aligned: bool,
+    ) -> Result<QtWeight, Error> {
         let info = QtInfo::detect(st.index, name, o as i64, i as i64);
         let fmt = match QuantFmt::from_qt(info.fmt) {
             Some(f) => f,
@@ -182,8 +245,14 @@ impl QtWeight {
             QuantFmt::Int8 => o * i,
             QuantFmt::Int4 | QuantFmt::Int4Grouped => o * (i.div_ceil(2)),
             QuantFmt::Int2 => o * (i.div_ceil(4)),
-            QuantFmt::Int3G64 => o * i.div_ceil(peregrine_core::pack::I3_GROUP) * peregrine_core::pack::I3_GROUP_BYTES,
-            QuantFmt::Int2G64 => o * i.div_ceil(peregrine_core::pack::I2G_GROUP) * peregrine_core::pack::I2G_GROUP_BYTES,
+            QuantFmt::Int3G64 => {
+                o * i.div_ceil(peregrine_core::pack::I3_GROUP)
+                    * peregrine_core::pack::I3_GROUP_BYTES
+            }
+            QuantFmt::Int2G64 => {
+                o * i.div_ceil(peregrine_core::pack::I2G_GROUP)
+                    * peregrine_core::pack::I2G_GROUP_BYTES
+            }
         };
         let mut q = landing(nb, aligned);
         {
@@ -191,7 +260,9 @@ impl QtWeight {
             // because the shared/view variants exist, and `landing` builds
             // neither.
             let Some(b) = q.as_mut_slice() else {
-                return Err(Error::Format(format!("weight '{name}': landing buffer is not writable")));
+                return Err(Error::Format(format!(
+                    "weight '{name}': landing buffer is not writable"
+                )));
             };
             st.read_raw(name, b)?;
         }
@@ -200,7 +271,15 @@ impl QtWeight {
         // bounce the driver does in microseconds.
         let mut scale = vec![0f32; info.scale_count as usize];
         st.read_f32(&format!("{name}.qs"), &mut scale)?;
-        Ok(QtWeight { fmt, o, i, q, scale, gs: info.gs as usize, dev: None })
+        Ok(QtWeight {
+            fmt,
+            o,
+            i,
+            q,
+            scale,
+            gs: info.gs as usize,
+            dev: None,
+        })
     }
 
     /// Whether the quantized payload sits in pinned memory — i.e. whether it
@@ -245,13 +324,23 @@ impl QtWeight {
     /// Weights are `[O, I]` row-major, so an output-row range is a contiguous slice
     /// of both the packed bytes and the scales — the window is a borrow, never a
     /// copy, and each row's dot is the same one the full-matrix path computes.
-    fn apply_window(&self, rows: std::ops::Range<usize>, x: &[f32], act: ActScratch<'_>, y: &mut [f32]) {
-        let Some((rb, sp)) = self.row_pitch() else { return };
+    fn apply_window(
+        &self,
+        rows: std::ops::Range<usize>,
+        x: &[f32],
+        act: ActScratch<'_>,
+        y: &mut [f32],
+    ) {
+        let Some((rb, sp)) = self.row_pitch() else {
+            return;
+        };
         let shape = MatShape::new(1, self.i, rows.end - rows.start);
         let q = &self.q[rows.start * rb..rows.end * rb];
         let sc = &self.scale[rows.start * sp..rows.end * sp];
         match self.fmt {
-            QuantFmt::Int8 => matmul_i8_from_f32(y, x, bytemuck::cast_slice::<u8, i8>(q), sc, shape, act),
+            QuantFmt::Int8 => {
+                matmul_i8_from_f32(y, x, bytemuck::cast_slice::<u8, i8>(q), sc, shape, act)
+            }
             QuantFmt::Int4 => matmul_i4_from_f32(y, x, q, sc, shape, act),
             QuantFmt::Int4Grouped => matmul_i4g_from_f32(y, x, q, sc, shape, self.gs, act),
             // `row_pitch` returned None for these, so they never reach here.
@@ -263,17 +352,40 @@ impl QtWeight {
     /// scratch `xq[s_n*I]`, per-row scale scratch `sx[s_n]`, and output `y`.
     pub fn apply(&self, x: &[f32], s_n: usize, xq: &mut [i8], sx: &mut [f32], y: &mut [f32]) {
         match self.fmt {
-            QuantFmt::Int8 => matmul_i8_from_f32(y, x, self.as_i8(), &self.scale, MatShape::new(s_n, self.i, self.o), ActScratch { xq, sx }),
-            QuantFmt::Int4 => matmul_i4_from_f32(y, x, &self.q[..], &self.scale, MatShape::new(s_n, self.i, self.o), ActScratch { xq, sx }),
-            QuantFmt::Int4Grouped => {
-                matmul_i4g_from_f32(y, x, &self.q[..], &self.scale, MatShape::new(s_n, self.i, self.o), self.gs, ActScratch { xq, sx })
-            }
+            QuantFmt::Int8 => matmul_i8_from_f32(
+                y,
+                x,
+                self.as_i8(),
+                &self.scale,
+                MatShape::new(s_n, self.i, self.o),
+                ActScratch { xq, sx },
+            ),
+            QuantFmt::Int4 => matmul_i4_from_f32(
+                y,
+                x,
+                &self.q[..],
+                &self.scale,
+                MatShape::new(s_n, self.i, self.o),
+                ActScratch { xq, sx },
+            ),
+            QuantFmt::Int4Grouped => matmul_i4g_from_f32(
+                y,
+                x,
+                &self.q[..],
+                &self.scale,
+                MatShape::new(s_n, self.i, self.o),
+                self.gs,
+                ActScratch { xq, sx },
+            ),
             QuantFmt::Int2 => {
                 // Quantize activations, then int2·int8 dot each row (AVX2 when
                 // available, else scalar — bit-identical). int2 is rare (extra
                 // compression); the scalar path remains the token-exact reference.
                 for s in 0..s_n {
-                    sx[s] = qrow_i8(&x[s * self.i..s * self.i + self.i], &mut xq[s * self.i..s * self.i + self.i]);
+                    sx[s] = qrow_i8(
+                        &x[s * self.i..s * self.i + self.i],
+                        &mut xq[s * self.i..s * self.i + self.i],
+                    );
                 }
                 let rb = self.i.div_ceil(4);
                 for o in 0..self.o {
@@ -290,7 +402,10 @@ impl QtWeight {
                 // per 64-value group — the same shape as grouped int4, which is
                 // why this composes with the int8-activation path at all.
                 for s in 0..s_n {
-                    sx[s] = qrow_i8(&x[s * self.i..s * self.i + self.i], &mut xq[s * self.i..s * self.i + self.i]);
+                    sx[s] = qrow_i8(
+                        &x[s * self.i..s * self.i + self.i],
+                        &mut xq[s * self.i..s * self.i + self.i],
+                    );
                 }
                 let ng = self.i.div_ceil(peregrine_core::pack::I3_GROUP);
                 let rb = ng * peregrine_core::pack::I3_GROUP_BYTES;
@@ -311,7 +426,10 @@ impl QtWeight {
                 // whole group-scaled sum, since `qrow_i8` is per row.
                 use peregrine_core::pack::{I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP};
                 for s in 0..s_n {
-                    sx[s] = qrow_i8(&x[s * self.i..s * self.i + self.i], &mut xq[s * self.i..s * self.i + self.i]);
+                    sx[s] = qrow_i8(
+                        &x[s * self.i..s * self.i + self.i],
+                        &mut xq[s * self.i..s * self.i + self.i],
+                    );
                 }
                 let ng = self.i.div_ceil(I2G_GROUP);
                 let rb = ng * I2G_GROUP_BYTES;
@@ -355,7 +473,13 @@ impl QtWeight {
         if free < need.saturating_add(headroom) {
             return Ok(false);
         }
-        self.dev = Some(peregrine_cuda::GpuMatrix::upload_int4(device, &self.q[..], &self.scale, self.o, self.i)?);
+        self.dev = Some(peregrine_cuda::GpuMatrix::upload_int4(
+            device,
+            &self.q[..],
+            &self.scale,
+            self.o,
+            self.i,
+        )?);
         Ok(true)
     }
 
@@ -425,23 +549,41 @@ impl QtWeight {
         // Above the same `i·o` work gate as the batch path: a matmul too small
         // to pay for pool dispatch stays serial either way.
         if s_n == 1 && self.i * self.o >= 1 << 20 && self.row_pitch().is_some() {
-            peregrine_par::par_chunks_mut(&mut y, 1, self.o, peregrine_par::PAR_MATMUL_MIN, |o0, o1, y_chunk| {
-                // Per-worker activation scratch. The quantization of `x` is
-                // repeated per chunk rather than hoisted: it is O(I) against the
-                // chunk's O(I·(o1-o0)) of matmul (≈0.1% at Qwen's shapes), and
-                // keeping it inside means the window path shares one code path
-                // with `apply` instead of needing a pre-quantized variant.
-                let mut xq = vec![0i8; self.i];
-                let mut sx = vec![0f32; 1];
-                self.apply_window(o0..o1, x, ActScratch { xq: &mut xq, sx: &mut sx }, y_chunk);
-            });
+            peregrine_par::par_chunks_mut(
+                &mut y,
+                1,
+                self.o,
+                peregrine_par::PAR_MATMUL_MIN,
+                |o0, o1, y_chunk| {
+                    // Per-worker activation scratch. The quantization of `x` is
+                    // repeated per chunk rather than hoisted: it is O(I) against the
+                    // chunk's O(I·(o1-o0)) of matmul (≈0.1% at Qwen's shapes), and
+                    // keeping it inside means the window path shares one code path
+                    // with `apply` instead of needing a pre-quantized variant.
+                    let mut xq = vec![0i8; self.i];
+                    let mut sx = vec![0f32; 1];
+                    self.apply_window(
+                        o0..o1,
+                        x,
+                        ActScratch {
+                            xq: &mut xq,
+                            sx: &mut sx,
+                        },
+                        y_chunk,
+                    );
+                },
+            );
             return y;
         }
         // Only parallelize when the per-row matmul work (`i·o` MACs) is large enough
         // that the pool dispatch pays off; tiny matrices (e.g. the test model) stay
         // serial regardless of batch, avoiding overhead-dominated slowdowns. Real
         // GLM-5.2 projections (6144×6144 ≈ 38M) clear this by ~36×.
-        let mut gate = if self.i * self.o >= 1 << 20 { peregrine_par::PAR_MATMUL_MIN } else { usize::MAX };
+        let mut gate = if self.i * self.o >= 1 << 20 {
+            peregrine_par::PAR_MATMUL_MIN
+        } else {
+            usize::MAX
+        };
         // Per-shape dispatch specialization (`COLI_SHAPE_SPECIALIZE=1`): the
         // first calls per (fmt, o, i) shape probe serial vs parallel and memoize
         // whichever measured faster — the heuristic gate above becomes a
@@ -453,10 +595,22 @@ impl QtWeight {
             let n = end - start;
             let mut xq = vec![0i8; n * self.i];
             let mut sx = vec![0f32; n];
-            self.apply(&x[start * self.i..end * self.i], n, &mut xq, &mut sx, y_chunk);
+            self.apply(
+                &x[start * self.i..end * self.i],
+                n,
+                &mut xq,
+                &mut sx,
+                y_chunk,
+            );
         });
         if let (Some(used_par), Some(t0)) = (probing, t0) {
-            shape_dispatch_post(self.fmt, self.o, self.i, used_par, t0.elapsed().as_nanos() as u64);
+            shape_dispatch_post(
+                self.fmt,
+                self.o,
+                self.i,
+                used_par,
+                t0.elapsed().as_nanos() as u64,
+            );
         }
         y
     }
@@ -535,7 +689,11 @@ impl QtWeight {
                 let rb = self.i.div_ceil(2);
                 for (i, dst) in out.iter_mut().enumerate() {
                     let byte = self.q[o * rb + (i >> 1)];
-                    let nib = if i & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
+                    let nib = if i & 1 == 0 {
+                        (byte & 0x0F) as i32
+                    } else {
+                        (byte >> 4) as i32
+                    };
                     *dst = (nib - 8) as f32 * s;
                 }
             }
@@ -545,7 +703,11 @@ impl QtWeight {
                 for (i, dst) in out.iter_mut().enumerate() {
                     let s = self.scale[o * ng + i / self.gs];
                     let byte = self.q[o * rb + (i >> 1)];
-                    let nib = if i & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
+                    let nib = if i & 1 == 0 {
+                        (byte & 0x0F) as i32
+                    } else {
+                        (byte >> 4) as i32
+                    };
                     *dst = (nib - 8) as f32 * s;
                 }
             }
@@ -565,12 +727,18 @@ impl QtWeight {
                 for (i, dst) in out.iter_mut().enumerate() {
                     let (g, k) = (i / I3_GROUP, i % I3_GROUP);
                     let gb = o * rb + g * I3_GROUP_BYTES;
-                    let v = i3_value(self.q[gb + (k >> 2)], self.q[gb + I3_LOW_BYTES + (k >> 3)], k);
+                    let v = i3_value(
+                        self.q[gb + (k >> 2)],
+                        self.q[gb + I3_LOW_BYTES + (k >> 3)],
+                        k,
+                    );
                     *dst = v as f32 * self.scale[o * ng + g];
                 }
             }
             QuantFmt::Int2G64 => {
-                use peregrine_core::pack::{i2g_field, I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP};
+                use peregrine_core::pack::{
+                    i2g_field, I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP,
+                };
                 let ng = self.i.div_ceil(I2G_GROUP);
                 let rb = ng * I2G_GROUP_BYTES;
                 for (i, dst) in out.iter_mut().enumerate() {
@@ -688,7 +856,8 @@ mod tests {
     /// "argmax lands in the undefined tail of the vocab" signature.
     #[cfg(feature = "cuda")]
     #[test]
-    fn a_failed_upload_does_not_poison_the_weights_already_resident() -> Result<(), peregrine_core::Error> {
+    fn a_failed_upload_does_not_poison_the_weights_already_resident(
+    ) -> Result<(), peregrine_core::Error> {
         if peregrine_cuda::init(&[0]) < 1 {
             return Ok(());
         }
@@ -696,7 +865,9 @@ mod tests {
         let (o, i) = (2048usize, 5120usize);
         let mut seed = 0xFA17u64;
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         };
         let w: Vec<f32> = (0..o * i).map(|_| rnd() * 0.1).collect();
@@ -736,7 +907,10 @@ mod tests {
         // what it computed before it.
         let after = good.apply_vec(&x, 1);
         assert!(
-            before.iter().zip(&after).all(|(a, b)| a.to_bits() == b.to_bits()),
+            before
+                .iter()
+                .zip(&after)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "a resident weight changed its answer after a later upload was refused — \
              the device is returning stale or uninitialized memory rather than failing"
         );
@@ -754,7 +928,8 @@ mod tests {
     /// that reduces wrong is caught here rather than in a token stream.
     #[cfg(feature = "cuda")]
     #[test]
-    fn the_device_matvec_is_correct_across_real_model_shapes() -> Result<(), peregrine_core::Error> {
+    fn the_device_matvec_is_correct_across_real_model_shapes() -> Result<(), peregrine_core::Error>
+    {
         // Shares the one device with every other GPU test in the crate.
         let _g = crate::gpu_test_lock::gpu_guard();
         if peregrine_cuda::init(&[0]) < 1 {
@@ -762,10 +937,20 @@ mod tests {
         }
         // (o, i): GDN gates, GDN qkv-ish, attention q/o, MLP gate/up, MLP down,
         // plus degenerate single-row and odd widths.
-        for (o, i) in [(48usize, 5120usize), (2048, 5120), (5120, 5120), (1024, 5120), (5120, 1024), (1, 4096), (7, 33)] {
+        for (o, i) in [
+            (48usize, 5120usize),
+            (2048, 5120),
+            (5120, 5120),
+            (1024, 5120),
+            (5120, 1024),
+            (1, 4096),
+            (7, 33),
+        ] {
             let mut seed = 0xB0A7u64 ^ ((o * 131 + i) as u64);
             let mut rnd = || {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
             };
             let w: Vec<f32> = (0..o * i).map(|_| rnd() * 0.1).collect();
@@ -783,16 +968,27 @@ mod tests {
                 truth[oo] = row.iter().zip(&x).map(|(a, b)| a * b).sum();
             }
             let rms = |v: &[f32]| {
-                (v.iter().zip(&truth).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / v.len() as f32).sqrt()
+                (v.iter()
+                    .zip(&truth)
+                    .map(|(a, b)| (a - b) * (a - b))
+                    .sum::<f32>()
+                    / v.len() as f32)
+                    .sqrt()
             };
-            let (e_cpu, e_gpu) = (rms(&cpu), rms(&truth.iter().zip(&gpu).map(|(_, g)| *g).collect::<Vec<_>>()));
+            let (e_cpu, e_gpu) = (
+                rms(&cpu),
+                rms(&truth.iter().zip(&gpu).map(|(_, g)| *g).collect::<Vec<_>>()),
+            );
             let scale = truth.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
             // A shape the device entry declines (it validates before computing)
             // falls back to the CPU, and the two results are then bit-identical.
             // That is correct behaviour, not a wrong answer, so it is
             // distinguished rather than asserted against — what must never
             // happen is the device RUNNING and returning something wrong.
-            let fell_back = cpu.iter().zip(&gpu).all(|(a, b)| a.to_bits() == b.to_bits());
+            let fell_back = cpu
+                .iter()
+                .zip(&gpu)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
             println!(
                 "[{o}x{i}] rms vs truth: cpu {e_cpu:.3e}  gpu {e_gpu:.3e}  (scale {scale:.3e}){}",
                 if fell_back { "  [declined -> CPU]" } else { "" }
@@ -804,14 +1000,18 @@ mod tests {
                 e_gpu / scale < 1e-3,
                 "device matvec is wrong at [{o}x{i}]: rms {e_gpu:.3e} on scale {scale:.3e}"
             );
-            assert!(e_gpu <= e_cpu, "device must not be less accurate at [{o}x{i}]");
+            assert!(
+                e_gpu <= e_cpu,
+                "device must not be less accurate at [{o}x{i}]"
+            );
         }
         Ok(())
     }
 
     #[cfg(feature = "cuda")]
     #[test]
-    fn a_resident_weight_matvecs_like_the_cpu_path_only_better() -> Result<(), peregrine_core::Error> {
+    fn a_resident_weight_matvecs_like_the_cpu_path_only_better() -> Result<(), peregrine_core::Error>
+    {
         // Shares the one device with every other GPU test in the crate.
         let _g = crate::gpu_test_lock::gpu_guard();
         if peregrine_cuda::init(&[0]) < 1 {
@@ -820,7 +1020,9 @@ mod tests {
         let (o, i) = (512usize, 256usize);
         let mut seed = 0xD00Du64;
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         };
         let w: Vec<f32> = (0..o * i).map(|_| rnd() * 0.1).collect();
@@ -831,7 +1033,10 @@ mod tests {
         if !qt.upload_to_device(0, 16 << 20)? {
             return Ok(()); // no headroom on the card right now
         }
-        assert!(qt.device_bytes() > 0, "a resident weight must report its VRAM footprint");
+        assert!(
+            qt.device_bytes() > 0,
+            "a resident weight must report its VRAM footprint"
+        );
         let gpu = qt.apply_vec(&x, 1); // same call — dispatch is transparent
 
         // Truth over the weights the container actually holds.
@@ -842,16 +1047,28 @@ mod tests {
             truth[oo] = row.iter().zip(&x).map(|(a, b)| a * b).sum();
         }
         let rms = |v: &[f32]| {
-            (v.iter().zip(&truth).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / v.len() as f32).sqrt()
+            (v.iter()
+                .zip(&truth)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / v.len() as f32)
+                .sqrt()
         };
         let (e_cpu, e_gpu) = (rms(&cpu), rms(&gpu));
         println!("matvec rms vs truth: cpu {e_cpu:.4e}  gpu {e_gpu:.4e}");
-        assert!(e_gpu <= e_cpu, "uploading a weight must not make it less accurate ({e_gpu:.4e} vs {e_cpu:.4e})");
+        assert!(
+            e_gpu <= e_cpu,
+            "uploading a weight must not make it less accurate ({e_gpu:.4e} vs {e_cpu:.4e})"
+        );
 
         // And batched shapes must still take the CPU path, untouched.
         let x2: Vec<f32> = (0..2 * i).map(|_| rnd()).collect();
         let batched = qt.apply_vec(&x2, 2);
-        assert_eq!(batched.len(), 2 * o, "s_n > 1 keeps the existing path and shape");
+        assert_eq!(
+            batched.len(),
+            2 * o,
+            "s_n > 1 keeps the existing path and shape"
+        );
         Ok(())
     }
 
@@ -866,7 +1083,9 @@ mod tests {
         let (o, i, s_n) = (12usize, 32usize, 2usize);
         let mut seed = 0xACC0u64;
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         };
         let w: Vec<f32> = (0..o * i).map(|_| rnd()).collect();
@@ -879,13 +1098,18 @@ mod tests {
         for oo in 0..o {
             qt.dequant_row_into(oo, &mut row);
             for s in 0..s_n {
-                want[s * o + oo] =
-                    row.iter().zip(&x[s * i..(s + 1) * i]).map(|(a, b)| a * b).sum();
+                want[s * o + oo] = row
+                    .iter()
+                    .zip(&x[s * i..(s + 1) * i])
+                    .map(|(a, b)| a * b)
+                    .sum();
             }
         }
         let got = qt.apply_vec_f32_act(&x, s_n);
         assert!(
-            got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "the instrument must be exactly the dequantized-weight f32 matmul"
         );
 
@@ -893,7 +1117,12 @@ mod tests {
         // production int8-activation path — the property the attribution rests
         // on. (Not merely different: closer.)
         let prod = qt.apply_vec(&x, s_n);
-        let err = |v: &[f32]| v.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let err = |v: &[f32]| {
+            v.iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max)
+        };
         assert!(
             err(&got) <= err(&prod),
             "instrument err {:.3e} must not exceed production err {:.3e}",
@@ -908,7 +1137,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn f(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         }
     }
@@ -946,7 +1178,11 @@ mod tests {
 
         let mem = QtWeight::new_grouped(o, i, q, s, gs);
         let x: Vec<f32> = (0..2 * i).map(|_| rng.f()).collect();
-        assert_eq!(loaded.apply_vec(&x, 2), mem.apply_vec(&x, 2), "disk-loaded grouped == in-memory");
+        assert_eq!(
+            loaded.apply_vec(&x, 2),
+            mem.apply_vec(&x, 2),
+            "disk-loaded grouped == in-memory"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -972,7 +1208,12 @@ mod tests {
         matmul_f32(&mut yref, &xf, &wdq, s_n, i, o);
         for k in 0..s_n * o {
             let tol = 0.05 * i as f32;
-            assert!((y[k] - yref[k]).abs() < tol, "k={k} kernel={} dequant-matmul={}", y[k], yref[k]);
+            assert!(
+                (y[k] - yref[k]).abs() < tol,
+                "k={k} kernel={} dequant-matmul={}",
+                y[k],
+                yref[k]
+            );
         }
     }
 
@@ -997,7 +1238,12 @@ mod tests {
         matmul_f32(&mut yref, &xf, &wdq, s_n, i, o);
         for k in 0..s_n * o {
             let tol = 0.05 * i as f32;
-            assert!((y[k] - yref[k]).abs() < tol, "k={k} kernel={} dequant-matmul={}", y[k], yref[k]);
+            assert!(
+                (y[k] - yref[k]).abs() < tol,
+                "k={k} kernel={} dequant-matmul={}",
+                y[k],
+                yref[k]
+            );
         }
     }
 
@@ -1037,14 +1283,25 @@ mod tests {
             (i2g, QtFmt::Int2G64, 64),
         ] {
             let (q, scale) = w.raw();
-            let view = QtView { fmt, o, i, gs, q, scale };
+            let view = QtView {
+                fmt,
+                o,
+                i,
+                gs,
+                q,
+                scale,
+            };
             let mut a = vec![0f32; i];
             let mut b = vec![0f32; i];
             for r in 0..o {
                 w.dequant_row_into(r, &mut a);
                 view.dequant_row_into(r, &mut b);
                 for k in 0..i {
-                    assert_eq!(a[k].to_bits(), b[k].to_bits(), "{fmt:?} row {r} col {k}: core != engine");
+                    assert_eq!(
+                        a[k].to_bits(),
+                        b[k].to_bits(),
+                        "{fmt:?} row {r} col {k}: core != engine"
+                    );
                 }
             }
         }
@@ -1060,7 +1317,11 @@ mod tests {
         let (o, i) = (7usize, 48usize);
         let mut rng = Lcg(0xB19);
         let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
-        for w in [quant_i8(&wf, o, i), quant_i4(&wf, o, i), quant_i4_grouped(&wf, o, i, 16)] {
+        for w in [
+            quant_i8(&wf, o, i),
+            quant_i4(&wf, o, i),
+            quant_i4_grouped(&wf, o, i, 16),
+        ] {
             let whole = w.dequant();
             let mut row = vec![0f32; i];
             for r in 0..o {
@@ -1085,7 +1346,11 @@ mod tests {
         let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
         let xf: Vec<f32> = (0..s_n * i).map(|_| rng.f()).collect();
 
-        for w in [quant_i8(&wf, o, i), quant_i4(&wf, o, i), quant_i4_grouped(&wf, o, i, 16)] {
+        for w in [
+            quant_i8(&wf, o, i),
+            quant_i4(&wf, o, i),
+            quant_i4_grouped(&wf, o, i, 16),
+        ] {
             // apply() (quantized activations) vs a full-f32 matmul with the
             // dequantized weights — must agree within quant error.
             let y = w.apply_vec(&xf, s_n);
@@ -1094,7 +1359,13 @@ mod tests {
             matmul_f32(&mut yref, &xf, &wdq, s_n, i, o);
             for k in 0..s_n * o {
                 let tol = 0.03 * i as f32;
-                assert!((y[k] - yref[k]).abs() < tol, "fmt {:?} k={k} y={} ref={}", w.fmt, y[k], yref[k]);
+                assert!(
+                    (y[k] - yref[k]).abs() < tol,
+                    "fmt {:?} k={k} y={} ref={}",
+                    w.fmt,
+                    y[k],
+                    yref[k]
+                );
             }
         }
     }
@@ -1109,14 +1380,20 @@ mod tests {
         let mut rng = Lcg(0x1234);
         let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
         let xf: Vec<f32> = (0..s_n * i).map(|_| rng.f()).collect();
-        for w in [quant_i8(&wf, o, i), quant_i4(&wf, o, i), quant_i4_grouped(&wf, o, i, 16)] {
+        for w in [
+            quant_i8(&wf, o, i),
+            quant_i4(&wf, o, i),
+            quant_i4_grouped(&wf, o, i, 16),
+        ] {
             let par = w.apply_vec(&xf, s_n);
             let mut xq = vec![0i8; s_n * i];
             let mut sx = vec![0f32; s_n];
             let mut ser = vec![0f32; s_n * o];
             w.apply(&xf, s_n, &mut xq, &mut sx, &mut ser);
             assert!(
-                par.iter().zip(&ser).all(|(a, b)| a.to_bits() == b.to_bits()),
+                par.iter()
+                    .zip(&ser)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "apply_vec parallel must match serial for {:?}",
                 w.fmt
             );
@@ -1134,15 +1411,25 @@ mod tests {
         let mut rng = Lcg(0xBEEF);
         let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
         let xf: Vec<f32> = (0..s_n * i).map(|_| rng.f()).collect();
-        for w in [quant_i8(&wf, o, i), quant_i4(&wf, o, i), quant_i4_grouped(&wf, o, i, 16)] {
-            assert!(w.row_pitch().is_some(), "{:?} should take the window path", w.fmt);
+        for w in [
+            quant_i8(&wf, o, i),
+            quant_i4(&wf, o, i),
+            quant_i4_grouped(&wf, o, i, 16),
+        ] {
+            assert!(
+                w.row_pitch().is_some(),
+                "{:?} should take the window path",
+                w.fmt
+            );
             let win = w.apply_vec(&xf, s_n);
             let mut xq = vec![0i8; s_n * i];
             let mut sx = vec![0f32; s_n];
             let mut ser = vec![0f32; s_n * o];
             w.apply(&xf, s_n, &mut xq, &mut sx, &mut ser);
             assert!(
-                win.iter().zip(&ser).all(|(a, b)| a.to_bits() == b.to_bits()),
+                win.iter()
+                    .zip(&ser)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "output-row window must match serial for {:?}",
                 w.fmt
             );
@@ -1167,9 +1454,19 @@ mod tests {
             let mut part = vec![0f32; o1 - o0];
             let mut xq2 = vec![0i8; i];
             let mut sx2 = vec![0f32; 1];
-            w.apply_window(o0..o1, &xf, ActScratch { xq: &mut xq2, sx: &mut sx2 }, &mut part);
+            w.apply_window(
+                o0..o1,
+                &xf,
+                ActScratch {
+                    xq: &mut xq2,
+                    sx: &mut sx2,
+                },
+                &mut part,
+            );
             assert!(
-                part.iter().zip(&full[o0..o1]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                part.iter()
+                    .zip(&full[o0..o1])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "window [{o0},{o1}) must equal that slice of the full matmul"
             );
         }
@@ -1198,7 +1495,12 @@ mod shape_dispatch {
 
     fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| matches!(std::env::var("COLI_SHAPE_SPECIALIZE").as_deref(), Ok("1") | Ok("true")))
+        *ON.get_or_init(|| {
+            matches!(
+                std::env::var("COLI_SHAPE_SPECIALIZE").as_deref(),
+                Ok("1") | Ok("true")
+            )
+        })
     }
 
     /// Shape key → probe statistics.
@@ -1216,7 +1518,15 @@ mod shape_dispatch {
         if !enabled() || s_n == 0 {
             return None;
         }
-        let Ok(mut t) = table().lock() else { return None };
+        // Poisoned-lock recovery, not a swallowed error: poisoning requires a
+        // panic while the table was held, i.e. mid probe-update. The table
+        // holds only plain per-shape dispatch counters — no cross-entry
+        // invariants — so the worst a panic can leave is a half-counted probe
+        // for one shape. The data is still trusted, and recovering the guard
+        // keeps every other shape's memoized decision alive instead of
+        // silently disabling the whole specialization on one transient panic
+        // elsewhere in the process.
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
         let stat = t.entry((fmt, o, i)).or_default();
         if stat.serial_n >= PROBES && stat.par_n >= PROBES {
             // locked in: pick the faster measured mean (per call)
@@ -1233,7 +1543,10 @@ mod shape_dispatch {
 
     /// Post-dispatch: record the probe timing.
     pub fn post(fmt: u8, o: usize, i: usize, used_par: bool, ns: u64) {
-        let Ok(mut t) = table().lock() else { return };
+        // Same poisoned-lock recovery as `pre` (see there): plain counters, no
+        // invariants to protect, so the guard is recovered rather than the
+        // timing discarded.
+        let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
         let stat = t.entry((fmt, o, i)).or_default();
         if used_par {
             stat.par_ns = stat.par_ns.saturating_add(ns);
@@ -1246,7 +1559,13 @@ mod shape_dispatch {
 }
 
 /// [`shape_dispatch::pre`] adapter taking the typed format.
-fn shape_dispatch_pre(fmt: QuantFmt, o: usize, i: usize, s_n: usize, gate: &mut usize) -> Option<bool> {
+fn shape_dispatch_pre(
+    fmt: QuantFmt,
+    o: usize,
+    i: usize,
+    s_n: usize,
+    gate: &mut usize,
+) -> Option<bool> {
     shape_dispatch::pre(fmt as u8, o, i, s_n, gate)
 }
 

@@ -47,7 +47,10 @@ pub struct NgramDrafter {
 
 impl Default for NgramDrafter {
     fn default() -> Self {
-        NgramDrafter { max_n: DEFAULT_MAX_NGRAM, min_n: DEFAULT_MIN_NGRAM }
+        NgramDrafter {
+            max_n: DEFAULT_MAX_NGRAM,
+            min_n: DEFAULT_MIN_NGRAM,
+        }
     }
 }
 
@@ -56,7 +59,10 @@ impl NgramDrafter {
     /// [`DEFAULT_MIN_NGRAM`] disables it, which is the honest reading of
     /// "match shorter than the floor".
     pub fn new(max_n: usize) -> NgramDrafter {
-        NgramDrafter { max_n, min_n: DEFAULT_MIN_NGRAM }
+        NgramDrafter {
+            max_n,
+            min_n: DEFAULT_MIN_NGRAM,
+        }
     }
 
     /// Whether this drafter can propose anything at all.
@@ -182,7 +188,10 @@ mod tests {
         assert!(d.draft(&[], 1, 4).is_empty(), "no history");
         assert!(d.draft(&[1i32, 1, 1], 1, 0).is_empty(), "zero depth");
         assert!(!NgramDrafter::new(1).is_enabled(), "below the floor is off");
-        assert!(d.draft(&[1i32], 1, 2).is_empty(), "one token cannot form a 2-gram match");
+        assert!(
+            d.draft(&[1i32], 1, 2).is_empty(),
+            "one token cannot form a 2-gram match"
+        );
     }
 
     #[test]

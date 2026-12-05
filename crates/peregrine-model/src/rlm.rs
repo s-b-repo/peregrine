@@ -161,12 +161,14 @@ impl RLMController {
 
     /// Session telemetry: total recursive passes triggered.
     pub fn passes_emitted(&self) -> u64 {
-        self.passes_emitted.load(std::sync::atomic::Ordering::Relaxed)
+        self.passes_emitted
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Session telemetry: total tokens that triggered at least one pass.
     pub fn tokens_recursed(&self) -> u64 {
-        self.tokens_recursed.load(std::sync::atomic::Ordering::Relaxed)
+        self.tokens_recursed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -253,7 +255,7 @@ mod tests {
         let ent = normalized_entropy(&logits, 1.0);
         assert!(
             (ent - 1.0).abs() < 0.01,
-                 "uniform should have entropy near 1.0, got {ent}"
+            "uniform should have entropy near 1.0, got {ent}"
         );
     }
 
@@ -263,7 +265,7 @@ mod tests {
         let ent = normalized_entropy(&logits, 1.0);
         assert!(
             ent < 0.01,
-                 "peaked distribution should have entropy near 0, got {ent}"
+            "peaked distribution should have entropy near 0, got {ent}"
         );
     }
 
@@ -273,7 +275,7 @@ mod tests {
         let logits = [1.0f32, 0.9, 0.8]; // very close gap — would trigger if enabled
         assert!(
             !c.should_recurse(&logits, 0.0),
-                 "must be inert when COLI_RLM is off"
+            "must be inert when COLI_RLM is off"
         );
         assert_eq!(c.depth(), 0);
         assert_eq!(c.passes_emitted(), 0);
@@ -319,7 +321,10 @@ mod tests {
         let mut h_ext = h_int.clone();
         let lg_int = m.forward_hidden_recursive(&mut h_int, 1, toks.len())?;
         let lg_ext = m.forward_hidden_recursive_seq(&seq, &mut h_ext, 1, toks.len())?;
-        assert_eq!(lg_int, lg_ext, "external-KV replay must be bit-identical to the internal one");
+        assert_eq!(
+            lg_int, lg_ext,
+            "external-KV replay must be bit-identical to the internal one"
+        );
         assert_eq!(h_int, h_ext, "refined hidden must agree too");
 
         // The public serve entry is a structural no-op with COLI_RLM unset:
@@ -328,7 +333,10 @@ mod tests {
         let mut row = lg_ext[..vocab].to_vec();
         let row_before = row.clone();
         let refined = m.rlm_refine_external(&seq, toks.len(), &mut h_ext, &mut row, 0.0)?;
-        assert!(!refined, "COLI_RLM unset: rlm_refine_external must be inert");
+        assert!(
+            !refined,
+            "COLI_RLM unset: rlm_refine_external must be inert"
+        );
         assert_eq!(row, row_before, "inert means the logits row is untouched");
         assert_eq!(m.rlm_stats(), (0, 0), "no passes recorded");
         if dir.exists() {
@@ -355,10 +363,24 @@ mod tests {
         let vocab = m.cfg.vocab as usize;
         let mut h = vec![0.5f32; d];
         let lg = m.forward_hidden_recursive(&mut h, 1, 0)?;
-        assert_eq!(lg.len(), vocab, "RLM recursive pass must emit exactly [vocab] logits");
-        assert!(lg.iter().all(|v| v.is_finite()), "recursive pass logits must be finite");
-        assert!(h.iter().all(|v| v.is_finite()), "refined hidden must remain finite");
-        assert_eq!(m.rlm_stats(), (0, 0), "fresh model: no recursive passes yet");
+        assert_eq!(
+            lg.len(),
+            vocab,
+            "RLM recursive pass must emit exactly [vocab] logits"
+        );
+        assert!(
+            lg.iter().all(|v| v.is_finite()),
+            "recursive pass logits must be finite"
+        );
+        assert!(
+            h.iter().all(|v| v.is_finite()),
+            "refined hidden must remain finite"
+        );
+        assert_eq!(
+            m.rlm_stats(),
+            (0, 0),
+            "fresh model: no recursive passes yet"
+        );
         // The audit treats `.ok();` on a `Result` as silent error swallowing
         // (BAD_PATTERNS.md §B). The other temp-dir tests in this crate use `?`
         // for cleanup, so we reciprocate — the temp dir is in the process's

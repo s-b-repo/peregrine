@@ -37,7 +37,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub(super) fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
-    body.map(|Json(value)| value).map_err(|error| {
-        ApiError::new(error.status(), "invalid_request_error", error.body_text())
-    })
+    body.map(|Json(value)| value)
+        .map_err(|error| ApiError::new(error.status(), "invalid_request_error", error.body_text()))
 }

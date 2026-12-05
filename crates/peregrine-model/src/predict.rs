@@ -44,7 +44,9 @@ impl RouteHistory {
     pub fn new(n_layers: usize, depth: usize) -> RouteHistory {
         let depth = depth.max(1);
         RouteHistory {
-            layers: (0..n_layers).map(|_| VecDeque::with_capacity(depth)).collect(),
+            layers: (0..n_layers)
+                .map(|_| VecDeque::with_capacity(depth))
+                .collect(),
             depth,
         }
     }
@@ -116,7 +118,10 @@ impl RouteHistory {
             return None;
         }
         let n_layers = persisted_layers(v)?;
-        let depth = v.get("depth")?.as_u64().filter(|&d| d as usize <= MAX_PERSISTED_DEPTH)? as usize;
+        let depth = v
+            .get("depth")?
+            .as_u64()
+            .filter(|&d| d as usize <= MAX_PERSISTED_DEPTH)? as usize;
         let layers = v.get("layers")?.as_array()?;
         if layers.len() != n_layers {
             return None;
@@ -193,7 +198,11 @@ pub struct TransitionTable {
 impl TransitionTable {
     /// An empty table for `n_layers`, fingerprinted with `tag`.
     pub fn new(n_layers: usize, tag: String) -> TransitionTable {
-        TransitionTable { tag, n_layers, layers: (0..n_layers).map(|_| HashMap::new()).collect() }
+        TransitionTable {
+            tag,
+            n_layers,
+            layers: (0..n_layers).map(|_| HashMap::new()).collect(),
+        }
     }
 
     /// The config fingerprint this table was built for (staleness check on load).
@@ -257,8 +266,10 @@ impl TransitionTable {
             }
         }
         edges.sort_unstable();
-        let edges: Vec<serde_json::Value> =
-            edges.into_iter().map(|(l, f, t, c)| serde_json::json!([l, f, t, c])).collect();
+        let edges: Vec<serde_json::Value> = edges
+            .into_iter()
+            .map(|(l, f, t, c)| serde_json::json!([l, f, t, c]))
+            .collect();
         serde_json::json!({ "tag": self.tag, "n_layers": self.n_layers, "edges": edges })
     }
 
@@ -269,9 +280,18 @@ impl TransitionTable {
         let mut table = TransitionTable::new(n_layers, tag);
         for e in v.get("edges")?.as_array()? {
             let a = e.as_array()?;
-            let (l, f, t, c) = (a.first()?.as_u64()?, a.get(1)?.as_u64()?, a.get(2)?.as_u64()?, a.get(3)?.as_u64()?);
+            let (l, f, t, c) = (
+                a.first()?.as_u64()?,
+                a.get(1)?.as_u64()?,
+                a.get(2)?.as_u64()?,
+                a.get(3)?.as_u64()?,
+            );
             if let Some(map) = table.layers.get_mut(l as usize) {
-                let slot = map.entry(f as u32).or_default().entry(t as u32).or_insert(0);
+                let slot = map
+                    .entry(f as u32)
+                    .or_default()
+                    .entry(t as u32)
+                    .or_insert(0);
                 // Saturate: a count above u32::MAX would wrap to a small number
                 // and silently invert this edge's ranking.
                 *slot = slot.saturating_add(u32::try_from(c).unwrap_or(u32::MAX));
@@ -300,7 +320,11 @@ type MacroLayer = HashMap<Vec<i32>, (u32, HashMap<Vec<i32>, u32>)>;
 
 impl MacroTable {
     pub fn new(n_layers: usize, tag: String) -> MacroTable {
-        MacroTable { tag, n_layers, layers: (0..n_layers).map(|_| HashMap::new()).collect() }
+        MacroTable {
+            tag,
+            n_layers,
+            layers: (0..n_layers).map(|_| HashMap::new()).collect(),
+        }
     }
 
     pub fn tag(&self) -> &str {
@@ -317,7 +341,9 @@ impl MacroTable {
     /// Record one step at `layer`: same set as before → dwell; different → a
     /// state transition `prev → cur`.
     pub fn observe(&mut self, layer: usize, prev: &[i32], cur: &[i32]) {
-        let Some(map) = self.layers.get_mut(layer) else { return };
+        let Some(map) = self.layers.get_mut(layer) else {
+            return;
+        };
         let (p, c) = (Self::canon(prev), Self::canon(cur));
         if p.is_empty() {
             return;
@@ -337,9 +363,13 @@ impl MacroTable {
     /// own members are predicted; otherwise the most-likely next state's
     /// members. Scores are the supporting counts. Empty for unseen states.
     pub fn predict_layer(&self, layer: usize, current: &[i32]) -> Vec<(u32, u32)> {
-        let Some(map) = self.layers.get(layer) else { return Vec::new() };
+        let Some(map) = self.layers.get(layer) else {
+            return Vec::new();
+        };
         let cur = Self::canon(current);
-        let Some((dwell, next)) = map.get(&cur) else { return Vec::new() };
+        let Some((dwell, next)) = map.get(&cur) else {
+            return Vec::new();
+        };
         let best_exit = next.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)));
         match best_exit {
             Some((exit_set, &exit_count)) if exit_count > *dwell => {
@@ -360,8 +390,10 @@ impl MacroTable {
                 .map(|(set, (dwell, next))| {
                     let mut exits: Vec<(&Vec<i32>, &u32)> = next.iter().collect();
                     exits.sort_by(|a, b| a.0.cmp(b.0));
-                    let exits_json: Vec<serde_json::Value> =
-                        exits.into_iter().map(|(s, c)| serde_json::json!([s, c])).collect();
+                    let exits_json: Vec<serde_json::Value> = exits
+                        .into_iter()
+                        .map(|(s, c)| serde_json::json!([s, c]))
+                        .collect();
                     serde_json::json!([set, dwell, exits_json])
                 })
                 .collect();
@@ -382,7 +414,12 @@ impl MacroTable {
                 if a.len() != 3 {
                     return None;
                 }
-                let set: Vec<i32> = a[0].as_array()?.iter().filter_map(|x| x.as_i64()).map(|x| x as i32).collect();
+                let set: Vec<i32> = a[0]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|x| x.as_i64())
+                    .map(|x| x as i32)
+                    .collect();
                 let dwell = a[1].as_u64()? as u32;
                 let mut next = HashMap::new();
                 for exit in a[2].as_array()? {
@@ -390,7 +427,12 @@ impl MacroTable {
                     if e.len() != 2 {
                         return None;
                     }
-                    let es: Vec<i32> = e[0].as_array()?.iter().filter_map(|x| x.as_i64()).map(|x| x as i32).collect();
+                    let es: Vec<i32> = e[0]
+                        .as_array()?
+                        .iter()
+                        .filter_map(|x| x.as_i64())
+                        .map(|x| x as i32)
+                        .collect();
                     next.insert(es, e[1].as_u64()? as u32);
                 }
                 map.insert(set, (dwell, next));
@@ -419,7 +461,11 @@ pub struct CoActivation {
 
 impl CoActivation {
     pub fn new(n_layers: usize) -> CoActivation {
-        CoActivation { n_layers, pairs: HashMap::new(), frames: 0 }
+        CoActivation {
+            n_layers,
+            pairs: HashMap::new(),
+            frames: 0,
+        }
     }
 
     /// Record one forward's routed set for `layer`. Call once per layer per
@@ -436,7 +482,11 @@ impl CoActivation {
                 if b < 0 {
                     continue;
                 }
-                let (lo, hi) = if a < b { (a as u32, b as u32) } else { (b as u32, a as u32) };
+                let (lo, hi) = if a < b {
+                    (a as u32, b as u32)
+                } else {
+                    (b as u32, a as u32)
+                };
                 let slot = self.pairs.entry((layer as u32, lo, hi)).or_insert(0);
                 *slot = slot.saturating_add(1);
             }
@@ -446,6 +496,15 @@ impl CoActivation {
     /// Advance the forward counter (rate denominator).
     pub fn note_forward(&mut self) {
         self.frames = self.frames.saturating_add(1);
+    }
+
+    /// A copy of the full `(layer, lo, hi) -> co-firing count` table.
+    ///
+    /// Exists for the joint-eviction publish (`COLI_JOINT_EVICTION`): the
+    /// warm cache's victim score wants raw counts, not the fused-pairs view,
+    /// and the field is private so callers cannot reach past this accessor.
+    pub fn pair_table(&self) -> HashMap<(u32, u32, u32), u32> {
+        self.pairs.clone()
     }
 
     /// Pairs whose co-firing rate ≥ `min_rate`, grouped per layer (sorted for
@@ -472,10 +531,16 @@ impl CoActivation {
 
     /// Serialize (deterministic order). Companion to [`Self::from_json`].
     pub fn to_json(&self) -> serde_json::Value {
-        let mut rows: Vec<(u32, u32, u32, u32)> =
-            self.pairs.iter().map(|(&(l, a, b), &c)| (l, a, b, c)).collect();
+        let mut rows: Vec<(u32, u32, u32, u32)> = self
+            .pairs
+            .iter()
+            .map(|(&(l, a, b), &c)| (l, a, b, c))
+            .collect();
         rows.sort_unstable();
-        let rows: Vec<serde_json::Value> = rows.into_iter().map(|(l, a, b, c)| serde_json::json!([l, a, b, c])).collect();
+        let rows: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|(l, a, b, c)| serde_json::json!([l, a, b, c]))
+            .collect();
         serde_json::json!({ "n_layers": self.n_layers, "frames": self.frames, "pairs": rows })
     }
 
@@ -490,8 +555,12 @@ impl CoActivation {
             if a.len() != 4 {
                 return None;
             }
-            let (l, lo, hi, c) =
-                (a[0].as_u64()? as u32, a[1].as_u64()? as u32, a[2].as_u64()? as u32, a[3].as_u64()? as u32);
+            let (l, lo, hi, c) = (
+                a[0].as_u64()? as u32,
+                a[1].as_u64()? as u32,
+                a[2].as_u64()? as u32,
+                a[3].as_u64()? as u32,
+            );
             t.pairs.insert((l, lo, hi), c);
         }
         Some(t)
@@ -505,7 +574,10 @@ pub enum PredictSource {
     /// Recency-weighted vote over recent routing history.
     Momentum(Momentum),
     /// Offline transition automaton, with a momentum fallback for unseen states.
-    Automaton { table: Arc<TransitionTable>, fallback: Momentum },
+    Automaton {
+        table: Arc<TransitionTable>,
+        fallback: Momentum,
+    },
     /// Phase-aware wrapper: delegate to `inner` normally, but when a phase-shift
     /// is detected (Jaccard distance between the newest two frames exceeds
     /// `threshold_bp / 10000`), add `boost` to every expert in the newest frame
@@ -516,11 +588,18 @@ pub enum PredictSource {
     /// `boost` only does the thing the name promises if it outranks the momentum
     /// scale; build it with [`phase_boost`] rather than picking a number, and see
     /// `phase_boost_outranks_every_stale_expert` for what a too-small one costs.
-    PhaseAware { inner: Box<PredictSource>, threshold_bp: u32, boost: u32 },
+    PhaseAware {
+        inner: Box<PredictSource>,
+        threshold_bp: u32,
+        boost: u32,
+    },
     /// Macro-state wrapper: blend the offline [`MacroTable`]'s dwell/transition
     /// prediction (state-level, stronger than per-frame momentum during a dwell)
     /// into `inner`'s scores. Unseen states fall back to `inner` alone.
-    WithMacro { table: Arc<MacroTable>, inner: Box<PredictSource> },
+    WithMacro {
+        table: Arc<MacroTable>,
+        inner: Box<PredictSource>,
+    },
 }
 
 impl Default for PredictSource {
@@ -556,7 +635,11 @@ impl PredictSource {
                 }
                 scores
             }
-            PredictSource::PhaseAware { inner, threshold_bp, boost } => {
+            PredictSource::PhaseAware {
+                inner,
+                threshold_bp,
+                boost,
+            } => {
                 let mut scores = inner.predict_layer(layer, hist);
                 // Cheap two-frame phase check: distance between the newest two
                 // frames. A bump above `threshold` means routing just shifted —
@@ -615,7 +698,11 @@ fn momentum_vote(layer: usize, hist: &RouteHistory, m: &Momentum) -> Vec<(u32, u
     if total == 0 {
         return Vec::new();
     }
-    let considered = if m.window == 0 { total } else { m.window.min(total) };
+    let considered = if m.window == 0 {
+        total
+    } else {
+        m.window.min(total)
+    };
     // `scores` holds one entry per distinct expert (a small set — the routed union
     // per layer). A linear probe keeps the order deterministic without hashing.
     let mut scores: Vec<(u32, u32)> = Vec::new();
@@ -814,14 +901,20 @@ mod tests {
         let mut co = CoActivation::new(2);
         // 10 forwards: experts 1 & 2 always together on layer 1; 3 joins half the time.
         for i in 0..10 {
-            let set = if i % 2 == 0 { vec![1, 2, 3] } else { vec![1, 2] };
+            let set = if i % 2 == 0 {
+                vec![1, 2, 3]
+            } else {
+                vec![1, 2]
+            };
             co.observe(1, &set);
             co.note_forward();
         }
         let fused = co.fused_pairs(0.9);
         assert_eq!(fused[1], vec![(1, 2)], "only the always-pair clears 0.9");
         let loose = co.fused_pairs(0.4);
-        assert!(loose[1].contains(&(1, 2)) && loose[1].contains(&(1, 3)) && loose[1].contains(&(2, 3)));
+        assert!(
+            loose[1].contains(&(1, 2)) && loose[1].contains(&(1, 3)) && loose[1].contains(&(2, 3))
+        );
         // round trip
         let j = co.to_json();
         let co2 = CoActivation::from_json(&j);
@@ -837,7 +930,10 @@ mod tests {
         let mut co = CoActivation::new(1);
         co.observe(0, &[1, 2]);
         co.note_forward();
-        assert!(co.fused_pairs(0.5)[0].is_empty(), "too few frames → no fusion signal");
+        assert!(
+            co.fused_pairs(0.5)[0].is_empty(),
+            "too few frames → no fusion signal"
+        );
     }
 
     #[test]
@@ -851,7 +947,11 @@ mod tests {
         let inner = Box::new(PredictSource::Momentum(Momentum { window: 0 }));
         // 6000 bp = 0.6 threshold; boost weight = 100 (bigger than any per-frame
         // momentum weight for depth-4 history, so it dominates the ranking).
-        let src = PredictSource::PhaseAware { inner, threshold_bp: 6000, boost: 100 };
+        let src = PredictSource::PhaseAware {
+            inner,
+            threshold_bp: 6000,
+            boost: 100,
+        };
         let ranked = src.predict_layer(0, &h);
         // 9, 8, 7 (the newest frame) should be ranked above 1, 2, 3.
         let top3: Vec<u32> = ranked.iter().take(3).map(|&(e, _)| e).collect();
@@ -873,7 +973,10 @@ mod tests {
             boost: 100,
         };
         let got = src.predict_layer(0, &h);
-        assert_eq!(got, expected, "steady-state PhaseAware == inner passthrough");
+        assert_eq!(
+            got, expected,
+            "steady-state PhaseAware == inner passthrough"
+        );
     }
 
     #[test]
@@ -914,7 +1017,11 @@ mod tests {
         assert_eq!(phase_boost(0), 0, "no history → no boost to give");
         assert_eq!(phase_boost(1), 1);
         assert_eq!(phase_boost(4), 10, "depth-4 momentum tops out at 4+3+2+1");
-        assert_eq!(phase_boost(usize::MAX), u32::MAX, "saturates instead of wrapping");
+        assert_eq!(
+            phase_boost(usize::MAX),
+            u32::MAX,
+            "saturates instead of wrapping"
+        );
     }
 
     #[test]
@@ -924,7 +1031,11 @@ mod tests {
         let mut h = RouteHistory::new(1, 1);
         h.push_layer(0, vec![7, 2, 5]);
         let src = PredictSource::default();
-        let mut got: Vec<u32> = src.predict_layer(0, &h).into_iter().map(|(e, _)| e).collect();
+        let mut got: Vec<u32> = src
+            .predict_layer(0, &h)
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect();
         got.sort_unstable();
         assert_eq!(got, vec![2, 5, 7]);
     }
@@ -991,8 +1102,16 @@ mod tests {
 
     #[test]
     fn tuner_clamps_initial_and_floors_dmax() {
-        assert_eq!(PrefetchTuner::new(99, 4).distance(), 4, "initial clamped to d_max");
-        assert_eq!(PrefetchTuner::new(0, 0).distance(), 1, "d_max and initial floored at 1");
+        assert_eq!(
+            PrefetchTuner::new(99, 4).distance(),
+            4,
+            "initial clamped to d_max"
+        );
+        assert_eq!(
+            PrefetchTuner::new(0, 0).distance(),
+            1,
+            "d_max and initial floored at 1"
+        );
     }
 
     #[test]
@@ -1005,10 +1124,19 @@ mod tests {
         }
         let ranked = t.predict_layer(1, &[1, 2]);
         let top: Vec<u32> = ranked.iter().take(2).map(|(e, _)| *e).collect();
-        assert!(top.contains(&3) && top.contains(&4), "predicts the recurring next set, got {ranked:?}");
+        assert!(
+            top.contains(&3) && top.contains(&4),
+            "predicts the recurring next set, got {ranked:?}"
+        );
         // strength scales with count: each of 3,4 got 2 froms × 5 obs = 10.
-        assert_eq!(ranked.iter().find(|(e, _)| *e == 3).map(|(_, s)| *s), Some(10));
-        assert!(t.predict_layer(1, &[9]).is_empty(), "unseen state predicts nothing");
+        assert_eq!(
+            ranked.iter().find(|(e, _)| *e == 3).map(|(_, s)| *s),
+            Some(10)
+        );
+        assert!(
+            t.predict_layer(1, &[9]).is_empty(),
+            "unseen state predicts nothing"
+        );
     }
 
     #[test]
@@ -1035,8 +1163,16 @@ mod tests {
             table: Arc::new(TransitionTable::new(2, "t".into())),
             fallback: Momentum::default(),
         };
-        let mut got: Vec<u32> = src.predict_layer(1, &h).into_iter().map(|(e, _)| e).collect();
+        let mut got: Vec<u32> = src
+            .predict_layer(1, &h)
+            .into_iter()
+            .map(|(e, _)| e)
+            .collect();
         got.sort_unstable();
-        assert_eq!(got, vec![7, 8], "unseen automaton state falls back to momentum");
+        assert_eq!(
+            got,
+            vec![7, 8],
+            "unseen automaton state falls back to momentum"
+        );
     }
 }

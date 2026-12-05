@@ -35,7 +35,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0 >> 33
     }
 }
@@ -60,14 +63,23 @@ impl BanditScheduler {
         let mut arms = Vec::new();
         for &d in &[2usize, 4, 8] {
             for &w in &[w_lo, w_hi] {
-                let arm = KnobArm { prefetch_distance: d, workers: w };
+                let arm = KnobArm {
+                    prefetch_distance: d,
+                    workers: w,
+                };
                 if !arms.contains(&arm) {
                     arms.push(arm);
                 }
             }
         }
         let n = arms.len();
-        BanditScheduler { arms, value: vec![0.0; n], pulls: vec![0; n], current: 0, rng: Lcg(seed) }
+        BanditScheduler {
+            arms,
+            value: vec![0.0; n],
+            pulls: vec![0; n],
+            current: 0,
+            rng: Lcg(seed),
+        }
     }
 
     /// Pick the next arm: explore with probability `ε = 1/(1+total_pulls/16)`
@@ -88,7 +100,11 @@ impl BanditScheduler {
             self.value
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then(b.0.cmp(&a.0)))
+                .max_by(|a, b| {
+                    a.1.partial_cmp(b.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(b.0.cmp(&a.0))
+                })
                 .map(|(i, _)| i)
                 .unwrap_or(0)
         };
@@ -100,7 +116,11 @@ impl BanditScheduler {
         let r = 1e6 / decode_us.max(1) as f32;
         let i = self.current;
         self.pulls[i] = self.pulls[i].saturating_add(1);
-        self.value[i] = if self.pulls[i] == 1 { r } else { 0.8 * self.value[i] + 0.2 * r };
+        self.value[i] = if self.pulls[i] == 1 {
+            r
+        } else {
+            0.8 * self.value[i] + 0.2 * r
+        };
     }
 
     /// The best-known arm (exploit-only view, for introspection).
@@ -109,7 +129,11 @@ impl BanditScheduler {
             .value
             .iter()
             .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then(b.0.cmp(&a.0)))
+            .max_by(|a, b| {
+                a.1.partial_cmp(b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.0.cmp(&a.0))
+            })
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.arms[i]
@@ -128,7 +152,9 @@ impl BanditScheduler {
     /// Restore value/pull statistics for matching arms (mismatched arms keep
     /// their fresh zeros — a changed grid degrades gracefully).
     pub fn restore(&mut self, v: &serde_json::Value) {
-        let Some(arms) = v.get("arms").and_then(|a| a.as_array()) else { return };
+        let Some(arms) = v.get("arms").and_then(|a| a.as_array()) else {
+            return;
+        };
         for row in arms {
             let Some(a) = row.as_array() else { continue };
             if a.len() != 4 {
@@ -150,7 +176,10 @@ impl BanditScheduler {
                 // infinite, and comparisons against NaN never displace it.
                 let v32 = val as f32;
                 if !v32.is_finite() {
-                    peregrine_io::note_advisory_err("bandit policy value rejected", &"non-finite after f32 conversion");
+                    peregrine_io::note_advisory_err(
+                        "bandit policy value rejected",
+                        &"non-finite after f32 conversion",
+                    );
                     continue;
                 }
                 self.value[i] = v32;
@@ -175,7 +204,10 @@ impl QState {
             Bias::TowardCpu => 2,
             Bias::TowardGpu => 3,
         };
-        QState { bias: b, stability: u8::from(entropy > 0.7) }
+        QState {
+            bias: b,
+            stability: u8::from(entropy > 0.7),
+        }
     }
 }
 
@@ -189,8 +221,13 @@ pub enum QAction {
     WorkersDown,
 }
 
-pub const Q_ACTIONS: [QAction; 5] =
-    [QAction::Hold, QAction::PrefetchUp, QAction::PrefetchDown, QAction::WorkersUp, QAction::WorkersDown];
+pub const Q_ACTIONS: [QAction; 5] = [
+    QAction::Hold,
+    QAction::PrefetchUp,
+    QAction::PrefetchDown,
+    QAction::WorkersUp,
+    QAction::WorkersDown,
+];
 
 /// Tabular Q-learning over 8 states × 5 actions. Reward = latency improvement
 /// vs the previous forward (positive = faster). α = 0.3, γ = 0.5, ε decays with
@@ -206,7 +243,13 @@ pub struct QScheduler {
 
 impl QScheduler {
     pub fn new(seed: u64) -> QScheduler {
-        QScheduler { q: vec![[0.0; 5]; 8], visits: vec![0; 8], last: None, prev_latency_us: None, rng: Lcg(seed) }
+        QScheduler {
+            q: vec![[0.0; 5]; 8],
+            visits: vec![0; 8],
+            last: None,
+            prev_latency_us: None,
+            rng: Lcg(seed),
+        }
     }
 
     fn state_index(s: QState) -> usize {
@@ -225,7 +268,12 @@ impl QScheduler {
         } else {
             let row = &self.q[si];
             (0..5)
-                .max_by(|&a, &b| row[a].partial_cmp(&row[b]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a)))
+                .max_by(|&a, &b| {
+                    row[a]
+                        .partial_cmp(&row[b])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(b.cmp(&a))
+                })
                 .unwrap_or(0)
         };
         self.last = Some((si, ai));
@@ -257,14 +305,22 @@ impl QScheduler {
     pub fn greedy(&self, state: QState) -> QAction {
         let row = &self.q[Self::state_index(state)];
         let ai = (0..5)
-            .max_by(|&a, &b| row[a].partial_cmp(&row[b]).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a)))
+            .max_by(|&a, &b| {
+                row[a]
+                    .partial_cmp(&row[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.cmp(&a))
+            })
             .unwrap_or(0);
         Q_ACTIONS[ai]
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        let rows: Vec<serde_json::Value> =
-            self.q.iter().map(|row| serde_json::json!(row.to_vec())).collect();
+        let rows: Vec<serde_json::Value> = self
+            .q
+            .iter()
+            .map(|row| serde_json::json!(row.to_vec()))
+            .collect();
         serde_json::json!({ "kind": "q", "q": rows, "visits": self.visits })
     }
 
@@ -303,10 +359,16 @@ pub enum LearnMode {
 }
 
 pub fn learn_mode() -> Option<LearnMode> {
-    if matches!(std::env::var("COLI_LEARN_SCHED").as_deref(), Ok("1") | Ok("true")) {
+    if matches!(
+        std::env::var("COLI_LEARN_SCHED").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
         return Some(LearnMode::Bandit);
     }
-    if matches!(std::env::var("COLI_RL_SCHED").as_deref(), Ok("1") | Ok("true")) {
+    if matches!(
+        std::env::var("COLI_RL_SCHED").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
         return Some(LearnMode::Q);
     }
     None
@@ -330,7 +392,13 @@ impl Learner {
     /// Choose the next knob configuration given the current state signals.
     /// The Q learner emits deltas; they are resolved against `cur` here so both
     /// learners return an absolute [`KnobArm`].
-    pub fn choose(&mut self, bias: Bias, entropy: f32, cur: KnobArm, max_workers: usize) -> KnobArm {
+    pub fn choose(
+        &mut self,
+        bias: Bias,
+        entropy: f32,
+        cur: KnobArm,
+        max_workers: usize,
+    ) -> KnobArm {
         // Whatever either learner proposes is clamped to the caller's ceiling
         // below. That ceiling carries the thermal/power governor's decision, so
         // a learned policy can only choose *within* the safe envelope — even
@@ -342,8 +410,12 @@ impl Learner {
                 let mut next = cur;
                 match a {
                     QAction::Hold => {}
-                    QAction::PrefetchUp => next.prefetch_distance = (cur.prefetch_distance + 1).min(16),
-                    QAction::PrefetchDown => next.prefetch_distance = cur.prefetch_distance.saturating_sub(1).max(1),
+                    QAction::PrefetchUp => {
+                        next.prefetch_distance = (cur.prefetch_distance + 1).min(16)
+                    }
+                    QAction::PrefetchDown => {
+                        next.prefetch_distance = cur.prefetch_distance.saturating_sub(1).max(1)
+                    }
                     // (floors intentionally match the engine's applied range —
                     // see `publish_lane_timings`, which no longer re-floors)
                     QAction::WorkersUp => next.workers = (cur.workers + 1).min(max_workers),
@@ -352,7 +424,10 @@ impl Learner {
                     // `max_workers`, so up/down oscillated around an
                     // unreachable target.
                     QAction::WorkersDown => {
-                        next.workers = cur.workers.saturating_sub(1).clamp(2.min(max_workers.max(1)), max_workers.max(1))
+                        next.workers = cur
+                            .workers
+                            .saturating_sub(1)
+                            .clamp(2.min(max_workers.max(1)), max_workers.max(1))
                     }
                 }
                 next
@@ -398,10 +473,18 @@ mod tests {
         // Synthetic world: arms with prefetch_distance 8 are 4× faster.
         for _ in 0..400 {
             let arm = b.choose();
-            let latency = if arm.prefetch_distance == 8 { 1_000 } else { 4_000 };
+            let latency = if arm.prefetch_distance == 8 {
+                1_000
+            } else {
+                4_000
+            };
             b.reward(latency);
         }
-        assert_eq!(b.best().prefetch_distance, 8, "bandit must find the fast arm");
+        assert_eq!(
+            b.best().prefetch_distance,
+            8,
+            "bandit must find the fast arm"
+        );
     }
 
     #[test]
@@ -409,7 +492,11 @@ mod tests {
         let mut b = BanditScheduler::new(8, 42);
         for _ in 0..100 {
             let arm = b.choose();
-            b.reward(if arm.prefetch_distance == 8 { 1_000 } else { 4_000 });
+            b.reward(if arm.prefetch_distance == 8 {
+                1_000
+            } else {
+                4_000
+            });
         }
         let j = b.to_json();
         let mut b2 = BanditScheduler::new(8, 7);
@@ -420,7 +507,10 @@ mod tests {
     #[test]
     fn q_learns_the_rewarded_action() {
         let mut q = QScheduler::new(11);
-        let s = QState { bias: 2, stability: 0 };
+        let s = QState {
+            bias: 2,
+            stability: 0,
+        };
         // Synthetic world: WorkersUp halves latency, everything else doubles it.
         for _ in 0..600 {
             let a = q.choose(s);
@@ -430,13 +520,20 @@ mod tests {
             };
             q.reward(latency, s);
         }
-        assert_eq!(q.greedy(s), QAction::WorkersUp, "Q must converge on the rewarded action");
+        assert_eq!(
+            q.greedy(s),
+            QAction::WorkersUp,
+            "Q must converge on the rewarded action"
+        );
     }
 
     #[test]
     fn q_round_trips() {
         let mut q = QScheduler::new(11);
-        let s = QState { bias: 1, stability: 1 };
+        let s = QState {
+            bias: 1,
+            stability: 1,
+        };
         for _ in 0..100 {
             q.choose(s);
             q.reward(3_000, s);
@@ -454,17 +551,28 @@ mod tests {
         // return an absolute arm, so the engine overwrote every throttle with
         // the learner's choice in the same call that applied it.
         let ceiling = 3usize;
-        let cur = KnobArm { prefetch_distance: 4, workers: 8 };
+        let cur = KnobArm {
+            prefetch_distance: 4,
+            workers: 8,
+        };
         let mut bandit = Learner::Bandit(BanditScheduler::new(16, 7));
         for _ in 0..64 {
             let arm = bandit.choose(Bias::Balanced, 0.5, cur, ceiling);
-            assert!(arm.workers <= ceiling, "bandit chose {} > ceiling {ceiling}", arm.workers);
+            assert!(
+                arm.workers <= ceiling,
+                "bandit chose {} > ceiling {ceiling}",
+                arm.workers
+            );
             bandit.reward(1000, Bias::Balanced, 0.5);
         }
         let mut q = Learner::Q(QScheduler::new(7));
         for _ in 0..64 {
             let arm = q.choose(Bias::Balanced, 0.5, cur, ceiling);
-            assert!(arm.workers <= ceiling, "Q chose {} > ceiling {ceiling}", arm.workers);
+            assert!(
+                arm.workers <= ceiling,
+                "Q chose {} > ceiling {ceiling}",
+                arm.workers
+            );
             q.reward(1000, Bias::Balanced, 0.5);
         }
     }
@@ -497,12 +605,20 @@ mod tests {
                 .filter_map(|r| r.as_array())
                 .filter_map(|a| a.get(2))
                 .all(|v| v.as_f64().is_some_and(|f| f.is_finite()));
-            assert!(all_finite, "no non-finite value may survive a restore: {rows:?}");
+            assert!(
+                all_finite,
+                "no non-finite value may survive a restore: {rows:?}"
+            );
         }
 
         let mut q = QScheduler::new(3);
-        q.restore(&serde_json::json!({ "q": [[f64::MAX * 10.0, 0.0, 0.0, 0.0, 0.0]], "visits": [1] }));
-        let s = QState { bias: 0, stability: 0 };
+        q.restore(
+            &serde_json::json!({ "q": [[f64::MAX * 10.0, 0.0, 0.0, 0.0, 0.0]], "visits": [1] }),
+        );
+        let s = QState {
+            bias: 0,
+            stability: 0,
+        };
         for _ in 0..16 {
             q.reward(1000, s);
         }
@@ -523,7 +639,9 @@ mod tests {
     fn deterministic_given_seed() {
         let run = || {
             let mut b = BanditScheduler::new(4, 99);
-            (0..50).map(|_| b.choose().prefetch_distance).collect::<Vec<_>>()
+            (0..50)
+                .map(|_| b.choose().prefetch_distance)
+                .collect::<Vec<_>>()
         };
         assert_eq!(run(), run(), "seeded LCG → reproducible choices");
     }

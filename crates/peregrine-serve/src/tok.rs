@@ -1,21 +1,74 @@
-//! Serving tokenizers share one interface. Gigatoken handles supported
-//! ByteLevel BPE tokenizers and shares an immutable vocabulary for decoding.
-//! The Hugging Face backend handles the other supported tokenizer.json formats.
+//! Serving tokenizers share one interface. The vendored gigatoken BPE engine
+//! (`peregrine-token`) is the primary runtime tokenizer: supported ByteLevel
+//! BPE tokenizers load it directly, and the Hugging Face backend handles the
+//! other supported `tokenizer.json` formats. Correctness is gated by the
+//! id-for-id parity suite against the HF `tokenizers` oracle (dev-dependency
+//! only, see `tests/tokenizer_parity.rs`).
+//!
+//! Forked gigatoken instances are process-persistent in [`TokenBackend`]'s
+//! shard pool, so each shard's pretoken memo cache warms **across requests**
+//! — a repeated chat-template prefix encodes from cache. One instance would
+//! serialize every concurrent request on a single lock; the pool spreads
+//! encodes round-robin instead (each shard's memo learns independently).
+//! Streaming decode does NOT take a shard per token: each stream takes a
+//! [`DecodeHandle`] (an `Arc` view of the immutable vocab) once and decodes
+//! at token rate with no shared state — N concurrent streams would otherwise
+//! contend at token frequency for what is a read of an immutable table.
 
 use peregrine_core::{Context, Error};
 use peregrine_token::{DecodeHandle, GigaTokenizer};
 
+/// Shard count for [`TokenBackend`]'s gigatoken lane: `COLI_TOKENIZER_WORKERS`,
+/// default the machine's parallelism capped at 8. Each shard is a `fork` sharing
+/// the immutable model data (`Arc`) with its own memo cache (~MBs), so the
+/// default costs tens of MB against GBs of model weights. More shards absorb
+/// bigger arrival bursts in parallel; fewer warm their memo caches faster
+/// (each shard learns prefixes independently — same steady state, N× slower
+/// warmup). Floor 1: a single shard is the historical behavior.
+fn tokenizer_workers() -> usize {
+    std::env::var("COLI_TOKENIZER_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(8))
+                .unwrap_or(4)
+        })
+        .max(1)
+}
+
+/// The process-wide tokenizer. The gigatoken lane is a pool of forked
+/// [`GigaTokenizer`]s behind one mutex each: `encode` is `&mut` (the pretoken
+/// memo cache learns), so one instance serialized every concurrent request on
+/// a single lock — a burst of B arrivals parked B blocking-pool threads for
+/// whole encodes. Forks share the immutable model data and carry independent
+/// memos (pure memoization, so ids are unaffected — see `encode_batch`'s
+/// identical guarantee), and a round-robin cursor spreads concurrent encodes
+/// across shards. More concurrent encodes than shards share one exactly like
+/// before: never wrong, just briefly serial. Decode paths route through the
+/// same cursor; `decode` itself is `&self`-immutable, so even the lock
+/// acquisition is the only shared cost there.
+///
+/// The Hugging Face lane serves tokenizers gigatoken cannot load (WordPiece and
+/// other non-ByteLevel-BPE `tokenizer.json` flavors); it stays single-instance
+/// because `tokenizers::Tokenizer::encode` is `&self` and needs no such pool.
 pub enum TokenBackend {
     Giga {
-        encoder: Box<parking_lot::Mutex<GigaTokenizer>>,
-        vocab: DecodeHandle,
+        shards: Box<[parking_lot::Mutex<GigaTokenizer>]>,
+        cursor: std::sync::atomic::AtomicUsize,
     },
     HuggingFace(Box<tokenizers::Tokenizer>),
 }
 
 impl TokenBackend {
+    /// Construct from the model dir's `tokenizer.json`. Logs the vocab size to
+    /// stderr (a server boots once; the operator should see the tokenizer came
+    /// up).
     pub fn load(dir: &std::path::Path) -> Result<TokenBackend, Error> {
         let path = dir.join("tokenizer.json");
+        // Through the ring like every other file the engine opens; the
+        // helper falls back to `pread` on a host without io_uring.
         let bytes = peregrine_io::read_file(&path).ctx(|| path.display().to_string())?;
         Self::from_bytes(&bytes)
     }
@@ -23,24 +76,55 @@ impl TokenBackend {
     fn from_bytes(bytes: &[u8]) -> Result<TokenBackend, Error> {
         match GigaTokenizer::from_hf_json_bytes(bytes) {
             Ok(encoder) => {
-                let vocab = encoder.decode_handle();
-                eprintln!("[tokenizer] gigatoken BPE active, vocab={}", encoder.vocab_size());
-                Ok(Self::Giga { encoder: Box::new(parking_lot::Mutex::new(encoder)), vocab })
+                let n = tokenizer_workers();
+                eprintln!(
+                    "[tokenizer] gigatoken BPE active, vocab={}, encode_shards={n}",
+                    encoder.vocab_size()
+                );
+                Ok(Self::sharded(encoder, n))
             }
             Err(fast_error) => {
                 let tokenizer = tokenizers::Tokenizer::from_bytes(bytes).map_err(|error| {
                     Error::Format(format!("tokenizer.json: {error} (gigatoken: {fast_error})"))
                 })?;
-                eprintln!("[tokenizer] Hugging Face active, vocab={}", tokenizer.get_vocab_size(true));
+                eprintln!(
+                    "[tokenizer] Hugging Face active, vocab={}",
+                    tokenizer.get_vocab_size(true)
+                );
                 Ok(Self::HuggingFace(Box::new(tokenizer)))
             }
         }
     }
 
+    /// Pool `base` into `n` shards (shard 0 is `base` itself, the rest forks).
+    /// `n` floors at 1. Forking is boot-time work; steady state pays nothing.
+    fn sharded(base: GigaTokenizer, n: usize) -> TokenBackend {
+        let mut shards = vec![parking_lot::Mutex::new(base)];
+        while shards.len() < n.max(1) {
+            // One-time at construction; contention here is impossible yet.
+            let forked = shards[0].lock().fork();
+            shards.push(parking_lot::Mutex::new(forked));
+        }
+        TokenBackend::Giga {
+            shards: shards.into_boxed_slice(),
+            cursor: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Next gigatoken shard, round-robin. Cursor overflow wraps (`fetch_add`
+    /// wraps by definition); the modulo keeps every value a valid index.
+    fn shard(&self) -> parking_lot::MutexGuard<'_, GigaTokenizer> {
+        let TokenBackend::Giga { shards, cursor } = self else {
+            unreachable!("gigatoken shard requested on the Hugging Face backend")
+        };
+        let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % shards.len();
+        shards[i].lock()
+    }
+
     /// Encode `text` to token ids.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         match self {
-            Self::Giga { encoder, .. } => Ok(encoder.lock().encode(text)),
+            Self::Giga { .. } => Ok(self.shard().encode(text)),
             // The server already renders the model's conversation template.
             Self::HuggingFace(tokenizer) => tokenizer
                 .encode(text, false)
@@ -53,17 +137,9 @@ impl TokenBackend {
     /// path). Streaming callers want [`IncrementalDecoder`] instead.
     pub fn decode(&self, ids: &[u32]) -> Result<String, Error> {
         match self {
-            Self::Giga { vocab, .. } => {
-                let mut bytes = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if let Some(piece) = vocab.token_bytes(*id) {
-                        bytes.extend_from_slice(piece);
-                    }
-                }
-                Ok(match String::from_utf8(bytes) {
-                    Ok(text) => text,
-                    Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-                })
+            Self::Giga { .. } => {
+                let bytes = self.shard().decode(ids);
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
             }
             Self::HuggingFace(tokenizer) => tokenizer
                 .decode(ids, false)
@@ -71,9 +147,29 @@ impl TokenBackend {
         }
     }
 
+    /// A lock-free per-token decode view for one stream: one shard acquisition
+    /// here, then [`DecodeHandle::token_bytes`] at token rate with no lock and
+    /// no allocation. Token boundaries do not respect character boundaries, so
+    /// streaming callers must join bytes through [`IncrementalDecoder`].
+    /// Out-of-vocab ids read as `None` (same lenient contract as
+    /// [`Self::decode`]'s skip — a padded `lm_head` can sample one, and the
+    /// inner decoder indexes its vocab directly, so filtering here is what
+    /// makes the documented lenient behavior true (a stale id must not kill
+    /// the stream). The Hugging Face lane has no handle to hand out; its
+    /// streams take the `Buffered` decoder below instead.
+    pub fn decode_handle(&self) -> Option<DecodeHandle> {
+        match self {
+            Self::Giga { .. } => Some(self.shard().decode_handle()),
+            Self::HuggingFace(_) => None,
+        }
+    }
+
     pub fn piece(&self, id: u32) -> Option<String> {
         match self {
-            Self::Giga { vocab, .. } => vocab.token_bytes(id)
+            Self::Giga { .. } => self
+                .shard()
+                .decode_handle()
+                .token_bytes(id)
                 .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
             Self::HuggingFace(tokenizer) => tokenizer.id_to_token(id),
         }
@@ -81,7 +177,10 @@ impl TokenBackend {
 
     pub fn stream(&self) -> StreamDecoder {
         match self {
-            Self::Giga { vocab, .. } => StreamDecoder::Incremental(vocab.clone(), IncrementalDecoder::new()),
+            Self::Giga { .. } => match self.decode_handle() {
+                Some(vocab) => StreamDecoder::Incremental(vocab, IncrementalDecoder::new()),
+                None => StreamDecoder::Buffered,
+            },
             // Some decoders revise the prefix when more tokens arrive, for
             // example when applying WordPiece punctuation cleanup.
             Self::HuggingFace(_) => StreamDecoder::Buffered,
@@ -95,6 +194,14 @@ impl TokenBackend {
             Self::HuggingFace(_) => "huggingface",
         }
     }
+
+    /// Test-only constructor from an already-built tokenizer — the parity
+    /// fixture path, so sptc tests exercise the real tokenizer without a
+    /// model directory on disk.
+    #[cfg(test)]
+    pub(crate) fn from_giga_for_test(t: GigaTokenizer) -> TokenBackend {
+        Self::sharded(t, 1)
+    }
 }
 
 pub enum StreamDecoder {
@@ -105,7 +212,9 @@ pub enum StreamDecoder {
 impl StreamDecoder {
     pub fn push(&mut self, token: u32) -> String {
         match self {
-            Self::Incremental(vocab, decoder) => decoder.push(vocab.token_bytes(token).unwrap_or(&[])),
+            Self::Incremental(vocab, decoder) => {
+                decoder.push(vocab.token_bytes(token).unwrap_or(&[]))
+            }
             Self::Buffered => String::new(),
         }
     }
@@ -143,7 +252,9 @@ pub struct IncrementalDecoder {
 
 impl IncrementalDecoder {
     pub fn new() -> IncrementalDecoder {
-        IncrementalDecoder { pending: Vec::new() }
+        IncrementalDecoder {
+            pending: Vec::new(),
+        }
     }
 
     /// Feed one token's raw bytes; returns the text that is now complete
@@ -194,14 +305,15 @@ impl IncrementalDecoder {
         s
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::{IncrementalDecoder, TokenBackend};
+    use peregrine_token::GigaTokenizer;
 
     #[test]
     fn wordpiece_uses_its_sequence_decoder_for_both_formats() -> Result<(), peregrine_core::Error> {
-        let tokenizer = TokenBackend::from_bytes(br###"{
+        let tokenizer = TokenBackend::from_bytes(
+            br###"{
             "version": "1.0",
             "pre_tokenizer": {"type": "Whitespace"},
             "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": true},
@@ -212,7 +324,8 @@ mod tests {
                 "max_input_chars_per_word": 100,
                 "vocab": {"[UNK]": 0, "hello": 1, "world": 2, "!": 3}
             }
-        }"###)?;
+        }"###,
+        )?;
         assert_eq!(tokenizer.name(), "huggingface");
         let ids = tokenizer.encode("hello world!")?;
         assert_eq!(ids, [1, 2, 3]);
@@ -222,6 +335,84 @@ mod tests {
         assert_eq!(stream.finish(&tokenizer, &ids)?, text);
         assert_eq!(text, "hello world!");
         Ok(())
+    }
+
+    /// The committed GPT-2 fixture both parity suites read — a real BPE
+    /// tokenizer small enough to fork repeatedly in a unit test.
+    fn fixture_tokenizer() -> Result<GigaTokenizer, peregrine_core::Error> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
+        let bytes = std::fs::read(&path)
+            .map_err(|e| peregrine_core::Error::Format(format!("committed GPT-2 fixture: {e}")))?;
+        GigaTokenizer::from_hf_json_bytes(&bytes)
+            .map_err(|e| peregrine_core::Error::Format(format!("fixture is BPE: {e}")))
+    }
+
+    fn sharding_texts() -> Vec<String> {
+        let prefix = "[gMASK]<sop><|user|>Summarize the following: ".to_string();
+        vec![
+            String::new(),
+            "hello".to_string(),
+            "Hello, world!".to_string(),
+            "  leading whitespace\tand\nnewlines  ".to_string(),
+            "naïve café — 你好 world! 🦅🦀".to_string(),
+            prefix.clone() + &"The quick brown fox jumps over the lazy dog. ".repeat(20),
+            // Same prefix twice: the second pass must hit the memo caches.
+            prefix + "Second document, same template prefix.",
+        ]
+    }
+
+    /// Sharded encodes must agree id-for-id with the single instance — the
+    /// memo is pure memoization, so per-shard caches cannot change ids.
+    /// Two rounds: the second exercises the warmed memo on every shard.
+    #[test]
+    fn sharded_encode_matches_single() -> Result<(), peregrine_core::Error> {
+        let texts = sharding_texts();
+        let single = TokenBackend::sharded(fixture_tokenizer()?, 1);
+        let sharded = TokenBackend::sharded(fixture_tokenizer()?, 4);
+        for _ in 0..2 {
+            for t in &texts {
+                let (a, b) = (single.encode(t)?, sharded.encode(t)?);
+                assert_eq!(a, b, "shard divergence on {t:?}");
+            }
+        }
+        // Decodes agree too (round-tripped through one shard's ids).
+        let ids = single.encode(&texts[5])?;
+        assert_eq!(sharded.decode(&ids)?, single.decode(&ids)?);
+        Ok(())
+    }
+
+    /// Concurrent encodes on one shared backend agree with the sequential
+    /// reference: round-robin handout shares no mutable state between shards.
+    #[test]
+    fn sharded_encode_agrees_concurrently() -> Result<(), peregrine_core::Error> {
+        use std::sync::Arc;
+        let texts = sharding_texts();
+        let backend = Arc::new(TokenBackend::sharded(fixture_tokenizer()?, 4));
+        let single = TokenBackend::sharded(fixture_tokenizer()?, 1);
+        let reference: Vec<Vec<u32>> = texts
+            .iter()
+            .map(|t| single.encode(t))
+            .collect::<Result<_, _>>()?;
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let (b, texts) = (Arc::clone(&backend), &texts);
+                handles.push(s.spawn(move || {
+                    texts
+                        .iter()
+                        .map(|t| b.encode(t))
+                        .collect::<Result<Vec<_>, _>>()
+                }));
+            }
+            for h in handles {
+                let got = h
+                    .join()
+                    .map_err(|_| peregrine_core::Error::Format("worker failed".into()))??;
+                assert_eq!(got, reference, "concurrent encode diverged");
+            }
+            Ok::<_, peregrine_core::Error>(())
+        })
     }
 
     /// Feeding bytes one at a time must reproduce the lossy whole-buffer decode.
@@ -245,7 +436,11 @@ mod tests {
         assert_streams_like_lossy(&[&emoji[..1], &emoji[1..2], &emoji[2..3], &emoji[3..]]);
         // Nothing is emitted until the character is complete.
         let mut d = IncrementalDecoder::new();
-        assert_eq!(d.push(&emoji[..3]), "", "incomplete char must not be emitted early");
+        assert_eq!(
+            d.push(&emoji[..3]),
+            "",
+            "incomplete char must not be emitted early"
+        );
         assert_eq!(d.push(&emoji[3..]), "🦅");
     }
 

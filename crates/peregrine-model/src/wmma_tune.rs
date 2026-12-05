@@ -53,14 +53,22 @@ impl TileConfig {
     /// Every fp16 WMMA fragment shape the hardware defines. The tuner explores
     /// exactly these; the CUDA side instantiates exactly these.
     pub const W4A16_LEGAL: [TileConfig; 3] = [
-        TileConfig::W4A16 { m: 16, n: 16, k: 16 },
+        TileConfig::W4A16 {
+            m: 16,
+            n: 16,
+            k: 16,
+        },
         TileConfig::W4A16 { m: 32, n: 8, k: 16 },
         TileConfig::W4A16 { m: 8, n: 32, k: 16 },
     ];
 
     /// The historical shape, and what an unmeasured run executes.
     pub fn default_w4a16() -> TileConfig {
-        TileConfig::W4A16 { m: 16, n: 16, k: 16 }
+        TileConfig::W4A16 {
+            m: 16,
+            n: 16,
+            k: 16,
+        }
     }
 
     /// The only legal int4 Tensor Core fragment; see the variant's note.
@@ -94,7 +102,11 @@ pub struct WmmaTuner {
 
 impl WmmaTuner {
     pub fn new() -> WmmaTuner {
-        WmmaTuner { best: HashMap::new(), ewma_us: HashMap::new(), alpha: 0.3 }
+        WmmaTuner {
+            best: HashMap::new(),
+            ewma_us: HashMap::new(),
+            alpha: 0.3,
+        }
     }
 
     /// Record one measurement. Updates the EWMA and potentially the best tile.
@@ -137,7 +149,8 @@ impl WmmaTuner {
                 return t;
             }
         }
-        self.best_for(shape).unwrap_or_else(TileConfig::default_w4a16)
+        self.best_for(shape)
+            .unwrap_or_else(TileConfig::default_w4a16)
     }
 
     /// Serialize the table (deterministic ordering).
@@ -167,10 +180,17 @@ impl WmmaTuner {
                     arr[2].as_u64(),
                     arr[3].as_u64(),
                 ) {
-                    (Some(a), Some(b), Some(c), Some(d)) => (a as u32, b as u32, c as u16, d as u16),
+                    (Some(a), Some(b), Some(c), Some(d)) => {
+                        (a as u32, b as u32, c as u16, d as u16)
+                    }
                     _ => continue,
                 };
-                let shape = KernelShape { d, i, count, max_rows };
+                let shape = KernelShape {
+                    d,
+                    i,
+                    count,
+                    max_rows,
+                };
                 if let Some(tile) = decode_tile(&arr[4]) {
                     t.best.insert(shape, tile);
                 }
@@ -216,9 +236,22 @@ mod tests {
     #[test]
     fn observe_picks_lowest_ewma_tile() {
         let mut t = WmmaTuner::new();
-        let shape = KernelShape { d: 128, i: 256, count: 8, max_rows: 64 };
-        let a = TileConfig::W4A16 { m: 16, n: 16, k: 16 };
-        let b = TileConfig::W4A16 { m: 32, n: 32, k: 16 };
+        let shape = KernelShape {
+            d: 128,
+            i: 256,
+            count: 8,
+            max_rows: 64,
+        };
+        let a = TileConfig::W4A16 {
+            m: 16,
+            n: 16,
+            k: 16,
+        };
+        let b = TileConfig::W4A16 {
+            m: 32,
+            n: 32,
+            k: 16,
+        };
         // A is faster on average.
         for _ in 0..5 {
             t.observe(shape, a, 100.0);
@@ -234,18 +267,34 @@ mod tests {
         // tried again — the tuner would converge on the tile it started with
         // and report it as a winner.
         let mut t = WmmaTuner::new();
-        let shape = KernelShape { d: 5120, i: 1536, count: 6, max_rows: 1 };
+        let shape = KernelShape {
+            d: 5120,
+            i: 1536,
+            count: 6,
+            max_rows: 1,
+        };
         let mut seen = Vec::new();
         for _ in 0..TileConfig::W4A16_LEGAL.len() {
             let tile = t.select(shape);
-            assert!(!seen.contains(&tile), "select repeated {tile:?} before trying the rest");
+            assert!(
+                !seen.contains(&tile),
+                "select repeated {tile:?} before trying the rest"
+            );
             seen.push(tile);
             // Later tiles are slower, so the first one must win at the end.
             t.observe(shape, tile, 100.0 + 10.0 * seen.len() as f32);
         }
-        assert_eq!(seen.len(), TileConfig::W4A16_LEGAL.len(), "every legal tile must be explored");
+        assert_eq!(
+            seen.len(),
+            TileConfig::W4A16_LEGAL.len(),
+            "every legal tile must be explored"
+        );
         for _ in 0..4 {
-            assert_eq!(t.select(shape), seen[0], "after exploring, select must exploit the winner");
+            assert_eq!(
+                t.select(shape),
+                seen[0],
+                "after exploring, select must exploit the winner"
+            );
         }
     }
 
@@ -255,8 +304,21 @@ mod tests {
         // "win" — otherwise a hand-edited or version-skewed table selects a
         // kernel instantiation that does not exist.
         let mut t = WmmaTuner::new();
-        let shape = KernelShape { d: 64, i: 32, count: 1, max_rows: 1 };
-        t.observe(shape, TileConfig::W4A16 { m: 64, n: 64, k: 16 }, 1.0);
+        let shape = KernelShape {
+            d: 64,
+            i: 32,
+            count: 1,
+            max_rows: 1,
+        };
+        t.observe(
+            shape,
+            TileConfig::W4A16 {
+                m: 64,
+                n: 64,
+                k: 16,
+            },
+            1.0,
+        );
         // Exploration still runs (the illegal tile is not one of the legal
         // three), and every legal tile is offered before anything is exploited.
         assert!(TileConfig::W4A16_LEGAL.contains(&t.select(shape)));
@@ -271,8 +333,26 @@ mod tests {
             assert!(t.w4a16_dims().is_some(), "{t:?} is legal and must dispatch");
         }
         assert_eq!(TileConfig::default_w4a16().w4a16_dims(), Some((16, 16, 16)));
-        assert_eq!(TileConfig::W4A16 { m: 64, n: 64, k: 16 }.w4a16_dims(), None, "not a WMMA shape");
-        assert_eq!(TileConfig::W4A16 { m: 16, n: 16, k: 32 }.w4a16_dims(), None, "K=32 is not fp16 WMMA");
+        assert_eq!(
+            TileConfig::W4A16 {
+                m: 64,
+                n: 64,
+                k: 16
+            }
+            .w4a16_dims(),
+            None,
+            "not a WMMA shape"
+        );
+        assert_eq!(
+            TileConfig::W4A16 {
+                m: 16,
+                n: 16,
+                k: 32
+            }
+            .w4a16_dims(),
+            None,
+            "K=32 is not fp16 WMMA"
+        );
         assert_eq!(
             TileConfig::default_int4tc().w4a16_dims(),
             None,
@@ -283,10 +363,30 @@ mod tests {
     #[test]
     fn json_round_trip() {
         let mut t = WmmaTuner::new();
-        let shape = KernelShape { d: 128, i: 256, count: 8, max_rows: 64 };
-        t.observe(shape, TileConfig::W4A16 { m: 16, n: 16, k: 16 }, 100.0);
+        let shape = KernelShape {
+            d: 128,
+            i: 256,
+            count: 8,
+            max_rows: 64,
+        };
+        t.observe(
+            shape,
+            TileConfig::W4A16 {
+                m: 16,
+                n: 16,
+                k: 16,
+            },
+            100.0,
+        );
         let j = t.to_json();
         let t2 = WmmaTuner::from_json(&j);
-        assert_eq!(t2.best_for(shape), Some(TileConfig::W4A16 { m: 16, n: 16, k: 16 }));
+        assert_eq!(
+            t2.best_for(shape),
+            Some(TileConfig::W4A16 {
+                m: 16,
+                n: 16,
+                k: 16
+            })
+        );
     }
 }

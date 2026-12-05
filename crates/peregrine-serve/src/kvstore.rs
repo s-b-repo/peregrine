@@ -86,20 +86,27 @@ fn common_prefix(a: &[i32], b: &[i32]) -> usize {
 /// File identity and change times invalidate locally replaced or edited weights.
 fn container_fingerprint(model: &Model) -> Result<u64, Error> {
     let cfg_path = model.checkpoint_dir().join("config.json");
-    let cfg_bytes = peregrine_io::read_file(&cfg_path).ctx(|| format!("read {}", cfg_path.display()))?;
+    let cfg_bytes =
+        peregrine_io::read_file(&cfg_path).ctx(|| format!("read {}", cfg_path.display()))?;
     let mut h = fnv1a64(FNV_OFFSET, b"peregrine-kv-2");
     h = fnv1a64(h, &cfg_bytes);
     for (path, file) in model.checkpoint_shards() {
         let meta = file.metadata().ctx(|| format!("stat {}", path.display()))?;
         for value in [
-            meta.dev(), meta.ino(), meta.len(), meta.mtime() as u64,
-            meta.mtime_nsec() as u64, meta.ctime() as u64, meta.ctime_nsec() as u64,
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime() as u64,
+            meta.mtime_nsec() as u64,
+            meta.ctime() as u64,
+            meta.ctime_nsec() as u64,
         ] {
             h = fnv1a64(h, &value.to_le_bytes());
         }
         let mut page = [0u8; 4096];
         let head = &mut page[..meta.len().min(4096) as usize];
-        file.read_exact_at(head, 0).ctx(|| format!("read header of {}", path.display()))?;
+        file.read_exact_at(head, 0)
+            .ctx(|| format!("read header of {}", path.display()))?;
         h = fnv1a64(h, head);
     }
     Ok(h)
@@ -155,7 +162,12 @@ impl RingSink {
     const CHUNK: usize = 8 << 20;
 
     fn new(reactor: peregrine_io::Reactor, fd: std::os::unix::io::RawFd) -> RingSink {
-        RingSink { reactor, fd, off: 0, buf: Vec::with_capacity(Self::CHUNK) }
+        RingSink {
+            reactor,
+            fd,
+            off: 0,
+            buf: Vec::with_capacity(Self::CHUNK),
+        }
     }
 
     fn drain(&mut self) -> std::io::Result<()> {
@@ -288,8 +300,18 @@ impl KvSessionStore {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(32);
-        let sync = matches!(std::env::var("COLI_KV_STORE_SYNC").ok().as_deref(), Some("1") | Some("true"));
-        match KvSessionStore::open(&dir, model, cap_mb.saturating_mul(1024 * 1024), trim, align, sync) {
+        let sync = matches!(
+            std::env::var("COLI_KV_STORE_SYNC").ok().as_deref(),
+            Some("1") | Some("true")
+        );
+        match KvSessionStore::open(
+            &dir,
+            model,
+            cap_mb.saturating_mul(1024 * 1024),
+            trim,
+            align,
+            sync,
+        ) {
             Ok(s) => Some(s),
             Err(e) => {
                 note_advisory_err("kvstore open (disk KV disabled)", &e);
@@ -298,7 +320,14 @@ impl KvSessionStore {
         }
     }
 
-    pub(crate) fn open(dir: &Path, model: &Model, cap_bytes: u64, trim: usize, align: usize, sync: bool) -> Result<KvSessionStore, Error> {
+    pub(crate) fn open(
+        dir: &Path,
+        model: &Model,
+        cap_bytes: u64,
+        trim: usize,
+        align: usize,
+        sync: bool,
+    ) -> Result<KvSessionStore, Error> {
         std::fs::create_dir_all(dir).ctx(|| format!("create {}", dir.display()))?;
         let ctx = WriterCtx {
             dir: dir.to_path_buf(),
@@ -329,7 +358,9 @@ impl KvSessionStore {
         if !sync {
             let ctx = s.ctx.clone();
             let (tx, rx) = std::sync::mpsc::sync_channel::<WriterMsg>(1);
-            match std::thread::Builder::new().name("peregrine-kvstore-writer".into()).spawn(move || writer_loop(ctx, rx))
+            match std::thread::Builder::new()
+                .name("peregrine-kvstore-writer".into())
+                .spawn(move || writer_loop(ctx, rx))
             {
                 Ok(j) => {
                     s.writer_tx = Some(tx);
@@ -351,12 +382,21 @@ impl KvSessionStore {
             .ctx(|| format!("scan {}", self.dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "pgkv"))
-            .filter_map(|p| std::fs::metadata(&p).and_then(|m| m.modified()).ok().map(|t| (t, p)))
+            .filter_map(|p| {
+                std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|t| (t, p))
+            })
             .collect();
         found.sort();
         for (_, path) in found {
             match self.read_header(&path) {
-                Ok(Some((tokens, bytes))) => self.entries.lock().push(IndexEntry { path, tokens, bytes }),
+                Ok(Some((tokens, bytes))) => self.entries.lock().push(IndexEntry {
+                    path,
+                    tokens,
+                    bytes,
+                }),
                 Ok(None) => {} // another container's checkpoint; leave it be
                 Err(e) => note_advisory_err("kvstore index (file skipped)", &e),
             }
@@ -367,7 +407,9 @@ impl KvSessionStore {
     /// Parse just the fixed header and token list; `Ok(None)` = a well-formed
     /// file that belongs to a different container or dtype.
     fn read_header(&self, path: &Path) -> Result<Option<(Vec<i32>, u64)>, Error> {
-        let bytes = std::fs::metadata(path).ctx(|| format!("stat {}", path.display()))?.len();
+        let bytes = std::fs::metadata(path)
+            .ctx(|| format!("stat {}", path.display()))?
+            .len();
         // Two positioned reads rather than one batched submit: the token list's
         // length is parsed out of the fixed header, so the second read cannot be
         // sized until the first has landed.
@@ -375,18 +417,29 @@ impl KvSessionStore {
         let fixed = peregrine_io::read_region(path, 0, FIXED)
             .ctx(|| format!("read header of {}", path.display()))?;
         if fixed.len() < FIXED {
-            return Err(Error::Format(format!("{}: truncated header", path.display())));
+            return Err(Error::Format(format!(
+                "{}: truncated header",
+                path.display()
+            )));
         }
         let (magic, rest) = fixed.split_at(4);
         if magic != MAGIC {
-            return Err(Error::Format(format!("{}: not a PGKV file", path.display())));
+            return Err(Error::Format(format!(
+                "{}: not a PGKV file",
+                path.display()
+            )));
         }
         let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
         let version = u32_at(rest, 0);
         if version != VERSION {
-            return Err(Error::Format(format!("{}: PGKV version {version}, this build reads {VERSION}", path.display())));
+            return Err(Error::Format(format!(
+                "{}: PGKV version {version}, this build reads {VERSION}",
+                path.display()
+            )));
         }
-        let fp = u64::from_le_bytes([rest[4], rest[5], rest[6], rest[7], rest[8], rest[9], rest[10], rest[11]]);
+        let fp = u64::from_le_bytes([
+            rest[4], rest[5], rest[6], rest[7], rest[8], rest[9], rest[10], rest[11],
+        ]);
         let dt = u32_at(rest, 12);
         if fp != self.fingerprint || dtype_from_tag(dt) != Some(self.dtype) {
             return Ok(None);
@@ -396,14 +449,29 @@ impl KvSessionStore {
         if n_layers != self.cfg.n_layers as usize {
             return Ok(None);
         }
-        let want = n_tokens.checked_mul(4).filter(|&size| size as u64 <= bytes.saturating_sub(FIXED as u64))
-            .ok_or_else(|| Error::Format(format!("{}: token count exceeds checkpoint size", path.display())))?;
+        let want = n_tokens
+            .checked_mul(4)
+            .filter(|&size| size as u64 <= bytes.saturating_sub(FIXED as u64))
+            .ok_or_else(|| {
+                Error::Format(format!(
+                    "{}: token count exceeds checkpoint size",
+                    path.display()
+                ))
+            })?;
         let tok_bytes = peregrine_io::read_region(path, FIXED as u64, want)
             .ctx(|| format!("read tokens of {}", path.display()))?;
         if tok_bytes.len() < want {
-            return Err(Error::Format(format!("{}: truncated token list", path.display())));
+            return Err(Error::Format(format!(
+                "{}: truncated token list",
+                path.display()
+            )));
         }
-        let tokens = tok_bytes.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let tokens = tok_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
         Ok(Some((tokens, bytes)))
     }
 
@@ -412,7 +480,12 @@ impl KvSessionStore {
     /// checkpoint can beat what memory already has.
     pub fn best_match_len(&self, prompt: &[i32]) -> usize {
         let cap = prompt.len().saturating_sub(1);
-        self.entries.lock().iter().map(|e| common_prefix(&e.tokens, prompt).min(cap)).max().unwrap_or(0)
+        self.entries
+            .lock()
+            .iter()
+            .map(|e| common_prefix(&e.tokens, prompt).min(cap))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Restore the longest stored prefix of `prompt`, capped (like the
@@ -468,26 +541,45 @@ impl KvSessionStore {
     /// Full read of one checkpoint: checksum the whole file, re-verify the
     /// prompt match against the *file's* tokens (the index is a cache of
     /// them), rebuild the KV, and narrow it to the matched prefix.
-    fn read_entry(&self, path: &Path, prompt: &[i32], cap: usize) -> Result<Option<(SeqKv, usize)>, Error> {
+    fn read_entry(
+        &self,
+        path: &Path,
+        prompt: &[i32],
+        cap: usize,
+    ) -> Result<Option<(SeqKv, usize)>, Error> {
         let bytes = peregrine_io::read_file(path).ctx(|| format!("read {}", path.display()))?;
         if bytes.len() < 8 {
             return Err(Error::Format(format!("{}: truncated", path.display())));
         }
         let (body, trailer) = bytes.split_at(bytes.len() - 8);
         let want = u64::from_le_bytes([
-            trailer[0], trailer[1], trailer[2], trailer[3], trailer[4], trailer[5], trailer[6], trailer[7],
+            trailer[0], trailer[1], trailer[2], trailer[3], trailer[4], trailer[5], trailer[6],
+            trailer[7],
         ]);
         if fnv1a64(FNV_OFFSET, body) != want {
-            return Err(Error::Format(format!("{}: checksum mismatch (corrupt or torn)", path.display())));
+            return Err(Error::Format(format!(
+                "{}: checksum mismatch (corrupt or torn)",
+                path.display()
+            )));
         }
-        let mut r = Reader { b: body, at: 0, path };
+        let mut r = Reader {
+            b: body,
+            at: 0,
+            path,
+        };
         let magic = r.take(4)?;
         if magic != MAGIC {
-            return Err(Error::Format(format!("{}: not a PGKV file", path.display())));
+            return Err(Error::Format(format!(
+                "{}: not a PGKV file",
+                path.display()
+            )));
         }
         let version = r.u32()?;
         if version != VERSION {
-            return Err(Error::Format(format!("{}: PGKV version {version}", path.display())));
+            return Err(Error::Format(format!(
+                "{}: PGKV version {version}",
+                path.display()
+            )));
         }
         let fp = r.u64()?;
         let dt = dtype_from_tag(r.u32()?);
@@ -496,13 +588,19 @@ impl KvSessionStore {
         let qk_rope = r.u32()? as usize;
         let n_tokens = r.u32()? as usize;
         if fp != self.fingerprint || dt != Some(self.dtype) {
-            return Err(Error::Format(format!("{}: container/dtype changed under the index", path.display())));
+            return Err(Error::Format(format!(
+                "{}: container/dtype changed under the index",
+                path.display()
+            )));
         }
         if n_layers != self.cfg.n_layers as usize
             || kv_lora != self.cfg.kv_lora as usize
             || qk_rope != self.cfg.qk_rope as usize
         {
-            return Err(Error::Format(format!("{}: dims do not match this model", path.display())));
+            return Err(Error::Format(format!(
+                "{}: dims do not match this model",
+                path.display()
+            )));
         }
         let mut tokens = Vec::with_capacity(n_tokens);
         for _ in 0..n_tokens {
@@ -523,9 +621,17 @@ impl KvSessionStore {
             let lc = r.f32s(lc_len)?;
             let rc = r.f32s(rc_len)?;
             let ix = r.f32s(ix_len)?;
-            layers.push(KvLayerExport { lc, rc, ix, ix_width });
+            layers.push(KvLayerExport {
+                lc,
+                rc,
+                ix,
+                ix_width,
+            });
         }
-        let export = KvExport { n: n_tokens, layers };
+        let export = KvExport {
+            n: n_tokens,
+            layers,
+        };
         let mut kv = SeqKv::import(&self.cfg, self.dtype, &export)?;
         kv.truncate(n);
         Ok(Some((kv, n)))
@@ -545,7 +651,12 @@ impl KvSessionStore {
             return;
         }
         let tokens = &tokens[..n];
-        if self.entries.lock().iter().any(|e| e.tokens.len() >= n && e.tokens.starts_with(tokens)) {
+        if self
+            .entries
+            .lock()
+            .iter()
+            .any(|e| e.tokens.len() >= n && e.tokens.starts_with(tokens))
+        {
             return;
         }
         if self.sync_writes {
@@ -565,7 +676,10 @@ impl KvSessionStore {
             return; // spawn failed at open; the advisory already fired there
         };
         let export = kv.export_prefix(n);
-        match tx.try_send(WriterMsg::Write { tokens: tokens.to_vec(), export }) {
+        match tx.try_send(WriterMsg::Write {
+            tokens: tokens.to_vec(),
+            export,
+        }) {
             Ok(()) => self.saved += 1,
             // Depth-1 queue: a writer still mid-checkpoint costs this one. The
             // dedupe above means a dropped save of a still-growing session gets
@@ -581,7 +695,9 @@ impl KvSessionStore {
     /// never calls this — tests do, and so does anything that wants the index
     /// to reflect all prior [`Self::save`] calls before reading it.
     pub fn flush(&self) {
-        let Some(tx) = self.writer_tx.as_ref() else { return };
+        let Some(tx) = self.writer_tx.as_ref() else {
+            return;
+        };
         let (ack_tx, ack_rx) = std::sync::mpsc::channel();
         if tx.send(WriterMsg::Sync(ack_tx)).is_ok() && ack_rx.recv().is_err() {
             note_advisory_err("kvstore flush", &"writer exited before acking");
@@ -601,32 +717,50 @@ impl KvSessionStore {
     ) -> Result<(), Error> {
         let n = tokens.len();
         w.write_all(&MAGIC).ctx(|| "kvstore header".to_string())?;
-        w.write_all(&VERSION.to_le_bytes()).ctx(|| "kvstore header".to_string())?;
-        w.write_all(&ctx.fingerprint.to_le_bytes()).ctx(|| "kvstore header".to_string())?;
-        w.write_all(&dtype_tag(ctx.dtype).to_le_bytes()).ctx(|| "kvstore header".to_string())?;
-        for dim in [ctx.cfg.n_layers as u32, ctx.cfg.kv_lora as u32, ctx.cfg.qk_rope as u32, n as u32] {
-            w.write_all(&dim.to_le_bytes()).ctx(|| "kvstore header".to_string())?;
+        w.write_all(&VERSION.to_le_bytes())
+            .ctx(|| "kvstore header".to_string())?;
+        w.write_all(&ctx.fingerprint.to_le_bytes())
+            .ctx(|| "kvstore header".to_string())?;
+        w.write_all(&dtype_tag(ctx.dtype).to_le_bytes())
+            .ctx(|| "kvstore header".to_string())?;
+        for dim in [
+            ctx.cfg.n_layers as u32,
+            ctx.cfg.kv_lora as u32,
+            ctx.cfg.qk_rope as u32,
+            n as u32,
+        ] {
+            w.write_all(&dim.to_le_bytes())
+                .ctx(|| "kvstore header".to_string())?;
         }
         for &t in tokens {
-            w.write_all(&(t as u32).to_le_bytes()).ctx(|| "kvstore tokens".to_string())?;
+            w.write_all(&(t as u32).to_le_bytes())
+                .ctx(|| "kvstore tokens".to_string())?;
         }
         for le in &export.layers {
-            w.write_all(&(le.ix_width as u32).to_le_bytes()).ctx(|| "kvstore layer".to_string())?;
+            w.write_all(&(le.ix_width as u32).to_le_bytes())
+                .ctx(|| "kvstore layer".to_string())?;
             for len in [le.lc.len() as u64, le.rc.len() as u64, le.ix.len() as u64] {
-                w.write_all(&len.to_le_bytes()).ctx(|| "kvstore layer".to_string())?;
+                w.write_all(&len.to_le_bytes())
+                    .ctx(|| "kvstore layer".to_string())?;
             }
             for stream in [&le.lc, &le.rc, &le.ix] {
                 for v in stream.iter() {
-                    w.write_all(&v.to_le_bytes()).ctx(|| "kvstore payload".to_string())?;
+                    w.write_all(&v.to_le_bytes())
+                        .ctx(|| "kvstore payload".to_string())?;
                 }
             }
         }
         let trailer = w.h;
-        w.write_all(&trailer.to_le_bytes()).ctx(|| "kvstore trailer".to_string())?;
+        w.write_all(&trailer.to_le_bytes())
+            .ctx(|| "kvstore trailer".to_string())?;
         Ok(())
     }
 
-    fn write_entry(ctx: &WriterCtx, tokens: &[i32], export: &KvExport) -> Result<IndexEntry, Error> {
+    fn write_entry(
+        ctx: &WriterCtx,
+        tokens: &[i32],
+        export: &KvExport,
+    ) -> Result<IndexEntry, Error> {
         let n = tokens.len();
         let mut name_hash = FNV_OFFSET;
         for &t in tokens {
@@ -640,27 +774,44 @@ impl KvSessionStore {
             match peregrine_io::Reactor::new(8) {
                 Ok(reactor) => {
                     use std::os::unix::io::AsRawFd;
-                    let mut w = HashingWriter { w: RingSink::new(reactor, f.as_raw_fd()), h: FNV_OFFSET };
+                    let mut w = HashingWriter {
+                        w: RingSink::new(reactor, f.as_raw_fd()),
+                        h: FNV_OFFSET,
+                    };
                     Self::serialize_entry(&mut w, ctx, tokens, export)?;
-                    w.w.finish().ctx(|| format!("sync checkpoint {}", path.display()))?;
+                    w.w.finish()
+                        .ctx(|| format!("sync checkpoint {}", path.display()))?;
                 }
                 // A checkpoint is an optimization, so a host without io_uring
                 // must still be able to save one — the same rule the whole-file
                 // helpers in `peregrine-io` follow. Both sinks emit the identical
                 // frame; only the syscall shape differs.
                 Err(e) => {
-                    note_advisory_err("io_uring unavailable for checkpoint write (using buffered write)", &e);
-                    let mut w = HashingWriter { w: std::io::BufWriter::new(f), h: FNV_OFFSET };
+                    note_advisory_err(
+                        "io_uring unavailable for checkpoint write (using buffered write)",
+                        &e,
+                    );
+                    let mut w = HashingWriter {
+                        w: std::io::BufWriter::new(f),
+                        h: FNV_OFFSET,
+                    };
                     Self::serialize_entry(&mut w, ctx, tokens, export)?;
                     w.flush().ctx(|| "kvstore flush".to_string())?;
-                    let f = w.w.into_inner().map_err(|e| Error::Format(format!("kvstore buffered write: {e}")))?;
-                    f.sync_all().ctx(|| format!("sync checkpoint {}", path.display()))?;
+                    let f =
+                        w.w.into_inner()
+                            .map_err(|e| Error::Format(format!("kvstore buffered write: {e}")))?;
+                    f.sync_all()
+                        .ctx(|| format!("sync checkpoint {}", path.display()))?;
                 }
             }
         }
         tmp.commit()?;
         let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Ok(IndexEntry { path, tokens: tokens.to_vec(), bytes })
+        Ok(IndexEntry {
+            path,
+            tokens: tokens.to_vec(),
+            bytes,
+        })
     }
 
     /// Bytes currently indexed on disk.
@@ -701,10 +852,12 @@ fn writer_loop(ctx: WriterCtx, rx: std::sync::mpsc::Receiver<WriterMsg>) {
             Err(std::sync::mpsc::RecvError) => break,
         };
         match msg {
-            WriterMsg::Write { tokens, export } => match KvSessionStore::write_entry(&ctx, &tokens, &export) {
-                Ok(entry) => index_committed(&ctx, entry, &tokens),
-                Err(e) => note_advisory_err("kvstore save", &e),
-            },
+            WriterMsg::Write { tokens, export } => {
+                match KvSessionStore::write_entry(&ctx, &tokens, &export) {
+                    Ok(entry) => index_committed(&ctx, entry, &tokens),
+                    Err(e) => note_advisory_err("kvstore save", &e),
+                }
+            }
             WriterMsg::Sync(ack) => {
                 if ack.send(()).is_err() {
                     note_advisory_err("kvstore flush ack", &"flush requester gone");
@@ -751,12 +904,60 @@ fn index_committed(ctx: &WriterCtx, entry: IndexEntry, tokens: &[i32]) {
     }
 }
 
+/// Bounds-checked little-endian reader over a checksummed body.
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+    path: &'a Path,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|&e| e <= self.b.len())
+            .ok_or_else(|| {
+                Error::Format(format!(
+                    "{}: truncated at byte {}",
+                    self.path.display(),
+                    self.at
+                ))
+            })?;
+        let s = &self.b[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn u32(&mut self) -> Result<u32, Error> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64, Error> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+    fn f32s(&mut self, n: usize) -> Result<Vec<f32>, Error> {
+        let b = self.take(
+            n.checked_mul(4)
+                .ok_or_else(|| Error::Format("kvstore length overflow".into()))?,
+        )?;
+        Ok(b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tiny_dir(tag: &str) -> Result<PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_kvstore_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_kvstore_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -765,7 +966,8 @@ mod tests {
     }
 
     fn store_dir(tag: &str) -> Result<PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_kvdir_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_kvdir_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -807,7 +1009,11 @@ mod tests {
 
         // The restart: a fresh store over the same directory.
         let mut fresh = KvSessionStore::open(&sdir, &model, 1 << 30, 32, 64, false)?;
-        assert_eq!(fresh.entry_count(), 1, "the checkpoint is re-indexed after restart");
+        assert_eq!(
+            fresh.entry_count(),
+            1,
+            "the checkpoint is re-indexed after restart"
+        );
         let (mut restored, n) = fresh
             .load_longest(&prompt)
             .ok_or_else(|| Error::Format("expected a disk hit".into()))?;
@@ -820,7 +1026,9 @@ mod tests {
         let want = model.forward_prefill_seq(&prompt[n..], &mut live_cut, n)?;
         let got = model.forward_prefill_seq(&prompt[n..], &mut restored, n)?;
         assert!(
-            want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()),
+            want.iter()
+                .zip(&got)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "decode from the restored KV must be bit-identical to the live path"
         );
         std::fs::remove_dir_all(&mdir)?;
@@ -878,7 +1086,11 @@ mod tests {
         std::fs::write(mdir.join("config.json"), &cfg_bytes)?;
         let other = peregrine_model::Model::load(&mdir)?;
         let fresh = KvSessionStore::open(&sdir, &other, 1 << 30, 32, 64, false)?;
-        assert_eq!(fresh.entry_count(), 0, "a foreign checkpoint must not be indexed");
+        assert_eq!(
+            fresh.entry_count(),
+            0,
+            "a foreign checkpoint must not be indexed"
+        );
         assert_eq!(fresh.best_match_len(&prompt), 0);
         std::fs::remove_dir_all(&mdir)?;
         std::fs::remove_dir_all(&sdir)?;
@@ -925,16 +1137,30 @@ mod tests {
         assert_eq!(store.entry_count(), 1);
         store.save(&b, &kv_b);
         store.flush();
-        assert_eq!(store.entry_count(), 1, "the cap holds one entry, oldest evicted");
+        assert_eq!(
+            store.entry_count(),
+            1,
+            "the cap holds one entry, oldest evicted"
+        );
         // The survivor is the newer entry: its stored (trimmed+aligned) 320
         // tokens all match `b`, while `a` would diverge at position 10.
-        assert_eq!(store.best_match_len(&b), 320, "the survivor is the newer entry");
-        assert!(store.best_match_len(&a) < 320, "the evicted entry's prompt no longer matches deeply");
+        assert_eq!(
+            store.best_match_len(&b),
+            320,
+            "the survivor is the newer entry"
+        );
+        assert!(
+            store.best_match_len(&a) < 320,
+            "the evicted entry's prompt no longer matches deeply"
+        );
 
         // A save already covered by an equal-or-longer entry writes nothing.
         let before = store.saved;
         store.save(&b[..320], &kv_b.clone_prefix(320));
-        assert_eq!(store.saved, before, "a covered prefix must dedup, not rewrite");
+        assert_eq!(
+            store.saved, before,
+            "a covered prefix must dedup, not rewrite"
+        );
         std::fs::remove_dir_all(&mdir)?;
         std::fs::remove_dir_all(&sdir)?;
         Ok(())
@@ -952,7 +1178,10 @@ mod tests {
         let mut live = SeqKv::new(&model.cfg);
         model.forward_prefill_seq(&prompt, &mut live, 0)?;
         let mut store = KvSessionStore::open(&sdir, &model, 1 << 30, 32, 64, true)?;
-        assert!(store.writer_join.is_none(), "sync mode must not spawn a writer");
+        assert!(
+            store.writer_join.is_none(),
+            "sync mode must not spawn a writer"
+        );
         store.save(&prompt, &live);
         // Deliberately no flush: sync mode's contract is durable-on-return.
         assert_eq!(store.entry_count(), 1);
@@ -965,35 +1194,5 @@ mod tests {
         std::fs::remove_dir_all(&mdir)?;
         std::fs::remove_dir_all(&sdir)?;
         Ok(())
-    }
-}
-
-/// Bounds-checked little-endian reader over a checksummed body.
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-    path: &'a Path,
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let end = self.at.checked_add(n).filter(|&e| e <= self.b.len()).ok_or_else(|| {
-            Error::Format(format!("{}: truncated at byte {}", self.path.display(), self.at))
-        })?;
-        let s = &self.b[self.at..end];
-        self.at = end;
-        Ok(s)
-    }
-    fn u32(&mut self) -> Result<u32, Error> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    fn u64(&mut self) -> Result<u64, Error> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
-    }
-    fn f32s(&mut self, n: usize) -> Result<Vec<f32>, Error> {
-        let b = self.take(n.checked_mul(4).ok_or_else(|| Error::Format("kvstore length overflow".into()))?)?;
-        Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 }

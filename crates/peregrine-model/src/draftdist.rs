@@ -67,7 +67,11 @@ impl DraftDist {
     /// A dense distribution over `p.len()` tokens. `p` is the sampler's own
     /// normalized buffer — the whole vocabulary, most of it usually zero.
     pub fn dense(p: Vec<f32>) -> DraftDist {
-        DraftDist { vocab: p.len(), idx: None, p }
+        DraftDist {
+            vocab: p.len(),
+            idx: None,
+            p,
+        }
     }
 
     /// A distribution held at its support.
@@ -79,7 +83,11 @@ impl DraftDist {
     /// draws and describes in one call.
     pub fn sparse<I: IntoIterator<Item = (u32, f32)>>(vocab: usize, support: I) -> DraftDist {
         let (idx, p): (Vec<u32>, Vec<f32>) = support.into_iter().unzip();
-        DraftDist { vocab, idx: Some(idx), p }
+        DraftDist {
+            vocab,
+            idx: Some(idx),
+            p,
+        }
     }
 
     /// The distribution greedy decoding samples from: all mass on one token.
@@ -88,12 +96,20 @@ impl DraftDist {
     /// in it, which is what the dense form of this was.
     pub fn one_hot(vocab: usize, token: usize) -> DraftDist {
         match u32::try_from(token) {
-            Ok(t) if token < vocab => DraftDist { vocab, idx: Some(vec![t]), p: vec![1.0] },
+            Ok(t) if token < vocab => DraftDist {
+                vocab,
+                idx: Some(vec![t]),
+                p: vec![1.0],
+            },
             // A token id that is out of range or past `u32` describes no
             // distribution. An empty support says exactly that, and
             // `accept_run_sampled` rejects a draft whose `q` gives it no mass
             // rather than accepting it on a fabricated one.
-            _ => DraftDist { vocab, idx: Some(Vec::new()), p: Vec::new() },
+            _ => DraftDist {
+                vocab,
+                idx: Some(Vec::new()),
+                p: Vec::new(),
+            },
         }
     }
 
@@ -120,7 +136,10 @@ impl DraftDist {
     /// reduce, so it is reportable rather than merely asserted.
     pub fn bytes(&self) -> usize {
         self.p.len() * std::mem::size_of::<f32>()
-            + self.idx.as_ref().map_or(0, |i| i.len() * std::mem::size_of::<u32>())
+            + self
+                .idx
+                .as_ref()
+                .map_or(0, |i| i.len() * std::mem::size_of::<u32>())
     }
 
     /// `q(t)` — zero for any token off the support, which is what a truncated
@@ -134,7 +153,10 @@ impl DraftDist {
             None => self.p.get(t).copied().unwrap_or(0.0),
             Some(idx) => {
                 let Ok(t) = u32::try_from(t) else { return 0.0 };
-                idx.iter().position(|&i| i == t).and_then(|j| self.p.get(j).copied()).unwrap_or(0.0)
+                idx.iter()
+                    .position(|&i| i == t)
+                    .and_then(|j| self.p.get(j).copied())
+                    .unwrap_or(0.0)
             }
         }
     }

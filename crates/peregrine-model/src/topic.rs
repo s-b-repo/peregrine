@@ -100,8 +100,12 @@ impl TopicProfiles {
         TopicProfiles {
             n_layers,
             n_experts,
-            counts: (0..PROFILE_CLASSES.len() * stride).map(|_| AtomicU64::new(0)).collect(),
-            steps: (0..PROFILE_CLASSES.len()).map(|_| AtomicU64::new(0)).collect(),
+            counts: (0..PROFILE_CLASSES.len() * stride)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            steps: (0..PROFILE_CLASSES.len())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             decays: AtomicU64::new(0),
         }
     }
@@ -197,9 +201,8 @@ impl TopicProfiles {
                 let entries: Vec<serde_json::Value> = (0..stride)
                     .filter_map(|i| {
                         let c = self.counts[base + i].load(Ordering::Relaxed);
-                        (c != 0).then(|| {
-                            serde_json::json!([i / self.n_experts, i % self.n_experts, c])
-                        })
+                        (c != 0)
+                            .then(|| serde_json::json!([i / self.n_experts, i % self.n_experts, c]))
                     })
                     .collect();
                 serde_json::json!({ "class": format!("{class:?}"), "entries": entries })
@@ -217,7 +220,12 @@ impl TopicProfiles {
     /// Load a sidecar, rejecting a shape mismatch (a profile from another
     /// checkpoint is silently useless, so refuse it rather than mis-index).
     /// `None` on any malformed or mismatched input — the caller then starts cold.
-    pub fn from_json(v: &serde_json::Value, tag: &str, n_layers: usize, n_experts: usize) -> Option<TopicProfiles> {
+    pub fn from_json(
+        v: &serde_json::Value,
+        tag: &str,
+        n_layers: usize,
+        n_experts: usize,
+    ) -> Option<TopicProfiles> {
         if v.get("version")?.as_u64()? != 1 || v.get("tag")?.as_str()? != tag {
             return None;
         }
@@ -229,10 +237,17 @@ impl TopicProfiles {
         let profiles = TopicProfiles::new(n_layers, n_experts);
         for c in v.get("classes")?.as_array()? {
             let cname = c.get("class")?.as_str()?;
-            let class = PROFILE_CLASSES.iter().copied().find(|k| format!("{k:?}") == cname)?;
+            let class = PROFILE_CLASSES
+                .iter()
+                .copied()
+                .find(|k| format!("{k:?}") == cname)?;
             for e in c.get("entries")?.as_array()? {
                 let a = e.as_array()?;
-                let (layer, expert, count) = (a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize, a.get(2)?.as_u64()?);
+                let (layer, expert, count) = (
+                    a.first()?.as_u64()? as usize,
+                    a.get(1)?.as_u64()? as usize,
+                    a.get(2)?.as_u64()?,
+                );
                 if let Some(s) = profiles.slot(class, layer, expert) {
                     profiles.counts[s].store(count, Ordering::Relaxed);
                 }
@@ -244,7 +259,11 @@ impl TopicProfiles {
 
 /// Save `profiles` to `path` atomically (the `topic_profiles.json` artifact a
 /// model writes on shutdown and auto-loads from its checkpoint dir).
-pub fn save_profiles(profiles: &TopicProfiles, tag: &str, path: &std::path::Path) -> Result<(), Error> {
+pub fn save_profiles(
+    profiles: &TopicProfiles,
+    tag: &str,
+    path: &std::path::Path,
+) -> Result<(), Error> {
     let json = serde_json::to_vec(&profiles.to_json(tag))
         .map_err(|e| Error::Format(format!("serialize topic profiles: {e}")))?;
     peregrine_core::write_atomic(path, &json)
@@ -284,11 +303,16 @@ mod tests {
         let p = TopicProfiles::new(4, 8);
         p.note(TokenClass::Code, 1, &[2, 2, 2]); // expert 2 hot for Code
         p.note(TokenClass::Code, 1, &[5]); // expert 5 lukewarm for Code
-        let pack = |score: u32, heat: u32| ((score.min(0xFFFF) << 16) | heat.min(0xFFFF)).saturating_add(1);
+        let pack = |score: u32, heat: u32| {
+            ((score.min(0xFFFF) << 16) | heat.min(0xFFFF)).saturating_add(1)
+        };
         let score = 3; // equal predictor score for both
         let a = pack(score, p.heat_for(TokenClass::Code, 1, 2));
         let b = pack(score, p.heat_for(TokenClass::Code, 1, 5));
-        assert!(a > b, "the topic-hotter expert must outrank the equal-scored one");
+        assert!(
+            a > b,
+            "the topic-hotter expert must outrank the equal-scored one"
+        );
         // Under a different active topic the tiebreak is 0 for both (cold), so
         // the packing collapses to the predictor score alone — no bias leaks.
         let a2 = pack(score, p.heat_for(TokenClass::Prose, 1, 2));
@@ -301,7 +325,11 @@ mod tests {
         // Monotone non-increasing in entropy: a more volatile workload forgets
         // at least as fast, and the extremes hit the documented bounds.
         assert_eq!(decay_interval(0, 0.5), 0, "base 0 disables decay");
-        assert_eq!(decay_interval(512, 0.0), 512, "stable routing → slowest (base)");
+        assert_eq!(
+            decay_interval(512, 0.0),
+            512,
+            "stable routing → slowest (base)"
+        );
         assert_eq!(decay_interval(512, 1.0), 32, "volatile routing → base/16");
         let mut prev = u64::MAX;
         for i in 0..=10 {
@@ -327,7 +355,10 @@ mod tests {
         for _ in 0..64 {
             fired |= p.maybe_decay(TokenClass::Code, 1.0, 16);
         }
-        assert!(fired, "a decay should have fired within 64 forwards at base 16");
+        assert!(
+            fired,
+            "a decay should have fired within 64 forwards at base 16"
+        );
         assert!(p.decays() >= 1);
         assert!(
             p.heat_for(TokenClass::Code, 0, 3) < 100,
@@ -343,7 +374,10 @@ mod tests {
         let p = TopicProfiles::new(2, 8);
         for _ in 0..50 {
             p.note(TokenClass::Math, 1, &[2]);
-            assert!(!p.maybe_decay(TokenClass::Math, 1.0, 0), "base 0 never decays");
+            assert!(
+                !p.maybe_decay(TokenClass::Math, 1.0, 0),
+                "base 0 never decays"
+            );
         }
         assert_eq!(p.heat_for(TokenClass::Math, 1, 2), 50);
         assert_eq!(p.decays(), 0);

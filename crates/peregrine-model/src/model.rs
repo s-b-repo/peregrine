@@ -8,19 +8,19 @@
 
 use std::sync::Arc;
 
+use crate::gdn::GdnState;
 use parking_lot::Mutex;
 use peregrine_core::safetensors::TensorReader;
 use peregrine_core::{Arch, Cfg, Context, Error, SafeTensors};
-use crate::gdn::GdnState;
 use peregrine_io::{Reactor, WarmCache};
 
 use crate::attention::{
-    mla_attention, mla_attention_absorb, mla_attention_dsa_indexed, mla_attention_rows, AttnWeights, KvDtype,
-    LayerKv, RowLayout,
+    mla_attention, mla_attention_absorb, mla_attention_dsa_indexed, mla_attention_rows,
+    AttnWeights, KvDtype, LayerKv, RowLayout,
 };
+use crate::concurrent::{default_workers, experts_per_batch, moe_forward_dispatch, ForwardCtx};
 use crate::draftdist::DraftDist;
 use crate::dsa::IndexerWeights;
-use crate::concurrent::{default_workers, experts_per_batch, moe_forward_dispatch, ForwardCtx};
 use crate::gpu::{GpuTier, HeatTable};
 use crate::layer_stream::{LayerPlan, LayerReads, LayerStream};
 use crate::math::rmsnorm;
@@ -35,14 +35,22 @@ struct LayerW {
     post_ln: Vec<f32>,
     attn: LayerAttn,
     sparse: bool,
-    dense: Option<Mlp>,          // dense layers (i < first_dense)
-    router: Vec<f32>,            // [E, hidden] (sparse only)
-    router_bias: Vec<f32>,       // [E]
+    dense: Option<Mlp>,    // dense layers (i < first_dense)
+    router: Vec<f32>,      // [E, hidden] (sparse only)
+    router_bias: Vec<f32>, // [E]
     shared: Option<Mlp>,
     experts: Vec<Mlp>,
     /// DSA lightning-indexer weights, when the checkpoint carries them. Weights
     /// only — the key cache is per-sequence and lives in `LayerKv`.
     indexer: Option<IndexerWeights>,
+    /// Glm5Next mHC hyper-connections, one per sublayer site. `Some` on the
+    /// main-stack layers of an hc checkpoint; `None` everywhere else (every
+    /// other architecture, and the MTP head layer, which the checkpoint ships
+    /// with a conventional residual). Presence switches `forward_layer` between
+    /// the single-residual and the stream-form hidden state.
+    hc_attn: Option<crate::hyper::HyperConn>,
+    hc_ffn: Option<crate::hyper::HyperConn>,
+    qwen4: Option<crate::qwen4::Layer>,
 }
 
 /// Per-layer attention weights, one variant per architecture family. GLM's
@@ -78,6 +86,33 @@ enum LayerAttn {
         norm: Vec<f32>,
         out: QtWeight,
     },
+    /// Glm5Next KDA linear attention (Kimi Delta Attention): separate q/k/v
+    /// projections convolved together, a per-channel low-rank forget gate, and
+    /// a sigmoid-gated output norm. Shares [`GdnState`] with `Gdn` — the
+    /// Glm5Next config lays its `lin_*` geometry out so the state shapes match.
+    /// Boxed: eight `QtWeight`s put this variant at ~1.1 KB against Gqa's 656,
+    /// and every layer of a Kda model carries one — the payload lives behind a
+    /// pointer instead, which costs one deref per field touch against kernels
+    /// that already chase heap-allocated matrices.
+    Kda(Box<KdaW>),
+}
+
+/// The KDA variant's own weight payload, boxed out of [`LayerAttn`] so the
+/// enum's largest variant does not dominate every layer's footprint.
+struct KdaW {
+    q: QtWeight,
+    k: QtWeight,
+    v: QtWeight,
+    conv: Vec<f32>,
+    f_a: QtWeight,
+    f_b: QtWeight,
+    dt_bias: Vec<f32>,
+    a_log: Vec<f32>,
+    b: QtWeight,
+    g_a: QtWeight,
+    g_b: QtWeight,
+    o_norm: Vec<f32>,
+    o: QtWeight,
 }
 
 impl LayerW {
@@ -91,13 +126,50 @@ impl LayerW {
     /// through the host twice.
     fn attn_weights_mut(&mut self) -> Vec<(&'static str, &mut QtWeight)> {
         match &mut self.attn {
-            LayerAttn::Mla { q_a, q_b, kv_a, kv_b, o, .. } => {
-                vec![("q_a", q_a), ("q_b", q_b), ("kv_a", kv_a), ("kv_b", kv_b), ("o", o)]
+            LayerAttn::Mla {
+                q_a,
+                q_b,
+                kv_a,
+                kv_b,
+                o,
+                ..
+            } => {
+                vec![
+                    ("q_a", q_a),
+                    ("q_b", q_b),
+                    ("kv_a", kv_a),
+                    ("kv_b", kv_b),
+                    ("o", o),
+                ]
             }
             LayerAttn::Gqa { wq, wk, wv, o, .. } => vec![("q", wq), ("k", wk), ("v", wv), ("o", o)],
-            LayerAttn::Gdn { in_qkv, in_z, in_a, in_b, out, .. } => {
-                vec![("in_qkv", in_qkv), ("in_z", in_z), ("in_a", in_a), ("in_b", in_b), ("out", out)]
+            LayerAttn::Gdn {
+                in_qkv,
+                in_z,
+                in_a,
+                in_b,
+                out,
+                ..
+            } => {
+                vec![
+                    ("in_qkv", in_qkv),
+                    ("in_z", in_z),
+                    ("in_a", in_a),
+                    ("in_b", in_b),
+                    ("out", out),
+                ]
             }
+            LayerAttn::Kda(w) => vec![
+                ("q", &mut w.q),
+                ("k", &mut w.k),
+                ("v", &mut w.v),
+                ("f_a", &mut w.f_a),
+                ("f_b", &mut w.f_b),
+                ("b", &mut w.b),
+                ("g_a", &mut w.g_a),
+                ("g_b", &mut w.g_b),
+                ("o", &mut w.o),
+            ],
         }
     }
 
@@ -106,7 +178,15 @@ impl LayerW {
     /// bug reported as an error, never a panic.
     fn attn(&self) -> Result<AttnWeights<'_>, Error> {
         match &self.attn {
-            LayerAttn::Mla { q_a, q_a_ln, q_b, kv_a, kv_a_ln, kv_b, o } => Ok(AttnWeights {
+            LayerAttn::Mla {
+                q_a,
+                q_a_ln,
+                q_b,
+                kv_a,
+                kv_a_ln,
+                kv_b,
+                o,
+            } => Ok(AttnWeights {
                 q_a,
                 q_a_ln,
                 q_b,
@@ -115,13 +195,22 @@ impl LayerW {
                 kv_b,
                 o,
             }),
-            _ => Err(Error::Format("MLA attention path reached on a non-MLA layer".into())),
+            _ => Err(Error::Format(
+                "MLA attention path reached on a non-MLA layer".into(),
+            )),
         }
     }
 
     fn gqa(&self, gated: bool) -> Result<crate::attention::GqaWeights<'_>, Error> {
         match &self.attn {
-            LayerAttn::Gqa { wq, wk, wv, o, q_norm, k_norm } => Ok(crate::attention::GqaWeights {
+            LayerAttn::Gqa {
+                wq,
+                wk,
+                wv,
+                o,
+                q_norm,
+                k_norm,
+            } => Ok(crate::attention::GqaWeights {
                 wq,
                 wk,
                 wv,
@@ -130,26 +219,61 @@ impl LayerW {
                 k_norm,
                 gated,
             }),
-            _ => Err(Error::Format("GQA attention path reached on a non-GQA layer".into())),
+            _ => Err(Error::Format(
+                "GQA attention path reached on a non-GQA layer".into(),
+            )),
         }
     }
 
     fn gdn(&self) -> Result<crate::gdn::GdnWeights<'_>, Error> {
         match &self.attn {
-            LayerAttn::Gdn { in_qkv, in_z, in_a, in_b, conv, a_log, dt_bias, norm, out } => {
-                Ok(crate::gdn::GdnWeights {
-                    in_qkv,
-                    in_z,
-                    in_a,
-                    in_b,
-                    conv,
-                    a_log,
-                    dt_bias,
-                    norm,
-                    out,
-                })
-            }
-            _ => Err(Error::Format("GDN attention path reached on a non-GDN layer".into())),
+            LayerAttn::Gdn {
+                in_qkv,
+                in_z,
+                in_a,
+                in_b,
+                conv,
+                a_log,
+                dt_bias,
+                norm,
+                out,
+            } => Ok(crate::gdn::GdnWeights {
+                in_qkv,
+                in_z,
+                in_a,
+                in_b,
+                conv,
+                a_log,
+                dt_bias,
+                norm,
+                out,
+            }),
+            _ => Err(Error::Format(
+                "GDN attention path reached on a non-GDN layer".into(),
+            )),
+        }
+    }
+
+    fn kda(&self) -> Result<crate::gdn::KdaWeights<'_>, Error> {
+        match &self.attn {
+            LayerAttn::Kda(w) => Ok(crate::gdn::KdaWeights {
+                q: &w.q,
+                k: &w.k,
+                v: &w.v,
+                conv: &w.conv,
+                f_a: &w.f_a,
+                f_b: &w.f_b,
+                dt_bias: &w.dt_bias,
+                a_log: &w.a_log,
+                b: &w.b,
+                g_a: &w.g_a,
+                g_b: &w.g_b,
+                o_norm: &w.o_norm,
+                o: &w.o,
+            }),
+            _ => Err(Error::Format(
+                "KDA attention path reached on a non-KDA layer".into(),
+            )),
         }
     }
 }
@@ -171,7 +295,11 @@ struct MtpHead {
 /// Every artifact the one-pass "galactic" preprocessing produces: the expert
 /// transition automaton, the macro-state table (temporal routing compression),
 /// and the raw per-forward routing trace the layout tools consume.
-pub type OfflineArtifacts = (TransitionTable, crate::predict::MacroTable, Vec<Vec<Vec<i32>>>);
+pub type OfflineArtifacts = (
+    TransitionTable,
+    crate::predict::MacroTable,
+    Vec<Vec<Vec<i32>>>,
+);
 
 /// Routed sets with their gate weights, captured for a trace.
 ///
@@ -236,6 +364,7 @@ pub struct Model {
     layers: Vec<LayerW>,
     layer_stream: Option<LayerStream>,
     final_norm: Vec<f32>,
+    qwen4_mixer: Option<crate::qwen4::GatedResidual>,
     lm_head: QtWeight,
     kv: Vec<LayerKv>,
     /// Per-layer gated-DeltaNet recurrent state for the engine's own sequence
@@ -497,7 +626,12 @@ pub struct SeqKv {
 /// stays advisory, the historical behavior.
 fn gpu_spill_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| matches!(std::env::var("COLI_GPU_SPILL").as_deref(), Ok("1") | Ok("true")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_GPU_SPILL").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 /// Fold drained spill verdicts into a heat snapshot ahead of the residency
@@ -517,7 +651,9 @@ fn merge_spills(counts: &mut [u32], spills: &[(usize, usize)], n_experts: usize)
 pub fn kv_dtype() -> KvDtype {
     static V: std::sync::OnceLock<KvDtype> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        let Some(s) = std::env::var("COLI_KV_DTYPE").ok() else { return KvDtype::F32 };
+        let Some(s) = std::env::var("COLI_KV_DTYPE").ok() else {
+            return KvDtype::F32;
+        };
         match KvDtype::parse(&s) {
             Some(dt) => dt,
             None => {
@@ -543,11 +679,17 @@ impl SeqKv {
     pub fn with_dtype(cfg: &Cfg, dt: KvDtype) -> SeqKv {
         let (kvl, qkr) = (cfg.kv_row_a() as usize, cfg.kv_row_b() as usize);
         SeqKv {
-            layers: (0..cfg.n_layers).map(|_| LayerKv::with_dtype(kvl, qkr, dt)).collect(),
+            layers: (0..cfg.n_layers)
+                .map(|_| LayerKv::with_dtype(kvl, qkr, dt))
+                .collect(),
             gdn: (0..cfg.n_layers as usize)
                 .map(|i| {
-                    (cfg.arch == peregrine_core::Arch::HybridGdn
-                        && !cfg.full_attn.get(i).copied().unwrap_or(true))
+                    (matches!(
+                        cfg.arch,
+                        peregrine_core::Arch::HybridGdn
+                            | peregrine_core::Arch::Glm5Next
+                            | peregrine_core::Arch::Qwen4Exp
+                    ) && !cfg.full_attn.get(i).copied().unwrap_or(true))
                     .then(|| GdnState::new(cfg))
                 })
                 .collect(),
@@ -561,14 +703,18 @@ impl SeqKv {
         self.gdn.iter().any(Option::is_some)
     }
 
-    /// Positions cached so far (the sequence length); all layers share it.
+    /// Positions cached so far (the sequence length). Every *KV-carrying*
+    /// layer shares it; a recurrent (GDN/KDA) layer holds a point state whose
+    /// `LayerKv` stays empty, so this reads the maximum across layers rather
+    /// than layer 0 — on a hybrid whose first layer is linear, layer 0 would
+    /// report 0 forever.
     pub fn len(&self) -> usize {
-        self.layers.first().map_or(0, |k| k.len())
+        self.layers.iter().map(|k| k.len()).max().unwrap_or(0)
     }
 
     /// Whether no positions are cached yet.
     pub fn is_empty(&self) -> bool {
-        self.layers.first().is_none_or(|k| k.is_empty())
+        self.len() == 0
     }
 
     /// Rewind every KV layer to `new_len` (speculative-decode reject cleanup).
@@ -611,8 +757,12 @@ impl SeqKv {
     /// and the caller skips the ~151 MB copy entirely). One snapshot per
     /// verify step, dropped on full acceptance — the common case.
     pub fn gdn_snapshot(&self) -> Option<Vec<(usize, crate::gdn::GdnSnapshot)>> {
-        let snaps: Vec<(usize, crate::gdn::GdnSnapshot)> =
-            self.gdn.iter().enumerate().filter_map(|(i, g)| g.as_ref().map(|g| (i, g.snapshot()))).collect();
+        let snaps: Vec<(usize, crate::gdn::GdnSnapshot)> = self
+            .gdn
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| g.as_ref().map(|g| (i, g.snapshot())))
+            .collect();
         (!snaps.is_empty()).then_some(snaps)
     }
 
@@ -625,7 +775,11 @@ impl SeqKv {
                 .gdn
                 .get_mut(*li)
                 .and_then(Option::as_mut)
-                .ok_or_else(|| Error::Format(format!("gdn restore: layer {li} carries no recurrent state")))?;
+                .ok_or_else(|| {
+                    Error::Format(format!(
+                        "gdn restore: layer {li} carries no recurrent state"
+                    ))
+                })?;
             st.restore(snap)?;
         }
         Ok(())
@@ -693,7 +847,10 @@ impl SeqKv {
                 None => None,
             })
             .collect();
-        SeqKv { layers: self.layers.iter().map(|k| k.clone_prefix(n)).collect(), gdn }
+        SeqKv {
+            layers: self.layers.iter().map(|k| k.clone_prefix(n)).collect(),
+            gdn,
+        }
     }
 
     /// The first `n` positions of every layer as plain `f32` vectors — the
@@ -719,7 +876,11 @@ impl SeqKv {
                 // rebuild a silently misaligned cache. Dropping `ix` is safe —
                 // it degrades DSA selection for the restored prefix, never
                 // correctness of the latents.
-                let ixw = if k.index_len() == k.len() { k.ix_width() } else { 0 };
+                let ixw = if k.index_len() == k.len() {
+                    k.ix_width()
+                } else {
+                    0
+                };
                 let mut lc = Vec::new();
                 let mut rc = Vec::new();
                 let mut ix = Vec::new();
@@ -728,7 +889,12 @@ impl SeqKv {
                 if ixw > 0 {
                     k.ix_span(n).extend_f32(n, ixw, &mut ix);
                 }
-                KvLayerExport { lc, rc, ix, ix_width: ixw }
+                KvLayerExport {
+                    lc,
+                    rc,
+                    ix,
+                    ix_width: ixw,
+                }
             })
             .collect();
         KvExport { n, layers }
@@ -766,7 +932,11 @@ impl SeqKv {
                 )));
             }
             for r in 0..ex.n {
-                k.append(r, &le.lc[r * kvl..(r + 1) * kvl], &le.rc[r * qkr..(r + 1) * qkr])?;
+                k.append(
+                    r,
+                    &le.lc[r * kvl..(r + 1) * kvl],
+                    &le.rc[r * qkr..(r + 1) * qkr],
+                )?;
             }
             if le.ix_width > 0 {
                 for row in le.ix.chunks_exact(le.ix_width) {
@@ -869,7 +1039,9 @@ pub fn accept_run_sampled(
         // this round would have emitted with no speculation at all. Guessing a
         // uniform `q` instead would feed `speculative_sample_at` a ratio computed
         // against a distribution nothing was drawn from.
-        let (Some(r), Some(q)) = (row(k), draft_q.get(k)) else { break };
+        let (Some(r), Some(q)) = (row(k), draft_q.get(k)) else {
+            break;
+        };
         if q.vocab() != vocab {
             break; // a `q` over a different vocabulary scores nothing here
         }
@@ -918,10 +1090,16 @@ pub struct Verified {
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes (0 if unreadable). The host's view.
 fn host_mem_available_bytes() -> u64 {
-    let Ok(s) = peregrine_io::read_proc_string("/proc/meminfo") else { return 0 };
+    let Ok(s) = peregrine_io::read_proc_string("/proc/meminfo") else {
+        return 0;
+    };
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            let kb: u64 = rest.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             return kb * 1024;
         }
     }
@@ -931,7 +1109,10 @@ fn host_mem_available_bytes() -> u64 {
 /// The `0::<path>` line of a `/proc/self/cgroup` dump — the process's own v2
 /// cgroup, relative to the hierarchy root. Pure so the parse is testable.
 fn self_cgroup_v2_rel(contents: &str) -> Option<&str> {
-    contents.lines().find_map(|l| l.strip_prefix("0::")).map(str::trim)
+    contents
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::trim)
 }
 
 /// Every directory from the process's cgroup up to the hierarchy root, leaf
@@ -1050,7 +1231,9 @@ fn parse_ecache_spec(v: &str, frac: Option<&str>) -> Option<EcacheSpec> {
             .unwrap_or(0.80);
         return Some(EcacheSpec::AutoFrac(f));
     }
-    t.parse::<f64>().ok().map(|g| EcacheSpec::Fixed((g.max(0.0) * GIB) as usize))
+    t.parse::<f64>()
+        .ok()
+        .map(|g| EcacheSpec::Fixed((g.max(0.0) * GIB) as usize))
 }
 
 /// Warm-cache byte budget from the environment: `COLI_ECACHE_GB` (GiB float,
@@ -1107,7 +1290,12 @@ fn stream_transient_reserve(io_rings: usize, workers: usize, per_expert_bytes: u
 /// model, since it is read after load). Returns `min(requested, headroom)`, or `0`
 /// when RAM is too tight (cache disabled rather than risking OOM). Pure arithmetic
 /// (inputs injected) so the policy is unit-testable without a specific machine.
-fn cap_ecache_budget(requested: usize, mem_available: usize, transient_reserve: usize, safety: usize) -> usize {
+fn cap_ecache_budget(
+    requested: usize,
+    mem_available: usize,
+    transient_reserve: usize,
+    safety: usize,
+) -> usize {
     let headroom = mem_available.saturating_sub(transient_reserve.saturating_add(safety));
     requested.min(headroom)
 }
@@ -1151,7 +1339,10 @@ const RSS_GUARD_EVERY: usize = 16;
 /// residency decision and not a value one, but is why this is opt-in rather
 /// than assumed.
 fn mtp_heat() -> bool {
-    matches!(std::env::var("COLI_MTP_HEAT").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_MTP_HEAT").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// Warm-cache pin budget for the MTP head's hot experts, in bytes
@@ -1208,17 +1399,26 @@ fn mtp_pin_vram_bytes() -> usize {
 /// laptop-converted container skipped the indexer tensors entirely — with no
 /// indexer in the checkpoint the flag is inert.
 fn dsa_enabled() -> bool {
-    matches!(std::env::var("COLI_DSA").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_DSA").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 fn absorb_enabled() -> bool {
-    matches!(std::env::var("COLI_MLA_ABSORB").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_MLA_ABSORB").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// Whether O_DIRECT streaming is requested via `COLI_DIRECT`. Default **off** —
 /// direct I/O regresses on page-cache-warm runs and O_DIRECT-unfriendly filesystems.
 fn direct_enabled() -> bool {
-    matches!(std::env::var("COLI_DIRECT").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_DIRECT").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// Number of parallel io_uring rings for the streaming I/O lane (`COLI_IO_RINGS`,
@@ -1310,10 +1510,16 @@ fn max_expert_region_bytes(st: &SafeTensors) -> usize {
     // layers on a precision-tiered container, so this maxes over all of them.
     let mut runs: HashMap<(&str, bool), usize> = HashMap::new();
     for t in st.tensors() {
-        let Some((head, rest)) = t.name.split_once(".mlp.experts.") else { continue };
-        let Some((eid, _)) = rest.split_once('.') else { continue };
+        let Some((head, rest)) = t.name.split_once(".mlp.experts.") else {
+            continue;
+        };
+        let Some((eid, _)) = rest.split_once('.') else {
+            continue;
+        };
         let key_end = head.len() + ".mlp.experts.".len() + eid.len();
-        let Some(key) = t.name.get(..key_end) else { continue };
+        let Some(key) = t.name.get(..key_end) else {
+            continue;
+        };
         *runs.entry((key, t.name.ends_with(".qs"))).or_insert(0) +=
             t.nbytes.max(t.uncompressed_nbytes).max(0) as usize;
     }
@@ -1375,7 +1581,9 @@ impl SweepClock {
         let slack = if off {
             u64::MAX
         } else {
-            slack.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1)
+            slack
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(1)
         };
         SweepClock {
             step: std::sync::atomic::AtomicU64::new(0),
@@ -1457,7 +1665,10 @@ impl PrefetchPool {
         for l in &self.lanes {
             let (tx, rx) = crossbeam_channel::bounded(1);
             if l.tx.send(PrefetchMsg::Sync(tx)).is_ok() && rx.recv().is_err() {
-                peregrine_io::note_advisory_err("prefetch lane sync", &"lane exited before acking the barrier");
+                peregrine_io::note_advisory_err(
+                    "prefetch lane sync",
+                    &"lane exited before acking the barrier",
+                );
             }
         }
     }
@@ -1495,7 +1706,10 @@ fn spawn_prefetch_pool(
     sweep: &Arc<SweepClock>,
 ) -> Result<PrefetchPool, Error> {
     let lanes = lanes.max(1);
-    let verify = matches!(std::env::var("COLI_PREFETCH_VERIFY").as_deref(), Ok("1") | Ok("true"));
+    let verify = matches!(
+        std::env::var("COLI_PREFETCH_VERIFY").as_deref(),
+        Ok("1") | Ok("true")
+    );
     let mut handles = Vec::with_capacity(lanes);
     for i in 0..lanes {
         let mut reactor = Reactor::new(64).ctx(|| "prefetch io_uring reactor init".to_string())?;
@@ -1512,7 +1726,10 @@ fn spawn_prefetch_pool(
                 prefetch_worker(reactor, cache, rx, direct, verify, sweep)
             })
             .map_err(|e| Error::Format(format!("spawn prefetch thread: {e}")))?;
-        handles.push(PrefetchHandle { tx, join: Some(join) });
+        handles.push(PrefetchHandle {
+            tx,
+            join: Some(join),
+        });
     }
     Ok(PrefetchPool { lanes: handles })
 }
@@ -1529,7 +1746,11 @@ fn numa_pin_worker(worker: usize) {
         return;
     }
     let topo = peregrine_io::topo::snapshot();
-    let cpus: Vec<u32> = topo.numa.iter().flat_map(|n| n.cpus.iter().copied()).collect();
+    let cpus: Vec<u32> = topo
+        .numa
+        .iter()
+        .flat_map(|n| n.cpus.iter().copied())
+        .collect();
     if cpus.is_empty() {
         return;
     }
@@ -1558,7 +1779,11 @@ fn install_numa_pin_hook() {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(4));
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(4)
+        });
     // Worker w pins to cpus[w % len] (node-grouped enumeration in
     // `numa_pin_worker`); its group is that CPU's node.
     let cpus: Vec<(u32, usize)> = topo
@@ -1620,7 +1845,12 @@ fn phase_threshold_bp() -> u32 {
 fn prefetch_lookahead() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("COLI_PREFETCH_LOOKAHEAD").as_deref(), Ok("0") | Ok("false")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_PREFETCH_LOOKAHEAD").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 /// Whether to run the **router look-ahead**: at the end of layer `L`, apply layer
@@ -1643,7 +1873,12 @@ fn prefetch_lookahead() -> bool {
 fn router_lookahead() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("COLI_ROUTER_LOOKAHEAD").as_deref(), Ok("0") | Ok("false")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_ROUTER_LOOKAHEAD").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 /// How many of the next layer's ranked experts the look-ahead actually streams
@@ -1676,7 +1911,61 @@ fn router_lookahead_width() -> usize {
 fn router_lookahead_batch() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("COLI_ROUTER_LOOKAHEAD_BATCH").as_deref(), Ok("0") | Ok("false")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_ROUTER_LOOKAHEAD_BATCH").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
+}
+
+/// How many layers ahead the router look-ahead reaches (`COLI_ROUTER_LOOKAHEAD_K`,
+/// default `1` — exactly the historical Δ=1 behaviour).
+///
+/// This is the multi-layer extension the upstream research issue asks for: at the
+/// end of layer `L`, layers `L+1 … L+k`' routers are all applied to layer `L`'s
+/// output and each ranking warms its own layer's window. The mechanism is already
+/// trusted one step out — the Δ=1 look-ahead beats every history statistic ~2× on
+/// recall (`router_lookahead`) — so the question is purely how recall *decays*
+/// with lead time, and the repo's own scoreboard arm prices that: `router-lookahead-2`
+/// exists because "at 93% io duty a Δ=1 warm often cannot finish before its layer
+/// executes … what Δ=2 buys is lead time". Deeper horizons trade residual-stream
+/// drift (the missing attention deltas accumulate) for schedule lead.
+///
+/// The budget does not multiply by `k`. Each further horizon halves the window —
+/// see [`lookahead_horizon_widths`] — because a wider deep guess displaces reads
+/// the engine actually needs, the exact failure `router_lookahead_width` documents
+/// at width 10. Waste is bounded twice over: by the decay itself and by the
+/// stale-drop gate aging speculative warms past their layer window.
+///
+/// Read per forward rather than `OnceLock`-latched, deliberately: the latch on the
+/// neighbouring knobs is about not flipping mid-process, and this knob wants an
+/// in-process A/B (`COLI_PREDICT_EVAL` arms run in one process too) more than it
+/// wants to save one env lookup per decode step.
+fn router_lookahead_k() -> usize {
+    std::env::var("COLI_ROUTER_LOOKAHEAD_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+}
+
+/// Per-horizon window sizes for a look-ahead reaching `k` layers out with `width`
+/// slots at Δ=1: geometric halving, integer, no floor. `width / 2^(h-1)`, so the
+/// sequence hits zero on its own — a sticky minimum would let a large `k` keep
+/// issuing one-slot guesses forever, which is precisely the widening failure the
+/// budget exists to prevent. Horizon 1 always receives the full `width`, so `k == 1`
+/// reproduces today's behaviour slot-for-slot.
+///
+/// Pure so the decay policy is unit-testable without a model, and deterministic
+/// so two processes agree on what "horizon 3" means mid-run.
+fn lookahead_horizon_widths(width: usize, k: usize) -> Vec<usize> {
+    (0..k)
+        .scan(width, |w, _| {
+            let cur = *w;
+            *w /= 2;
+            Some(cur)
+        })
+        .collect()
 }
 
 /// The arms the predictor scoreboard compares, in the order the forward loop stashes
@@ -1716,11 +2005,17 @@ const PREDICT_EVAL_ARMS: [&str; 5] = [
 ///   for free: a predictor that does not beat it has bought nothing, whatever its
 ///   recall looks like in isolation.
 fn predict_eval_init(topk: usize) -> Option<Mutex<crate::predeval::PredictEval>> {
-    if !matches!(std::env::var("COLI_PREDICT_EVAL").as_deref(), Ok("1") | Ok("true")) {
+    if !matches!(
+        std::env::var("COLI_PREDICT_EVAL").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
         return None;
     }
     let width = env_usize("COLI_PREDICT_EVAL_N", topk).max(1);
-    Some(Mutex::new(crate::predeval::PredictEval::new(width, &PREDICT_EVAL_ARMS)))
+    Some(Mutex::new(crate::predeval::PredictEval::new(
+        width,
+        &PREDICT_EVAL_ARMS,
+    )))
 }
 
 /// Multi-path tiering: per layer, the top `warm_paths` ranked candidates are fully
@@ -1756,25 +2051,40 @@ impl PrefetchPolicy {
             crate::workload::TokenClass::Mixed => "MIXED",
         };
         PrefetchPolicy {
-            warm_paths: env_usize(&format!("COLI_PREFETCH_WARM_PATHS_{suffix}"), self.warm_paths),
-            hint_paths: env_usize(&format!("COLI_PREFETCH_HINT_PATHS_{suffix}"), self.hint_paths),
+            warm_paths: env_usize(
+                &format!("COLI_PREFETCH_WARM_PATHS_{suffix}"),
+                self.warm_paths,
+            ),
+            hint_paths: env_usize(
+                &format!("COLI_PREFETCH_HINT_PATHS_{suffix}"),
+                self.hint_paths,
+            ),
         }
     }
 }
 
 /// Parse a `usize` env knob, falling back to `default` when unset or unparseable.
 fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(default)
 }
 
 /// Build the adaptive prefetch-distance controller when `COLI_PREFETCH_TUNE=1`.
 /// Initial/max distance from `COLI_PREFETCH_DIST` (default 4) / `COLI_PREFETCH_DIST_MAX`
 /// (default 16). `None` (the default) leaves the static [`PrefetchPolicy`] in charge.
 fn prefetch_tuner_init() -> Option<PrefetchTuner> {
-    if !matches!(std::env::var("COLI_PREFETCH_TUNE").as_deref(), Ok("1") | Ok("true")) {
+    if !matches!(
+        std::env::var("COLI_PREFETCH_TUNE").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
         return None;
     }
-    Some(PrefetchTuner::new(env_usize("COLI_PREFETCH_DIST", 4), env_usize("COLI_PREFETCH_DIST_MAX", 16)))
+    Some(PrefetchTuner::new(
+        env_usize("COLI_PREFETCH_DIST", 4),
+        env_usize("COLI_PREFETCH_DIST_MAX", 16),
+    ))
 }
 
 /// Whether the LLC-miss counter additionally *steers* the prefetch tuner, rather
@@ -1802,7 +2112,12 @@ fn prefetch_tuner_init() -> Option<PrefetchTuner> {
 fn perf_prefetch_feedback() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("COLI_PERF_PREFETCH_FEEDBACK").as_deref(), Ok("1") | Ok("true")))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_PERF_PREFETCH_FEEDBACK").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 /// One LLC-miss observation's verdict on the prefetch distance:
@@ -1890,10 +2205,18 @@ fn prefetch_pays(issued: u64, used: u64) -> bool {
     use std::sync::OnceLock;
     static MIN_READS: OnceLock<u64> = OnceLock::new();
     static MIN_YIELD: OnceLock<u64> = OnceLock::new();
-    let min_reads = *MIN_READS
-        .get_or_init(|| std::env::var("COLI_PREFETCH_MIN_READS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512));
-    let min_yield = *MIN_YIELD
-        .get_or_init(|| std::env::var("COLI_PREFETCH_MIN_YIELD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2));
+    let min_reads = *MIN_READS.get_or_init(|| {
+        std::env::var("COLI_PREFETCH_MIN_READS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+    });
+    let min_yield = *MIN_YIELD.get_or_init(|| {
+        std::env::var("COLI_PREFETCH_MIN_YIELD")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+    });
     if min_yield == 0 || issued < min_reads {
         return true;
     }
@@ -1915,7 +2238,9 @@ fn prefetch_pays(issued: u64, used: u64) -> bool {
 /// this changes no score any predictor in the tree produces; it makes the
 /// separation structural instead of arithmetic luck.
 fn pack_prio(score: u32, heat: u32) -> u32 {
-    ((score.min(0xFFFF) << 16) | heat.min(0xFFFF)).saturating_add(1).min(peregrine_io::PIN_PRIORITY - 1)
+    ((score.min(0xFFFF) << 16) | heat.min(0xFFFF))
+        .saturating_add(1)
+        .min(peregrine_io::PIN_PRIORITY - 1)
 }
 
 /// A coarse fingerprint of the model's shape, stamped into a built automaton so an
@@ -1930,15 +2255,20 @@ fn config_tag(cfg: &Cfg) -> String {
 /// Write a built automaton to `path` as JSON — the `automaton.json` artifact a model
 /// auto-loads from its checkpoint directory.
 pub fn save_automaton(table: &TransitionTable, path: &std::path::Path) -> Result<(), Error> {
-    let json = serde_json::to_vec(&table.to_json()).map_err(|e| Error::Format(format!("serialize automaton: {e}")))?;
+    let json = serde_json::to_vec(&table.to_json())
+        .map_err(|e| Error::Format(format!("serialize automaton: {e}")))?;
     peregrine_core::write_atomic(path, &json)?;
     Ok(())
 }
 
 /// Write a built macro-state table to `path` — the `macrostates.json` artifact a
 /// model auto-loads (and blends into the predictor) from its checkpoint dir.
-pub fn save_macrostates(table: &crate::predict::MacroTable, path: &std::path::Path) -> Result<(), Error> {
-    let json = serde_json::to_vec(&table.to_json()).map_err(|e| Error::Format(format!("serialize macrostates: {e}")))?;
+pub fn save_macrostates(
+    table: &crate::predict::MacroTable,
+    path: &std::path::Path,
+) -> Result<(), Error> {
+    let json = serde_json::to_vec(&table.to_json())
+        .map_err(|e| Error::Format(format!("serialize macrostates: {e}")))?;
     peregrine_core::write_atomic(path, &json)?;
     Ok(())
 }
@@ -1947,7 +2277,10 @@ pub fn save_macrostates(table: &crate::predict::MacroTable, path: &std::path::Pa
 /// model dir is writable; disable with `COLI_ROUTE_STATS_PERSIST=0`. Correctness-
 /// neutral (heat and route history only affect prefetch/eviction, not output).
 fn route_stats_persist_enabled() -> bool {
-    !matches!(std::env::var("COLI_ROUTE_STATS_PERSIST").as_deref(), Ok("0") | Ok("false"))
+    !matches!(
+        std::env::var("COLI_ROUTE_STATS_PERSIST").as_deref(),
+        Ok("0") | Ok("false")
+    )
 }
 
 /// Read just the heat snapshot out of `<dir>/route_stats.json`, before a
@@ -1991,7 +2324,10 @@ fn read_optional_artifact(dir: &std::path::Path, file: &str) -> Option<serde_jso
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(v) => Some(v),
         Err(e) => {
-            peregrine_io::note_advisory_err(&format!("parse optional artifact {file} (ignored)"), &e);
+            peregrine_io::note_advisory_err(
+                &format!("parse optional artifact {file} (ignored)"),
+                &e,
+            );
             None
         }
     }
@@ -2001,7 +2337,9 @@ fn peek_persisted_heat(dir: &std::path::Path, cfg: &Cfg) -> Vec<u32> {
     if !route_stats_persist_enabled() {
         return Vec::new();
     }
-    let Some(v) = read_optional_artifact(dir, "route_stats.json") else { return Vec::new(); };
+    let Some(v) = read_optional_artifact(dir, "route_stats.json") else {
+        return Vec::new();
+    };
     // Same fingerprint gate as `try_load_route_stats`: heat is a flat
     // `[layer * n_experts + expert]` array, so restoring it under a different
     // expert count maps every count onto the wrong pair.
@@ -2011,10 +2349,21 @@ fn peek_persisted_heat(dir: &std::path::Path, cfg: &Cfg) -> Vec<u32> {
     let Some(arr) = v.get("heat").and_then(|h| h.as_array()) else {
         return Vec::new();
     };
-    let snap: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
-    // A short/long array would silently misalign layers; take it only at the
-    // exact expected shape.
-    if snap.len() != (cfg.n_layers as usize) * (cfg.n_experts as usize) {
+    let snap: Vec<u32> = arr
+        .iter()
+        .filter_map(|x| x.as_u64().map(|n| n as u32))
+        .collect();
+    // A short/long array would silently misalign layers; take it only at an
+    // exact known shape. The heat table carries `n_layers + 1` rows since
+    // 2026-08-09 (the extra row is the MTP head at index `n_layers`, which
+    // nothing but drafting executes) while older files have `n_layers` rows;
+    // the residency knapsack below only ranks rows under `n_layers`, so the
+    // trailing MTP row rides along unread rather than shifting anyone.
+    let rows = snap.len() / (cfg.n_experts as usize).max(1);
+    if cfg.n_experts == 0
+        || snap.len() % (cfg.n_experts as usize) != 0
+        || (rows != cfg.n_layers as usize && rows != cfg.n_layers as usize + 1)
+    {
         return Vec::new();
     }
     snap
@@ -2025,7 +2374,10 @@ fn peek_persisted_heat(dir: &std::path::Path, cfg: &Cfg) -> Vec<u32> {
 /// repetitive routing narrows it. Requires the tuner (`COLI_PREFETCH_TUNE=1`)
 /// to have an effect. Correctness-neutral.
 fn entropy_adapt_enabled() -> bool {
-    matches!(std::env::var("COLI_ENTROPY_ADAPT").as_deref(), Ok("1") | Ok("true"))
+    matches!(
+        std::env::var("COLI_ENTROPY_ADAPT").as_deref(),
+        Ok("1") | Ok("true")
+    )
 }
 
 /// Shared state for the sensor-driven governors (thermal / power / memory
@@ -2065,9 +2417,16 @@ impl GovernorState {
     ///   rediscovers headroom after the workload shifts.
     fn step(&mut self, sample: crate::lane::LaneTimings, current: usize) -> i32 {
         self.tick += 1;
-        let thermal: Option<i32> = std::env::var("COLI_THERMAL_LIMIT_C").ok().and_then(|v| v.trim().parse().ok());
-        let power: Option<f32> = std::env::var("COLI_POWER_CAP_W").ok().and_then(|v| v.trim().parse().ok());
-        let bw = matches!(std::env::var("COLI_BW_GOVERNOR").as_deref(), Ok("1") | Ok("true"));
+        let thermal: Option<i32> = std::env::var("COLI_THERMAL_LIMIT_C")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let power: Option<f32> = std::env::var("COLI_POWER_CAP_W")
+            .ok()
+            .and_then(|v| v.trim().parse().ok());
+        let bw = matches!(
+            std::env::var("COLI_BW_GOVERNOR").as_deref(),
+            Ok("1") | Ok("true")
+        );
         if thermal.is_none() && power.is_none() && !bw {
             return 0;
         }
@@ -2079,7 +2438,11 @@ impl GovernorState {
             if self.ewma_gbps > 0.0 && gbps < 0.98 * self.ewma_gbps && current > 2 {
                 shrink = true; // more workers stopped buying bandwidth
             }
-            self.ewma_gbps = if self.ewma_gbps == 0.0 { gbps } else { 0.7 * self.ewma_gbps + 0.3 * gbps };
+            self.ewma_gbps = if self.ewma_gbps == 0.0 {
+                gbps
+            } else {
+                0.7 * self.ewma_gbps + 0.3 * gbps
+            };
             // Reset the probe clock whenever the interval elapses, not only when
             // a probe actually fires: otherwise, once 256 ticks had passed at
             // full worker count, the very next shrink was undone by an immediate
@@ -2104,7 +2467,10 @@ impl GovernorState {
             }
             if let Some(cap) = power {
                 let now = std::time::Instant::now();
-                let dt = self.last_sample.map(|p| now.duration_since(p).as_secs_f32()).unwrap_or(0.0);
+                let dt = self
+                    .last_sample
+                    .map(|p| now.duration_since(p).as_secs_f32())
+                    .unwrap_or(0.0);
                 self.last_sample = Some(now);
                 if let Some(uj) = self.energy.delta_uj() {
                     if dt > 0.0 {
@@ -2135,7 +2501,10 @@ impl GovernorState {
 /// expert-id order. Correctness-neutral (order changes only affect batched-read
 /// coalescing, never the reduced values).
 fn load_layout_schedule(dir: &std::path::Path) -> Option<Vec<Vec<u32>>> {
-    if matches!(std::env::var("COLI_LAYOUT_SCHEDULE").as_deref(), Ok("0") | Ok("false")) {
+    if matches!(
+        std::env::var("COLI_LAYOUT_SCHEDULE").as_deref(),
+        Ok("0") | Ok("false")
+    ) {
         return None;
     }
     let bytes = peregrine_io::read_file(&dir.join("schedule.json")).ok()?;
@@ -2236,13 +2605,25 @@ impl PrefetchCtx<'_> {
                     continue; // computed on the GPU lane, never streamed
                 }
                 if rank < self.warm_paths {
-                    match crate::concurrent::prefetch_item(self.expert_index, self.st, self.cfg, layer, e as usize) {
+                    match crate::concurrent::prefetch_item(
+                        self.expert_index,
+                        self.st,
+                        self.cfg,
+                        layer,
+                        e as usize,
+                    ) {
                         Ok(item) => warms.push(item),
                         // speculative: the real forward will stream this expert normally
                         Err(e) => peregrine_io::note_advisory_err("prefetch item resolve", &e),
                     }
                 } else if rank < hint_cutoff && !self.direct {
-                    match crate::concurrent::prefetch_hint_item(self.expert_index, self.st, self.cfg, layer, e as usize) {
+                    match crate::concurrent::prefetch_hint_item(
+                        self.expert_index,
+                        self.st,
+                        self.cfg,
+                        layer,
+                        e as usize,
+                    ) {
                         Ok(item) => hints.push(item),
                         Err(e) => peregrine_io::note_advisory_err("prefetch hint resolve", &e),
                     }
@@ -2252,14 +2633,19 @@ impl PrefetchCtx<'_> {
                 rank += 1;
             }
         }
-        if !warms.is_empty() && self.prefetch.tx.send(PrefetchMsg::Warm(warms, self.sweep.now())).is_err() {
+        if !warms.is_empty()
+            && self
+                .prefetch
+                .tx
+                .send(PrefetchMsg::Warm(warms, self.sweep.now()))
+                .is_err()
+        {
             peregrine_io::note_advisory_err("prefetch warm dispatch", &"prefetch lane is down");
         }
         if !hints.is_empty() && self.prefetch.tx.send(PrefetchMsg::Hint(hints)).is_err() {
             peregrine_io::note_advisory_err("prefetch hint dispatch", &"prefetch lane is down");
         }
     }
-
 }
 
 /// The state the router look-ahead needs — which is [`PrefetchCtx`] minus the
@@ -2309,7 +2695,8 @@ impl LookaheadCtx<'_> {
     /// path regardless.
     fn emit(&self, layers: &[LayerW], next: usize, x: &[f32], width: usize) {
         let d = self.cfg.hidden as usize;
-        if width == 0 || next >= layers.len() || next < self.cfg.first_dense as usize || x.len() < d {
+        if width == 0 || next >= layers.len() || next < self.cfg.first_dense as usize || x.len() < d
+        {
             return;
         }
         let l = &layers[next];
@@ -2328,7 +2715,12 @@ impl LookaheadCtx<'_> {
             return;
         }
         LOOKAHEAD_ISSUED.fetch_add(warms.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        if self.prefetch.tx.send(PrefetchMsg::Warm(warms, self.sweep.now())).is_err() {
+        if self
+            .prefetch
+            .tx
+            .send(PrefetchMsg::Warm(warms, self.sweep.now()))
+            .is_err()
+        {
             peregrine_io::note_advisory_err("lookahead dispatch", &"prefetch lane is down");
         }
     }
@@ -2392,7 +2784,14 @@ fn router_ranks_for(l: &LayerW, cfg: &Cfg, x: &[f32], n: usize) -> Vec<i32> {
     // One row: this is a decode-only path, so there is exactly one position to rank
     // and no union to take.
     let nrm = rmsnorm_rows(x, &l.post_ln, 1, d, cfg.eps);
-    crate::router::route_ranks(&nrm, &l.router, &l.router_bias, d, cfg.n_experts as usize, n)
+    crate::router::route_ranks(
+        &nrm,
+        &l.router,
+        &l.router_bias,
+        d,
+        cfg.n_experts as usize,
+        n,
+    )
 }
 
 /// Like [`router_ranks_for`] but ranks *every row* of an `[s_n, d]` hidden batch and
@@ -2406,7 +2805,13 @@ fn router_ranks_for(l: &LayerW, cfg: &Cfg, x: &[f32], n: usize) -> Vec<i32> {
 /// linear scan keeps order deterministic — never a hash — so the prefetch stream is
 /// reproducible and the [R] reachability audit and `COLI_PREDICT_EVAL` see a fixed
 /// issuance order.
-fn router_ranks_for_batch(l: &LayerW, cfg: &Cfg, x: &[f32], s_n: usize, per_row: usize) -> Vec<i32> {
+fn router_ranks_for_batch(
+    l: &LayerW,
+    cfg: &Cfg,
+    x: &[f32],
+    s_n: usize,
+    per_row: usize,
+) -> Vec<i32> {
     let d = cfg.hidden as usize;
     if s_n == 0 || x.len() < s_n * d || per_row == 0 {
         return Vec::new();
@@ -2419,7 +2824,14 @@ fn router_ranks_for_batch(l: &LayerW, cfg: &Cfg, x: &[f32], s_n: usize, per_row:
         // look-ahead uses, so the rankings are bit-for-bit the router's own order for
         // that row — no side table, no approximation. A row that degenerates to
         // all-NaN contributes nothing, exactly as the single-row path does.
-        let ranks = crate::router::route_ranks(row, &l.router, &l.router_bias, d, cfg.n_experts as usize, per_row);
+        let ranks = crate::router::route_ranks(
+            row,
+            &l.router,
+            &l.router_bias,
+            d,
+            cfg.n_experts as usize,
+            per_row,
+        );
         for e in ranks {
             if e < 0 {
                 continue;
@@ -2455,10 +2867,17 @@ struct ScoreCtx<'a> {
 }
 
 fn score_and_stash(sc: &ScoreCtx, li: usize, x: &[f32], deep: &mut [Vec<i32>]) {
-    let ScoreCtx { eval, rh, predictor, layers, cfg } = sc;
+    let ScoreCtx {
+        eval,
+        rh,
+        predictor,
+        layers,
+        cfg,
+    } = sc;
     let width = eval.lock().width();
     let next = li + 1;
-    let predict_next = next < layers.len() && layers[next].sparse && next >= cfg.first_dense as usize;
+    let predict_next =
+        next < layers.len() && layers[next].sparse && next >= cfg.first_dense as usize;
     // One history lock for everything that reads it, so the baseline and the
     // statistical arm see the same frame.
     let (actual, prev, statistical) = {
@@ -2487,7 +2906,11 @@ fn score_and_stash(sc: &ScoreCtx, li: usize, x: &[f32], deep: &mut [Vec<i32>]) {
         };
         (actual, prev, statistical)
     };
-    let lookahead = if predict_next { router_ranks_for(&layers[next], cfg, x, width) } else { Vec::new() };
+    let lookahead = if predict_next {
+        router_ranks_for(&layers[next], cfg, x, width)
+    } else {
+        Vec::new()
+    };
     // The Δ=2 leg: `deep[next]` holds layer `next`'s router ranked against the
     // hidden as it stood one layer earlier — stashed by the previous call. Take
     // it (empty on the first sparse layer of the step, scored as such), then
@@ -2513,13 +2936,12 @@ fn score_and_stash(sc: &ScoreCtx, li: usize, x: &[f32], deep: &mut [Vec<i32>]) {
         // Arm order must match `PREDICT_EVAL_ARMS`; the control is generated
         // here rather than by a predictor because its whole point is that no
         // predictor produced it.
-        let control = crate::predeval::control_candidates(
-            width,
-            cfg.n_experts.max(0) as usize,
+        let control =
+            crate::predeval::control_candidates(width, cfg.n_experts.max(0) as usize, next, seed);
+        ev.stash(
             next,
-            seed,
+            vec![lookahead, lookahead2, statistical, prev, control],
         );
-        ev.stash(next, vec![lookahead, lookahead2, statistical, prev, control]);
     }
 }
 
@@ -2589,7 +3011,11 @@ impl Model {
             "[latency] expert-read: minor-faults={} ({:.2}/read) major-faults={} \
              tail(p99/p50)={:.1}x worst(max/p50)={:.1}x\n",
             faults.minor,
-            if hist.count() > 0 { faults.minor as f64 / hist.count() as f64 } else { 0.0 },
+            if hist.count() > 0 {
+                faults.minor as f64 / hist.count() as f64
+            } else {
+                0.0
+            },
             faults.major,
             hist.tail_ratio(),
             hist.max_ratio(),
@@ -2609,9 +3035,17 @@ impl Model {
         Some(s)
     }
 
+    /// What the SSD clock has learned this process (`COLI_SSD_AWARE_SCHED=1`),
+    /// or `None` before any claim window has been observed — a table with no
+    /// evidence behind it must not print like a measurement.
+    pub fn ssd_clock_report(&self) -> Option<String> {
+        crate::ssdclock::snapshot_report()
+    }
+
     /// Rows this model has forwarded — the byte ledger's per-token denominator.
     pub fn rows_forwarded(&self) -> u64 {
-        self.rows_forwarded.load(std::sync::atomic::Ordering::Relaxed)
+        self.rows_forwarded
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Assemble the byte ledger from this model's live counters.
@@ -2629,12 +3063,17 @@ impl Model {
         let uniform = self
             .expert_bytes_on_disk(first_sparse, 1)
             .is_none_or(|b| b == bytes_per_expert);
-        let (hits, misses, wasted) = match self.ecache.as_ref() {
+        let (hits, misses, wasted, rereads) = match self.ecache.as_ref() {
             Some(c) => {
                 let c = c.lock();
-                (c.hits, c.total_misses(), c.prefetch_wasted)
+                (
+                    c.hits,
+                    c.total_misses(),
+                    c.prefetch_wasted,
+                    c.rereads_after_eviction,
+                )
             }
-            None => (0, 0, 0),
+            None => (0, 0, 0, 0),
         };
         Some(
             crate::ledger::LedgerInput {
@@ -2643,6 +3082,7 @@ impl Model {
                 cache_hits: hits,
                 cache_misses: misses,
                 prefetch_wasted: wasted,
+                rereads,
                 bytes_per_expert,
                 uniform_expert_size: uniform,
             }
@@ -2730,7 +3170,9 @@ fn prefetch_worker(
                                     cache.lock().note_verify_mismatch();
                                 }
                             }
-                            Err(e) => peregrine_io::note_advisory_err("prefetch verify re-read", &e),
+                            Err(e) => {
+                                peregrine_io::note_advisory_err("prefetch verify re-read", &e)
+                            }
                         }
                     }
                     let mut c = cache.lock();
@@ -2790,7 +3232,13 @@ fn load_f32(st: &TensorReader<'_>, name: &str, n: usize) -> Result<Vec<f32>, Err
 /// naming, kept verbatim per the Track C contract).
 pub(crate) fn layer_prefix(cfg: &Cfg, i: usize) -> String {
     match cfg.arch {
-        Arch::GlmMla | Arch::DenseGqa => format!("model.layers.{i}."),
+        // Glm5Next uses the GLM stem: `peregrine-import-hf` renames the HF
+        // checkpoint's `model.language_model.` stem to `model.` at import so
+        // the expert-streaming lane, reshard and layout tools — all written
+        // against `model.layers.{l}.mlp.experts.{e}.` — work unchanged.
+        Arch::GlmMla | Arch::DenseGqa | Arch::Glm5Next | Arch::Qwen4Exp => {
+            format!("model.layers.{i}.")
+        }
         Arch::HybridGdn => format!("model.language_model.layers.{i}."),
     }
 }
@@ -2799,7 +3247,9 @@ pub(crate) fn layer_prefix(cfg: &Cfg, i: usize) -> String {
 /// without them (dense Qwen3, the Qwen3.5 hybrid, a hypothetical all-dense
 /// GLM) has nothing the streaming lane could ever read.
 fn has_routed_experts(st: &SafeTensors) -> bool {
-    st.tensors().iter().any(|t| t.name.contains(".mlp.experts."))
+    st.tensors()
+        .iter()
+        .any(|t| t.name.contains(".mlp.experts."))
 }
 
 /// Where a layer's tensors live and how to read it, for layers that do not
@@ -2815,7 +3265,12 @@ struct LayerSite<'a> {
     sparse: Option<bool>,
 }
 
-fn load_layer(st: &TensorReader<'_>, i: usize, cfg: &Cfg, stream_experts: bool) -> Result<LayerW, Error> {
+fn load_layer(
+    st: &TensorReader<'_>,
+    i: usize,
+    cfg: &Cfg,
+    stream_experts: bool,
+) -> Result<LayerW, Error> {
     load_layer_at(st, i, cfg, stream_experts, LayerSite::default())
 }
 
@@ -2829,9 +3284,15 @@ fn load_layer_at(
     let d = cfg.hidden as usize;
     let h = cfg.n_heads as usize;
     let (qkh, vh) = (cfg.qk_head as usize, cfg.v_head as usize);
-    let (ql, kvl, qkn) = (cfg.q_lora as usize, cfg.kv_lora as usize, cfg.qk_nope as usize);
+    let (ql, kvl, qkn) = (
+        cfg.q_lora as usize,
+        cfg.kv_lora as usize,
+        cfg.qk_nope as usize,
+    );
     let qkr = cfg.qk_rope as usize;
-    let pre = site.prefix.map_or_else(|| layer_prefix(cfg, i), |s| s.to_string());
+    let pre = site
+        .prefix
+        .map_or_else(|| layer_prefix(cfg, i), |s| s.to_string());
     let p = |s: &str| format!("{pre}{s}");
     let sparse = site.sparse.unwrap_or(i >= cfg.first_dense as usize);
     // Full-attention vs the arch's linear/MLA lane, overridable for off-stack layers.
@@ -2839,8 +3300,10 @@ fn load_layer_at(
         .full_attn
         .unwrap_or(cfg.arch == Arch::DenseGqa || cfg.full_attn.get(i).copied().unwrap_or(false));
 
-    let attn = match cfg.arch {
-        Arch::GlmMla => LayerAttn::Mla {
+    // The MLA loader, shared by GLM-5.2 (every layer) and Glm5Next (its DSA
+    // layers and the MTP head layer — NoPE there, so `qkr` is simply 0).
+    let load_mla = |st: &TensorReader<'_>| -> Result<LayerAttn, Error> {
+        Ok(LayerAttn::Mla {
             q_a: QtWeight::load_from(st, &p("self_attn.q_a_proj.weight"), ql, d)?,
             q_a_ln: load_f32(st, &p("self_attn.q_a_layernorm.weight"), ql)?,
             q_b: QtWeight::load_from(st, &p("self_attn.q_b_proj.weight"), h * qkh, ql)?,
@@ -2848,9 +3311,47 @@ fn load_layer_at(
             kv_a_ln: load_f32(st, &p("self_attn.kv_a_layernorm.weight"), kvl)?,
             kv_b: QtWeight::load_from(st, &p("self_attn.kv_b_proj.weight"), h * (qkn + vh), kvl)?,
             o: QtWeight::load_from(st, &p("self_attn.o_proj.weight"), d, h * vh)?,
-        },
-        Arch::DenseGqa | Arch::HybridGdn if is_full_attn => {
-            let (nh, nkv, hd) = (cfg.n_heads as usize, cfg.n_kv_heads as usize, cfg.head_dim as usize);
+        })
+    };
+    let attn = match cfg.arch {
+        Arch::GlmMla => load_mla(st)?,
+        Arch::Glm5Next if is_full_attn => load_mla(st)?,
+        Arch::Glm5Next => {
+            // KDA: the checkpoint ships three per-projection depthwise convs;
+            // concatenate them in q‖k‖v order — exactly the order `kda_forward`
+            // builds its conv input in.
+            let (lh, ld) = (cfg.lin_k_heads as usize, cfg.lin_k_dim as usize);
+            let (qkv, taps) = (lh * ld, cfg.lin_conv_k as usize);
+            let mut conv = Vec::with_capacity(3 * qkv * taps);
+            for t in ["q_conv1d", "k_conv1d", "v_conv1d"] {
+                conv.extend(load_f32(
+                    st,
+                    &p(&format!("self_attn.{t}.weight")),
+                    qkv * taps,
+                )?);
+            }
+            LayerAttn::Kda(Box::new(KdaW {
+                q: QtWeight::load_from(st, &p("self_attn.q_proj.weight"), qkv, d)?,
+                k: QtWeight::load_from(st, &p("self_attn.k_proj.weight"), qkv, d)?,
+                v: QtWeight::load_from(st, &p("self_attn.v_proj.weight"), qkv, d)?,
+                conv,
+                f_a: QtWeight::load_from(st, &p("self_attn.f_a_proj.weight"), ld, d)?,
+                f_b: QtWeight::load_from(st, &p("self_attn.f_b_proj.weight"), qkv, ld)?,
+                dt_bias: load_f32(st, &p("self_attn.dt_bias"), qkv)?,
+                a_log: load_f32(st, &p("self_attn.A_log"), lh)?,
+                b: QtWeight::load_from(st, &p("self_attn.b_proj.weight"), lh, d)?,
+                g_a: QtWeight::load_from(st, &p("self_attn.g_a_proj.weight"), ld, d)?,
+                g_b: QtWeight::load_from(st, &p("self_attn.g_b_proj.weight"), qkv, ld)?,
+                o_norm: load_f32(st, &p("self_attn.o_norm.weight"), ld)?,
+                o: QtWeight::load_from(st, &p("self_attn.o_proj.weight"), d, qkv)?,
+            }))
+        }
+        Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp if is_full_attn => {
+            let (nh, nkv, hd) = (
+                cfg.n_heads as usize,
+                cfg.n_kv_heads as usize,
+                cfg.head_dim as usize,
+            );
             // attn_output_gate widens q_proj to [2*nh*hd, d]: query rows then
             // gate rows, the flat-chunk layout (Track C contract, gate-pinned).
             let q_rows = if cfg.attn_gate { 2 * nh * hd } else { nh * hd };
@@ -2871,7 +3372,7 @@ fn load_layer_at(
                 },
             }
         }
-        Arch::DenseGqa | Arch::HybridGdn => {
+        Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp => {
             let (kh, vh_l, kd, vd) = (
                 cfg.lin_k_heads as usize,
                 cfg.lin_v_heads as usize,
@@ -2879,12 +3380,46 @@ fn load_layer_at(
                 cfg.lin_v_dim as usize,
             );
             let conv_dim = 2 * kh * kd + vh_l * vd;
+            // Qwen4Exp keeps its z/a/b projections as full-precision
+            // `Matrix` weights (`qwen4::Layer::gdn_abz`, F32 in production) —
+            // `QtWeight` cannot load an F32 tensor, so these slots hold an
+            // unread dummy here. The Qwen4 forward never touches them: it
+            // projects via `gdn_abz` and runs `gdn_forward_projected`, which
+            // only reads `conv`/`a_log`/`dt_bias`/`norm`/`out` from this view.
+            let dummy_qt = || {
+                crate::weight::QtWeight::new(
+                    crate::weight::QuantFmt::Int8,
+                    1,
+                    1,
+                    vec![0u8],
+                    vec![1.0],
+                )
+            };
+            // Qwen4Exp keeps its z/a/b projections as full-precision `Matrix`
+            // weights (`qwen4::Layer::gdn_abz`, F32 in production) — `QtWeight`
+            // cannot load an F32 tensor, so these slots hold an unread dummy
+            // here. The Qwen4 forward never touches them: it projects via
+            // `gdn_abz` and runs `gdn_forward_projected`, which only reads
+            // `conv`/`a_log`/`dt_bias`/`norm`/`out` from this view.
+            let (in_z, in_a, in_b) = if cfg.arch == Arch::Qwen4Exp {
+                (dummy_qt(), dummy_qt(), dummy_qt())
+            } else {
+                (
+                    QtWeight::load_from(st, &p("linear_attn.in_proj_z.weight"), vh_l * vd, d)?,
+                    QtWeight::load_from(st, &p("linear_attn.in_proj_a.weight"), vh_l, d)?,
+                    QtWeight::load_from(st, &p("linear_attn.in_proj_b.weight"), vh_l, d)?,
+                )
+            };
             LayerAttn::Gdn {
                 in_qkv: QtWeight::load_from(st, &p("linear_attn.in_proj_qkv.weight"), conv_dim, d)?,
-                in_z: QtWeight::load_from(st, &p("linear_attn.in_proj_z.weight"), vh_l * vd, d)?,
-                in_a: QtWeight::load_from(st, &p("linear_attn.in_proj_a.weight"), vh_l, d)?,
-                in_b: QtWeight::load_from(st, &p("linear_attn.in_proj_b.weight"), vh_l, d)?,
-                conv: load_f32(st, &p("linear_attn.conv1d.weight"), conv_dim * cfg.lin_conv_k as usize)?,
+                in_z,
+                in_a,
+                in_b,
+                conv: load_f32(
+                    st,
+                    &p("linear_attn.conv1d.weight"),
+                    conv_dim * cfg.lin_conv_k as usize,
+                )?,
                 a_log: load_f32(st, &p("linear_attn.A_log"), vh_l)?,
                 dt_bias: load_f32(st, &p("linear_attn.dt_bias"), vh_l)?,
                 norm: load_f32(st, &p("linear_attn.norm.weight"), vd)?,
@@ -2899,9 +3434,27 @@ fn load_layer_at(
         let di = cfg.dense_inter as usize;
         dense = Some(Mlp::load(st, &p("mlp."), d, di)?);
     } else {
-        let (e_n, mi, si) = (cfg.n_experts as usize, cfg.moe_inter as usize, (cfg.moe_inter * cfg.n_shared) as usize);
+        // Qwen4Exp sizes its shared expert by `shared_expert_intermediate_size`
+        // (`dense_inter`), not `moe_inter*n_shared` — the importer contract and
+        // HF shapes agree on `[dense_inter, hidden]`.
+        let (e_n, mi, si) = (
+            cfg.n_experts as usize,
+            cfg.moe_inter as usize,
+            if cfg.arch == Arch::Qwen4Exp {
+                cfg.dense_inter as usize
+            } else {
+                (cfg.moe_inter * cfg.n_shared) as usize
+            },
+        );
         router = load_f32(st, &p("mlp.gate.weight"), e_n * d)?;
-        router_bias = load_f32(st, &p("mlp.gate.e_score_correction_bias"), e_n)?;
+        // Qwen4Exp routes by plain softmax (`qwen4::route`) — the checkpoint
+        // carries no `e_score_correction_bias`. Requiring it here would refuse
+        // every Qwen4 model at load for a tensor its forward never reads.
+        router_bias = if cfg.arch == Arch::Qwen4Exp {
+            Vec::new()
+        } else {
+            load_f32(st, &p("mlp.gate.e_score_correction_bias"), e_n)?
+        };
         shared = Some(Mlp::load(st, &p("mlp.shared_experts."), d, si)?);
         if !stream_experts {
             for e in 0..e_n {
@@ -2910,13 +3463,39 @@ fn load_layer_at(
         }
     }
 
+    // mHC hyper-connections: required on Glm5Next main-stack layers (a stream
+    // caller and a single-residual layer disagreeing about the hidden width
+    // would corrupt silently), tensor-presence-optional off the stack (the MTP
+    // head layer legitimately has none).
+    let hc_attn = crate::hyper::HyperConn::load(st.index, &pre, "attn", cfg)?;
+    let hc_ffn = crate::hyper::HyperConn::load(st.index, &pre, "ffn", cfg)?;
+    if cfg.arch == Arch::Glm5Next
+        && cfg.hc_mult > 1
+        && site.prefix.is_none()
+        && i < cfg.n_layers as usize
+        && (hc_attn.is_none() || hc_ffn.is_none())
+    {
+        return Err(Error::Format(format!(
+            "layer {i}: glm5_next declares hc_mult={} but the hyper-connection tensors ({pre}hc_attn_fn / {pre}hc_ffn_fn) are missing",
+            cfg.hc_mult
+        )));
+    }
+
     Ok(LayerW {
-        in_ln: if cfg.arch == Arch::HybridGdn {
+        // Qwen4Exp carries no per-layer input/post norms — its residual sites
+        // are `GatedResidual` mixers (`qwen4::Layer`), loaded below. Dummy
+        // identity weights keep the struct total while the Qwen4 forward path
+        // never reads these fields.
+        in_ln: if cfg.arch == Arch::Qwen4Exp {
+            vec![1.0; d]
+        } else if cfg.arch == Arch::HybridGdn {
             load_norm_zero_centered(st, &p("input_layernorm.weight"), d)?
         } else {
             load_f32(st, &p("input_layernorm.weight"), d)?
         },
-        post_ln: if cfg.arch == Arch::HybridGdn {
+        post_ln: if cfg.arch == Arch::Qwen4Exp {
+            vec![1.0; d]
+        } else if cfg.arch == Arch::HybridGdn {
             load_norm_zero_centered(st, &p("post_attention_layernorm.weight"), d)?
         } else {
             load_f32(st, &p("post_attention_layernorm.weight"), d)?
@@ -2929,6 +3508,11 @@ fn load_layer_at(
         shared,
         experts,
         indexer: IndexerWeights::load_from(st, i, cfg)?,
+        hc_attn,
+        hc_ffn,
+        qwen4: (cfg.arch == Arch::Qwen4Exp)
+            .then(|| crate::qwen4::Layer::load(st.index, i, cfg))
+            .transpose()?,
     })
 }
 
@@ -2945,6 +3529,73 @@ fn check_layer_experts(st: &SafeTensors, cfg: &Cfg, layer: usize) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Replicate `x[s_n, d]` into the mHC stream form `[s_n, hc*d]` (every stream
+/// starts as a copy of the embedding — the HF reference's `expand`).
+fn expand_hc_streams(x: &[f32], s_n: usize, d: usize, hc: usize) -> Vec<f32> {
+    let mut out = vec![0f32; s_n * hc * d];
+    // One row's fan-out never touches another's: split over `s`, keeping the
+    // in-row copy order serial. Narrow shapes stay serial under the same
+    // 256-wide rule as `rmsnorm_rows`.
+    let gate = if hc * d >= 256 {
+        peregrine_par::PAR_ROWS_MIN
+    } else {
+        usize::MAX
+    };
+    peregrine_par::par_chunks_mut(&mut out, hc * d, s_n, gate, |start, end, chunk| {
+        for s in start..end {
+            let row = &x[s * d..(s + 1) * d];
+            let dst = &mut chunk[(s - start) * hc * d..(s - start + 1) * hc * d];
+            for h in 0..hc {
+                dst[h * d..(h + 1) * d].copy_from_slice(row);
+            }
+        }
+    });
+    out
+}
+
+/// Collapse the mHC stream form `[s_n, hc*d]` back to `[s_n, d]` by the
+/// unweighted stream mean — GLM-5.3-Flash's `HyperHead` (DeepSeek-V4 uses a
+/// weighted collapse; this model's is a plain mean).
+fn collapse_hc_streams(x: &[f32], s_n: usize, d: usize, hc: usize) -> Vec<f32> {
+    let mut out = vec![0f32; s_n * d];
+    let inv = 1.0 / hc as f32;
+    // Rows accumulate disjointly (each `s` owns its output row, and the stream
+    // sum plus scale stay in serial order within it): split over `s`.
+    let gate = if d >= 256 {
+        peregrine_par::PAR_ROWS_MIN
+    } else {
+        usize::MAX
+    };
+    peregrine_par::par_chunks_mut(&mut out, d, s_n, gate, |start, end, chunk| {
+        for s in start..end {
+            let dst = &mut chunk[(s - start) * d..(s - start + 1) * d];
+            for h in 0..hc {
+                let src = &x[s * hc * d + h * d..s * hc * d + (h + 1) * d];
+                for (o, &v) in dst.iter_mut().zip(src) {
+                    *o += v;
+                }
+            }
+            for o in dst.iter_mut() {
+                *o *= inv;
+            }
+        }
+    });
+    out
+}
+
+fn project_logits(
+    head: &QtWeight,
+    x: &[f32],
+    rows: usize,
+    context: &str,
+) -> Result<Vec<f32>, Error> {
+    crate::sample::ensure_finite_rows(x, head.i, "lm_head input").ctx(|| context.to_string())?;
+    let logits = head.apply_vec(x, rows);
+    crate::sample::ensure_finite_rows(&logits, head.o, "final inference logits")
+        .ctx(|| context.to_string())?;
+    Ok(logits)
 }
 
 /// CPU layers are leased in forward order. The async reader can hold future
@@ -2969,7 +3620,15 @@ impl<'a> LayerPass<'a> {
         start: usize,
     ) -> Result<Self, Error> {
         let reads = stream.map(|stream| stream.begin(start)).transpose()?;
-        Ok(Self { cfg, st, resident, reads, stream_experts, next: start, current: None })
+        Ok(Self {
+            cfg,
+            st,
+            resident,
+            reads,
+            stream_experts,
+            next: start,
+            current: None,
+        })
     }
 
     fn next_layer(&mut self) -> Result<Option<(usize, &LayerW)>, Error> {
@@ -3005,7 +3664,11 @@ fn rmsnorm_rows(x: &[f32], w: &[f32], s_n: usize, d: usize, eps: f32) -> Vec<f32
     // Only parallelize when the row is wide enough that per-row work covers the pool
     // dispatch; narrow rows (the tiny test model, d=16) stay serial. Real GLM-5.2
     // (d=6144) clears this comfortably.
-    let gate = if d >= 256 { peregrine_par::PAR_ROWS_MIN } else { usize::MAX };
+    let gate = if d >= 256 {
+        peregrine_par::PAR_ROWS_MIN
+    } else {
+        usize::MAX
+    };
     peregrine_par::par_rows_mut(&mut out, d, s_n, gate, |s, row| {
         // `out` is freshly allocated here and can never alias `x`, so the row can
         // be read straight from the source: the copy existed only to satisfy
@@ -3049,7 +3712,11 @@ pub struct CalibAccum {
 
 impl CalibAccum {
     fn new(n_layers: usize, hidden: usize) -> CalibAccum {
-        CalibAccum { sums: vec![Vec::new(); n_layers + 1], rows: vec![0; n_layers + 1], hidden }
+        CalibAccum {
+            sums: vec![Vec::new(); n_layers + 1],
+            rows: vec![0; n_layers + 1],
+            hidden,
+        }
     }
 
     /// Fold `s_n` rows of a layer's MoE input into the running per-channel
@@ -3064,7 +3731,9 @@ impl CalibAccum {
             sum.resize(d, 0.0);
         }
         for r in 0..s_n {
-            let Some(row) = x.get(r * d..(r + 1) * d) else { break };
+            let Some(row) = x.get(r * d..(r + 1) * d) else {
+                break;
+            };
             for (acc, &v) in sum.iter_mut().zip(row) {
                 *acc += f64::from(v.abs());
             }
@@ -3098,20 +3767,31 @@ impl CalibAccum {
     }
 }
 
-fn forward_layer(
-    l: &LayerW,
-    li: usize,
-    state: LayerState<'_>,
-    ctx: &ForwardCtx,
-    x: &mut [f32],
+/// The sublayer-input view handed to [`attn_dispatch`]: the input-layernormed
+/// activations, how many rows of them are live, and the absolute KV-cache
+/// position of the first row. The three travel together through every hop from
+/// `forward_layer` down to the per-architecture attention kernels, so they
+/// ride as one named bundle — which also keeps the dispatch under clippy's
+/// arity ceiling without threading seven loose arguments through two call
+/// sites.
+struct AttnInput<'a> {
+    nrm: &'a [f32],
     s_n: usize,
     pos_base: usize,
-) -> Result<(), Error> {
-    let LayerState { kv, gdn } = state;
+}
+
+/// The single-sequence attention dispatch shared by [`forward_layer`]'s plain
+/// and hc-stream forms. `nrm` is the input-layernormed sublayer input.
+fn attn_dispatch(
+    l: &LayerW,
+    li: usize,
+    kv: &mut LayerKv,
+    gdn: Option<&mut GdnState>,
+    ctx: &ForwardCtx,
+    inp: AttnInput<'_>,
+) -> Result<Vec<f32>, Error> {
+    let AttnInput { nrm, s_n, pos_base } = inp;
     let cfg = ctx.cfg;
-    let d = cfg.hidden as usize;
-    let eps = cfg.eps;
-    let nrm = rmsnorm_rows(x, &l.in_ln, s_n, d, eps);
     // Weight absorption is the decode-shaped form of the same algebra: it works
     // in the 512-wide latent space instead of reconstructing `[k_nope|v]` for
     // every cached position on every step, which is what makes the dense path
@@ -3125,8 +3805,10 @@ fn forward_layer(
     // with an indexer and `COLI_DSA=1` takes the dense-sparse path even when
     // `COLI_MLA_ABSORB` is also set — stated here rather than left to
     // whichever branch happened to come first.
-    let attn = match &l.attn {
-        LayerAttn::Gqa { .. } => crate::attention::gqa_attention(&l.gqa(cfg.attn_gate)?, &nrm, s_n, pos_base, kv, cfg)?,
+    Ok(match &l.attn {
+        LayerAttn::Gqa { .. } => {
+            crate::attention::gqa_attention(&l.gqa(cfg.attn_gate)?, nrm, s_n, pos_base, kv, cfg)?
+        }
         LayerAttn::Gdn { .. } => {
             // A GDN layer's context lives in a recurrent state, not the KV
             // cache. Paths that cannot supply one (external-KV serving, RLM
@@ -3135,28 +3817,260 @@ fn forward_layer(
             let st_g = gdn.ok_or_else(|| {
                 Error::Format(format!("layer {li}: gated-DeltaNet needs a recurrent state on this path (hybrid serving is Track C phase 2)"))
             })?;
-            crate::gdn::gdn_forward(&l.gdn()?, &nrm, s_n, st_g, cfg)?
+            crate::gdn::gdn_forward(&l.gdn()?, nrm, s_n, st_g, cfg)?
         }
-        LayerAttn::Mla { .. } => match (ctx.dsa.then_some(()).and(l.indexer.as_ref()), ctx.absorb) {
-            (Some(ix), _) => mla_attention_dsa_indexed(&l.attn()?, ix, &nrm, s_n, pos_base, kv, cfg)?,
-            (None, true) => mla_attention_absorb(&l.attn()?, &nrm, s_n, pos_base, kv, cfg)?,
-            (None, false) => mla_attention(&l.attn()?, &nrm, s_n, pos_base, kv, cfg)?,
-        },
-    };
-    for z in 0..s_n * d {
-        x[z] += attn[z];
+        LayerAttn::Kda(..) => {
+            let st_g = gdn.ok_or_else(|| {
+                Error::Format(format!(
+                    "layer {li}: KDA needs a recurrent state on this path"
+                ))
+            })?;
+            crate::gdn::kda_forward(&l.kda()?, nrm, s_n, st_g, cfg)?
+        }
+        LayerAttn::Mla { .. } => {
+            match (ctx.dsa.then_some(()).and(l.indexer.as_ref()), ctx.absorb) {
+                (Some(ix), _) => {
+                    mla_attention_dsa_indexed(&l.attn()?, ix, nrm, s_n, pos_base, kv, cfg)?
+                }
+                (None, true) => mla_attention_absorb(&l.attn()?, nrm, s_n, pos_base, kv, cfg)?,
+                (None, false) => mla_attention(&l.attn()?, nrm, s_n, pos_base, kv, cfg)?,
+            }
+        }
+    })
+}
+
+/// Qwen4Exp sparse full-attention layer: GQA projections over `mixed`
+/// (`[s_n, hidden]`, already mixer-normalized) with per-head q/k norms and
+/// RoPE, K/V appended to `kv`, QSA indexer keys appended to `kv`'s index
+/// stream, and each query attending only its [`crate::qwen4::Qsa`] selection.
+///
+/// Sequential over `s_n` (append-then-attend per row, in order), so chunked
+/// prefill and stepwise decode are bit-identical like the dense GQA path.
+fn qwen4_gqa_forward(
+    l: &LayerW,
+    ql: &crate::qwen4::Layer,
+    kv: &mut LayerKv,
+    mixed: &[f32],
+    s_n: usize,
+    pos_base: usize,
+    cfg: &Cfg,
+) -> Result<Vec<f32>, Error> {
+    let d = cfg.hidden as usize;
+    let nh = cfg.n_heads as usize;
+    let nkv = (cfg.n_kv_heads as usize).max(1);
+    let hd = cfg.head_dim as usize;
+    if s_n == 0 || mixed.len() != s_n * d || !nh.is_multiple_of(nkv.max(1)) {
+        return Err(Error::Format(
+            "qwen4_exp: invalid QSA batch geometry".into(),
+        ));
     }
-    let nrm2 = rmsnorm_rows(x, &l.post_ln, s_n, d, eps);
-    let ffn: Vec<f32> = if l.sparse {
+    let group = nh / nkv;
+    let kdim = nkv * hd;
+    let (index_mat, qsa) = ql.index.as_ref().ok_or_else(|| {
+        Error::Format("qwen4_exp: full-attention layer missing QSA indexer".into())
+    })?;
+    let qsa_cfg = cfg
+        .qwen4
+        .as_ref()
+        .and_then(|q| q.qsa.as_ref())
+        .ok_or_else(|| Error::Format("qwen4_exp: missing validated QSA config".into()))?;
+    let (ix_heads, ix_hd) = (qsa_cfg.n_heads as usize, qsa_cfg.head_dim as usize);
+    let idx_width = (ix_heads + 1) * ix_hd;
+    let w = l.gqa(cfg.attn_gate)?;
+    let table = crate::math::RopeTable::from_cfg(cfg);
+
+    // Batched projections; per-row norm/RoPE/cache/select below.
+    let qg_all = w.wq.apply_vec(mixed, s_n);
+    let (mut q_all, gate_all): (Vec<f32>, Option<Vec<f32>>) = if w.gated {
+        if qg_all.len() != s_n * 2 * nh * hd {
+            return Err(Error::Format(
+                "qwen4_exp: gated q_proj width mismatch".into(),
+            ));
+        }
+        let mut q = vec![0.0f32; s_n * nh * hd];
+        let mut g = vec![0.0f32; s_n * nh * hd];
+        for s in 0..s_n {
+            for h in 0..nh {
+                let blk = &qg_all[s * 2 * nh * hd + h * 2 * hd..s * 2 * nh * hd + (h + 1) * 2 * hd];
+                q[s * nh * hd + h * hd..s * nh * hd + (h + 1) * hd].copy_from_slice(&blk[..hd]);
+                g[s * nh * hd + h * hd..s * nh * hd + (h + 1) * hd].copy_from_slice(&blk[hd..]);
+            }
+        }
+        (q, Some(g))
+    } else {
+        (qg_all, None)
+    };
+    let mut k_all = w.wk.apply_vec(mixed, s_n);
+    let v_all = w.wv.apply_vec(mixed, s_n);
+    if q_all.len() != s_n * nh * hd || k_all.len() != s_n * kdim || v_all.len() != s_n * kdim {
+        return Err(Error::Format(
+            "qwen4_exp: QSA projection width mismatch".into(),
+        ));
+    }
+    let idx_all = index_mat
+        .apply(mixed)
+        .map_err(|e| Error::Format(format!("qwen4_exp: indexer projection failed: {e}")))?;
+    if idx_all.len() != s_n * idx_width {
+        return Err(Error::Format(
+            "qwen4_exp: indexer projection width mismatch".into(),
+        ));
+    }
+
+    let mut ctx_out = vec![0.0f32; s_n * nh * hd];
+    let mut kbuf: Vec<f32> = Vec::new();
+    let mut vbuf: Vec<f32> = Vec::new();
+    let mut ixbuf: Vec<f32> = Vec::new();
+    let mut kmat_buf: Vec<f32> = Vec::new();
+    let mut vmat_buf: Vec<f32> = Vec::new();
+    let mut scores: Vec<f32> = Vec::new();
+    for s in 0..s_n {
+        let pos = pos_base + s;
+        // Norm + RoPE the query and key rows in place.
+        {
+            let q_row = &mut q_all[s * nh * hd..(s + 1) * nh * hd];
+            for h in 0..nh {
+                let qh = &mut q_row[h * hd..(h + 1) * hd];
+                crate::math::rmsnorm_inplace(qh, w.q_norm, cfg.eps);
+                crate::math::rope_neox_with(qh, pos, &table);
+            }
+        }
+        {
+            let k_row = &mut k_all[s * kdim..(s + 1) * kdim];
+            for h in 0..nkv {
+                let kh = &mut k_row[h * hd..(h + 1) * hd];
+                crate::math::rmsnorm_inplace(kh, w.k_norm, cfg.eps);
+                crate::math::rope_neox_with(kh, pos, &table);
+            }
+        }
+        kv.append(
+            pos,
+            &k_all[s * kdim..(s + 1) * kdim],
+            &v_all[s * kdim..(s + 1) * kdim],
+        )?;
+        // Cache the raw indexer key (pre-norm — `Qsa::select` normalizes itself).
+        let idx_row = &idx_all[s * idx_width..(s + 1) * idx_width];
+        let (idx_q, idx_k) = idx_row.split_at(ix_heads * ix_hd);
+        kv.append_index_key(idx_k);
+
+        let len = kv.len();
+        // Materialize the cached K, V and indexer keys for this prefix.
+        let ks = kv.lc_span(len);
+        let k_mat: &[f32] = match ks.as_contiguous_f32(len, kdim) {
+            Some(m) => m,
+            None => {
+                kbuf.clear();
+                ks.extend_f32(len, kdim, &mut kbuf);
+                kmat_buf.clear();
+                kmat_buf.extend_from_slice(&kbuf);
+                &kmat_buf
+            }
+        };
+        // Copy out before the next span borrow (lc/rc spans borrow `kv`).
+        let k_mat = k_mat.to_vec();
+        let vs = kv.rc_span(len);
+        let v_mat: &[f32] = match vs.as_contiguous_f32(len, kdim) {
+            Some(m) => m,
+            None => {
+                vbuf.clear();
+                vs.extend_f32(len, kdim, &mut vbuf);
+                vmat_buf.clear();
+                vmat_buf.extend_from_slice(&vbuf);
+                &vmat_buf
+            }
+        };
+        let v_mat = v_mat.to_vec();
+        let ixs = kv.ix_span(len);
+        let ix_mat: &[f32] = match ixs.as_contiguous_f32(len, ix_hd) {
+            Some(m) => m,
+            None => {
+                ixbuf.clear();
+                ixs.extend_f32(len, ix_hd, &mut ixbuf);
+                // `ixbuf` is reused across rows; copy out via a scratch that
+                // lives past the span borrow like K/V above.
+                kbuf.clear();
+                kbuf.extend_from_slice(&ixbuf);
+                &kbuf
+            }
+        };
+        let ix_mat = ix_mat.to_vec();
+        let positions: Vec<usize> = (0..len).collect();
+        let visible: Vec<usize> = (0..len).collect();
+        let selected = qsa
+            .select(idx_q, &ix_mat, &positions, pos, &visible)
+            .map_err(|e| Error::Format(format!("qwen4_exp: QSA select failed: {e}")))?;
+
+        let q_row = &q_all[s * nh * hd..(s + 1) * nh * hd];
+        for h in 0..nh {
+            let qh = &q_row[h * hd..(h + 1) * hd];
+            let kv_off = (h / group) * hd;
+            scores.clear();
+            scores.extend(selected.iter().map(|&t| {
+                let kt = &k_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
+                qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * cfg.attn_scale
+            }));
+            crate::math::softmax(&mut scores);
+            let out = &mut ctx_out[s * nh * hd + h * hd..s * nh * hd + (h + 1) * hd];
+            for (t, &a) in selected.iter().zip(scores.iter()) {
+                let vt = &v_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
+                for (o, &vv) in out.iter_mut().zip(vt) {
+                    *o += a * vv;
+                }
+            }
+        }
+        if let Some(gate_all) = &gate_all {
+            let gate = &gate_all[s * nh * hd..(s + 1) * nh * hd];
+            let out = &mut ctx_out[s * nh * hd..(s + 1) * nh * hd];
+            for (o, &g) in out.iter_mut().zip(gate) {
+                *o *= crate::math::sigmoidf(g);
+            }
+        }
+    }
+    Ok(w.o.apply_vec(&ctx_out, s_n))
+}
+
+/// The FFN dispatch shared by [`forward_layer`]'s plain and hc-stream forms
+/// (and mirrored, not shared, by the batched path — its dense branch differs).
+/// `nrm2` is the post-attention-layernormed sublayer input.
+fn ffn_dispatch(
+    l: &LayerW,
+    li: usize,
+    ctx: &ForwardCtx,
+    nrm2: &[f32],
+    s_n: usize,
+) -> Result<Vec<f32>, Error> {
+    let cfg = ctx.cfg;
+    let d = cfg.hidden as usize;
+    Ok(if l.sparse {
         // Calibration capture sees exactly what the router is about to see —
         // the one place "the MoE input's channel magnitudes" is unambiguous.
         if let Some(cal) = ctx.calib {
-            cal.lock().accumulate(li, &nrm2, s_n);
+            cal.lock().accumulate(li, nrm2, s_n);
         }
         if ctx.stream_experts {
-            moe_forward_dispatch(ctx, li, &nrm2, &l.router, &l.router_bias, l.shared.as_ref(), s_n)?
+            moe_forward_dispatch(
+                ctx,
+                li,
+                nrm2,
+                &l.router,
+                &l.router_bias,
+                l.shared.as_ref(),
+                s_n,
+            )?
         } else {
-            moe_forward(&nrm2, &l.router, &l.router_bias, &l.experts, l.shared.as_ref(), MoeCfg { s_n, hidden: d, k: cfg.topk as usize, norm_topk: cfg.norm_topk, routed_scale: cfg.routed_scale })
+            moe_forward(
+                nrm2,
+                &l.router,
+                &l.router_bias,
+                &l.experts,
+                l.shared.as_ref(),
+                MoeCfg {
+                    s_n,
+                    hidden: d,
+                    k: cfg.topk as usize,
+                    norm_topk: cfg.norm_topk,
+                    routed_scale: cfg.routed_scale,
+                },
+            )
         }
     } else {
         let dense = l
@@ -3177,17 +4091,166 @@ fn forward_layer(
         // floats each way at Qwen's shape). Generalizing here would cost more
         // than it generalized. The rule is: fused where a fused kernel exists,
         // per-weight everywhere else.
-        match ctx.gpu_dense.and_then(|t| t.mlp(li, &nrm2, s_n, d)) {
+        match ctx.gpu_dense.and_then(|t| t.mlp(li, nrm2, s_n, d)) {
             Some(Ok(y)) => y,
             Some(Err(e)) => {
                 peregrine_io::note_advisory_err("gpu dense MLP (CPU fallback)", &e);
-                dense.swiglu(&nrm2, s_n)
+                dense.swiglu(nrm2, s_n)
             }
-            None => dense.swiglu(&nrm2, s_n),
+            None => dense.swiglu(nrm2, s_n),
         }
-    };
+    })
+}
+
+fn forward_layer(
+    l: &LayerW,
+    li: usize,
+    state: LayerState<'_>,
+    ctx: &ForwardCtx,
+    x: &mut [f32],
+    s_n: usize,
+    pos_base: usize,
+) -> Result<(), Error> {
+    let LayerState { kv, gdn } = state;
+    // A layer carrying hyper-connections operates on the mHC stream form
+    // (`x` is `[s_n, hc_mult*hidden]`); everything else is the historical
+    // single-residual form, bit for bit.
+    if l.hc_attn.is_some() {
+        return forward_layer_hc(l, li, kv, gdn, ctx, HcStream { x, s_n, pos_base });
+    }
+    let cfg = ctx.cfg;
+    let d = cfg.hidden as usize;
+    let eps = cfg.eps;
+    let nrm = rmsnorm_rows(x, &l.in_ln, s_n, d, eps);
+    let attn = attn_dispatch(
+        l,
+        li,
+        kv,
+        gdn,
+        ctx,
+        AttnInput {
+            nrm: &nrm,
+            s_n,
+            pos_base,
+        },
+    )?;
+    for z in 0..s_n * d {
+        x[z] += attn[z];
+    }
+    let nrm2 = rmsnorm_rows(x, &l.post_ln, s_n, d, eps);
+    let ffn = ffn_dispatch(l, li, ctx, &nrm2, s_n)?;
     for z in 0..s_n * d {
         x[z] += ffn[z];
+    }
+    Ok(())
+}
+
+/// [`forward_layer`] in the mHC stream form: `x` is `[s_n, hc_mult*hidden]`
+/// (`hc_mult` parallel residual streams per position). Each sublayer site
+/// computes its mixing weights from the streams, collapses them into the
+/// single sublayer input, runs the ordinary sublayer (the same dispatches the
+/// plain form uses), and places the output back while Sinkhorn-mixing the
+/// streams — the residual add is *replaced* by that placement, not augmented.
+/// The mHC stream view [`forward_layer_hc`] transforms: the `[s_n,
+/// hc_mult*hidden]` parallel-stream activations, the number of live rows, and
+/// the absolute cache position of the first row. One bundle instead of three
+/// loose arguments — the stream buffer, its row count and its position always
+/// describe the same sequence and never travel separately.
+struct HcStream<'a> {
+    x: &'a mut [f32],
+    s_n: usize,
+    pos_base: usize,
+}
+
+fn forward_layer_hc(
+    l: &LayerW,
+    li: usize,
+    kv: &mut LayerKv,
+    gdn: Option<&mut GdnState>,
+    ctx: &ForwardCtx,
+    hc: HcStream<'_>,
+) -> Result<(), Error> {
+    let HcStream { x, s_n, pos_base } = hc;
+    let cfg = ctx.cfg;
+    let d = cfg.hidden as usize;
+    let hc = cfg.hc_mult.max(1) as usize;
+    let eps = cfg.eps;
+    let (hca, hcf) = match (&l.hc_attn, &l.hc_ffn) {
+        (Some(a), Some(f)) => (a, f),
+        _ => {
+            return Err(Error::Format(format!(
+                "layer {li}: hyper-connection sites are incomplete (attn {}, ffn {})",
+                l.hc_attn.is_some(),
+                l.hc_ffn.is_some()
+            )))
+        }
+    };
+    if x.len() < s_n * hc * d {
+        return Err(Error::Format(format!(
+            "layer {li}: hc stream buffer holds {} floats, expected {} ({} rows x {} streams x {})",
+            x.len(),
+            s_n * hc * d,
+            s_n,
+            hc,
+            d
+        )));
+    }
+    let mut collapsed = vec![0f32; s_n * d];
+    let mut scratch: Vec<f32> = Vec::new();
+
+    // Attention site.
+    let mixes: Vec<crate::hyper::HcMix> = (0..s_n)
+        .map(|s| hca.mix(&x[s * hc * d..(s + 1) * hc * d], cfg))
+        .collect();
+    for (s, m) in mixes.iter().enumerate() {
+        m.collapse(
+            &x[s * hc * d..(s + 1) * hc * d],
+            d,
+            &mut collapsed[s * d..(s + 1) * d],
+        );
+    }
+    let nrm = rmsnorm_rows(&collapsed, &l.in_ln, s_n, d, eps);
+    let attn = attn_dispatch(
+        l,
+        li,
+        kv,
+        gdn,
+        ctx,
+        AttnInput {
+            nrm: &nrm,
+            s_n,
+            pos_base,
+        },
+    )?;
+    for (s, m) in mixes.iter().enumerate() {
+        m.place(
+            &mut x[s * hc * d..(s + 1) * hc * d],
+            &attn[s * d..(s + 1) * d],
+            d,
+            &mut scratch,
+        );
+    }
+
+    // FFN site.
+    let mixes: Vec<crate::hyper::HcMix> = (0..s_n)
+        .map(|s| hcf.mix(&x[s * hc * d..(s + 1) * hc * d], cfg))
+        .collect();
+    for (s, m) in mixes.iter().enumerate() {
+        m.collapse(
+            &x[s * hc * d..(s + 1) * hc * d],
+            d,
+            &mut collapsed[s * d..(s + 1) * d],
+        );
+    }
+    let nrm2 = rmsnorm_rows(&collapsed, &l.post_ln, s_n, d, eps);
+    let ffn = ffn_dispatch(l, li, ctx, &nrm2, s_n)?;
+    for (s, m) in mixes.iter().enumerate() {
+        m.place(
+            &mut x[s * hc * d..(s + 1) * hc * d],
+            &ffn[s * d..(s + 1) * d],
+            d,
+            &mut scratch,
+        );
     }
     Ok(())
 }
@@ -3211,15 +4274,46 @@ fn forward_layer_batched(
     let d = cfg.hidden as usize;
     let eps = cfg.eps;
     let s_n = rows_at.len();
+    if l.hc_attn.is_some() {
+        return forward_layer_batched_hc(l, li, caches, gstates, rows_at, ctx, x);
+    }
     let nrm = rmsnorm_rows(x, &l.in_ln, s_n, d, eps);
-    let attn = match &l.attn {
+    let attn = attn_dispatch_batched(l, li, caches, gstates, rows_at, ctx, &nrm)?;
+    for z in 0..s_n * d {
+        x[z] += attn[z];
+    }
+    let nrm2 = rmsnorm_rows(x, &l.post_ln, s_n, d, eps);
+    // Same capture point as `forward_layer` — the batched rows are main
+    // stream too (draft rows never reach here with `calib` set).
+    let ffn = ffn_dispatch(l, li, ctx, &nrm2, s_n)?;
+    for z in 0..s_n * d {
+        x[z] += ffn[z];
+    }
+    Ok(())
+}
+
+/// The batched attention dispatch shared by [`forward_layer_batched`]'s plain
+/// and hc-stream forms.
+fn attn_dispatch_batched(
+    l: &LayerW,
+    li: usize,
+    caches: &mut [&mut LayerKv],
+    gstates: &mut [Option<&mut GdnState>],
+    rows_at: RowLayout<'_>,
+    ctx: &ForwardCtx,
+    nrm: &[f32],
+) -> Result<Vec<f32>, Error> {
+    let cfg = ctx.cfg;
+    let d = cfg.hidden as usize;
+    let s_n = rows_at.len();
+    Ok(match &l.attn {
         // Same selector as the single-sequence path above: DSA runs only when
         // `COLI_DSA` is on *and* this layer carries indexer weights. Passing it
         // here is what extends sparse selection to the batched server; `None`
         // keeps the historical dense/absorb behaviour bit for bit.
         LayerAttn::Mla { .. } => mla_attention_rows(
             &l.attn()?,
-            &nrm,
+            nrm,
             rows_at,
             caches,
             cfg,
@@ -3245,13 +4339,13 @@ fn forward_layer_batched(
             }
             out
         }
-        LayerAttn::Gdn { .. } => {
+        LayerAttn::Gdn { .. } | LayerAttn::Kda(..) => {
             // Row s advances its owner's recurrent state by one token. Rows of
             // one owner arrive in ascending position order (decode is one row
             // per sequence; a fused prefill chunk is consecutive positions of
             // one sequence), and this loop runs them in row order — the same
             // sequential contract `gdn_one_call_matches_stepwise` pins.
-            let w = l.gdn()?;
+            let is_kda = matches!(&l.attn, LayerAttn::Kda(..));
             let mut out = vec![0.0f32; s_n * d];
             for s in 0..s_n {
                 let owner = rows_at.owner[s];
@@ -3263,57 +4357,94 @@ fn forward_layer_batched(
                             "layer {li}: row {s}'s sequence {owner} has no recurrent state (cache built for another architecture?)"
                         ))
                     })?;
-                let row = crate::gdn::gdn_forward(&w, &nrm[s * d..(s + 1) * d], 1, st, cfg)?;
+                let row = if is_kda {
+                    crate::gdn::kda_forward(&l.kda()?, &nrm[s * d..(s + 1) * d], 1, st, cfg)?
+                } else {
+                    crate::gdn::gdn_forward(&l.gdn()?, &nrm[s * d..(s + 1) * d], 1, st, cfg)?
+                };
                 out[s * d..(s + 1) * d].copy_from_slice(&row);
             }
             out
         }
+    })
+}
+
+/// [`forward_layer_batched`] in the mHC stream form — the batched twin of
+/// [`forward_layer_hc`], with `x` as `[s_n, hc_mult*hidden]` rows.
+fn forward_layer_batched_hc(
+    l: &LayerW,
+    li: usize,
+    caches: &mut [&mut LayerKv],
+    gstates: &mut [Option<&mut GdnState>],
+    rows_at: RowLayout<'_>,
+    ctx: &ForwardCtx,
+    x: &mut [f32],
+) -> Result<(), Error> {
+    let cfg = ctx.cfg;
+    let d = cfg.hidden as usize;
+    let hc = cfg.hc_mult.max(1) as usize;
+    let eps = cfg.eps;
+    let s_n = rows_at.len();
+    let (hca, hcf) = match (&l.hc_attn, &l.hc_ffn) {
+        (Some(a), Some(f)) => (a, f),
+        _ => {
+            return Err(Error::Format(format!(
+                "layer {li}: hyper-connection sites are incomplete (attn {}, ffn {})",
+                l.hc_attn.is_some(),
+                l.hc_ffn.is_some()
+            )))
+        }
     };
-    for z in 0..s_n * d {
-        x[z] += attn[z];
+    if x.len() < s_n * hc * d {
+        return Err(Error::Format(format!(
+            "layer {li}: hc stream buffer holds {} floats, expected {}",
+            x.len(),
+            s_n * hc * d
+        )));
     }
-    let nrm2 = rmsnorm_rows(x, &l.post_ln, s_n, d, eps);
-    let ffn: Vec<f32> = if l.sparse {
-        // Same capture point as `forward_layer` — the batched rows are main
-        // stream too (draft rows never reach here with `calib` set).
-        if let Some(cal) = ctx.calib {
-            cal.lock().accumulate(li, &nrm2, s_n);
-        }
-        if ctx.stream_experts {
-            moe_forward_dispatch(ctx, li, &nrm2, &l.router, &l.router_bias, l.shared.as_ref(), s_n)?
-        } else {
-            moe_forward(&nrm2, &l.router, &l.router_bias, &l.experts, l.shared.as_ref(), MoeCfg { s_n, hidden: d, k: cfg.topk as usize, norm_topk: cfg.norm_topk, routed_scale: cfg.routed_scale })
-        }
-    } else {
-        let dense = l
-            .dense
-            .as_ref()
-            .ok_or_else(|| Error::Format(format!("layer {li}: dense MLP weights missing")))?;
-        // VRAM-resident layers compute their SwiGLU on the device; the rest take
-        // the CPU path. Which one a layer takes is fixed for the whole run (see
-        // `GpuDenseTier`), so this is a placement decision, not a race. A device
-        // failure mid-run is an advisory and a fallback, never a lost request.
-        //
-        // **Why the MLP keeps a fused tier while every other weight goes through
-        // `QtWeight`'s own device handle.** That asymmetry is deliberate and
-        // reads as an inconsistency without the reason. The fused kernel does
-        // gate, up and down in one call with the intermediates held in VRAM;
-        // three per-weight matvecs would download a `moe_inter`-wide
-        // intermediate and upload it again, twice per layer per token (17408
-        // floats each way at Qwen's shape). Generalizing here would cost more
-        // than it generalized. The rule is: fused where a fused kernel exists,
-        // per-weight everywhere else.
-        match ctx.gpu_dense.and_then(|t| t.mlp(li, &nrm2, s_n, d)) {
-            Some(Ok(y)) => y,
-            Some(Err(e)) => {
-                peregrine_io::note_advisory_err("gpu dense MLP (CPU fallback)", &e);
-                dense.swiglu(&nrm2, s_n)
-            }
-            None => dense.swiglu(&nrm2, s_n),
-        }
-    };
-    for z in 0..s_n * d {
-        x[z] += ffn[z];
+    let mut collapsed = vec![0f32; s_n * d];
+    let mut scratch: Vec<f32> = Vec::new();
+
+    let mixes: Vec<crate::hyper::HcMix> = (0..s_n)
+        .map(|s| hca.mix(&x[s * hc * d..(s + 1) * hc * d], cfg))
+        .collect();
+    for (s, m) in mixes.iter().enumerate() {
+        m.collapse(
+            &x[s * hc * d..(s + 1) * hc * d],
+            d,
+            &mut collapsed[s * d..(s + 1) * d],
+        );
+    }
+    let nrm = rmsnorm_rows(&collapsed, &l.in_ln, s_n, d, eps);
+    let attn = attn_dispatch_batched(l, li, caches, gstates, rows_at, ctx, &nrm)?;
+    for (s, m) in mixes.iter().enumerate() {
+        m.place(
+            &mut x[s * hc * d..(s + 1) * hc * d],
+            &attn[s * d..(s + 1) * d],
+            d,
+            &mut scratch,
+        );
+    }
+
+    let mixes: Vec<crate::hyper::HcMix> = (0..s_n)
+        .map(|s| hcf.mix(&x[s * hc * d..(s + 1) * hc * d], cfg))
+        .collect();
+    for (s, m) in mixes.iter().enumerate() {
+        m.collapse(
+            &x[s * hc * d..(s + 1) * hc * d],
+            d,
+            &mut collapsed[s * d..(s + 1) * d],
+        );
+    }
+    let nrm2 = rmsnorm_rows(&collapsed, &l.post_ln, s_n, d, eps);
+    let ffn = ffn_dispatch(l, li, ctx, &nrm2, s_n)?;
+    for (s, m) in mixes.iter().enumerate() {
+        m.place(
+            &mut x[s * hc * d..(s + 1) * hc * d],
+            &ffn[s * d..(s + 1) * d],
+            d,
+            &mut scratch,
+        );
     }
     Ok(())
 }
@@ -3327,7 +4458,11 @@ enum ExpertMode {
 
 impl From<bool> for ExpertMode {
     fn from(stream: bool) -> Self {
-        if stream { Self::Concurrent } else { Self::Resident }
+        if stream {
+            Self::Concurrent
+        } else {
+            Self::Resident
+        }
     }
 }
 
@@ -3352,14 +4487,22 @@ impl Model {
     /// (`0` disables the cache). Bypasses `COLI_ECACHE_GB` so tests can toggle the
     /// cache deterministically without touching process env (which races under
     /// parallel test execution).
-    pub fn load_streaming_ecache(dir: &std::path::Path, stream: bool, ecache_budget: usize) -> Result<Model, Error> {
+    pub fn load_streaming_ecache(
+        dir: &std::path::Path,
+        stream: bool,
+        ecache_budget: usize,
+    ) -> Result<Model, Error> {
         Self::load_inner(dir, Some(stream.into()), Some(ecache_budget), None)
     }
 
     /// Load with streaming forced and O_DIRECT explicitly on/off (cache disabled).
     /// Bypasses `COLI_DIRECT` so tests can compare the direct-streamed path against
     /// the resident one without touching process env (parallel-test-safe).
-    pub fn load_streaming_direct(dir: &std::path::Path, stream: bool, direct: bool) -> Result<Model, Error> {
+    pub fn load_streaming_direct(
+        dir: &std::path::Path,
+        stream: bool,
+        direct: bool,
+    ) -> Result<Model, Error> {
         Self::load_inner(dir, Some(stream.into()), Some(0), Some(direct))
     }
 
@@ -3384,6 +4527,7 @@ impl Model {
         // NUMA-pinning worker hook (no-op unless COLI_NUMA_PIN=1).
         install_numa_pin_hook();
         let cfg = Cfg::load(dir)?;
+        crate::qwen4::require_runtime(&cfg)?;
         let st = SafeTensors::open(dir)?;
 
         // Decide whether routed experts must be streamed from disk: sum their
@@ -3395,8 +4539,8 @@ impl Model {
             .filter(|t| t.name.contains(".mlp.experts."))
             .map(|t| t.uncompressed_nbytes.max(0) as u64)
             .fold(0, u64::saturating_add);
-        let mut mode = force_stream.unwrap_or_else(|| {
-            match std::env::var("COLI_STREAM").ok().as_deref() {
+        let mut mode =
+            force_stream.unwrap_or_else(|| match std::env::var("COLI_STREAM").ok().as_deref() {
                 Some("demand") => ExpertMode::Demand,
                 Some("1") | Some("true") => ExpertMode::Concurrent,
                 Some("0") | Some("false") => ExpertMode::Resident,
@@ -3404,8 +4548,7 @@ impl Model {
                     let avail = mem_available_bytes();
                     ExpertMode::from(avail > 0 && routed_bytes as f64 > 0.6 * avail as f64)
                 }
-            }
-        });
+            });
         // Compressed checkpoints require the decompressing read path in
         // `read_raw` / `read_f32`; the streaming lane hands raw on-disk bytes
         // straight to the kernels, which would produce garbage. Force resident
@@ -3436,13 +4579,19 @@ impl Model {
         // Same shape as the compressed override above: the container's own
         // contents outrank the caller's flag, and the override says so out loud.
         if mode != ExpertMode::Resident && routed_bytes == 0 {
-            eprintln!("[peregrine] no routed-expert tensors — forcing resident mode (nothing to stream)");
+            eprintln!(
+                "[peregrine] no routed-expert tensors — forcing resident mode (nothing to stream)"
+            );
             mode = ExpertMode::Resident;
         }
-        if mode == ExpertMode::Concurrent && layer_window > 0
-            && crate::concurrent::engine_needs_rings() && !st.supports_io_uring()
+        if mode == ExpertMode::Concurrent
+            && layer_window > 0
+            && crate::concurrent::engine_needs_rings()
+            && !st.supports_io_uring()
         {
-            eprintln!("peregrine: io_uring unavailable, using positioned demand reads for routed experts");
+            eprintln!(
+                "peregrine: io_uring unavailable, using positioned demand reads for routed experts"
+            );
             mode = ExpertMode::Demand;
         }
         let stream_experts = mode != ExpertMode::Resident;
@@ -3472,7 +4621,11 @@ impl Model {
         // — projecting for four rings and then building six is how a load passes
         // its own preflight and then gets OOM-killed.
         let n_io_rings = if concurrent_experts {
-            io_rings_for(st.n_devices(), host_mem_available_bytes(), max_expert_region_bytes(&st))
+            io_rings_for(
+                st.n_devices(),
+                host_mem_available_bytes(),
+                max_expert_region_bytes(&st),
+            )
         } else {
             io_rings()
         };
@@ -3487,25 +4640,40 @@ impl Model {
             // what the process actually holds is the decompressed size. A 2.5:1
             // container would have projected at 40% of its real footprint —
             // under-reporting in precisely the direction that gets a run killed.
-            let total_bytes = st.tensors().iter()
+            let total_bytes = st
+                .tensors()
+                .iter()
                 .map(|t| t.uncompressed_nbytes.max(0) as u64)
                 .fold(0, u64::saturating_add);
             let proj = crate::ram::project_load(&crate::ram::ProjectInputs {
-                dense_disk: layer_plan.as_ref().map_or(
-                    total_bytes.saturating_sub(routed_bytes),
-                    |plan| plan.resident_bytes,
-                ),
-                expert_disk: if layer_plan.is_some() { 0 } else { routed_bytes },
+                dense_disk: layer_plan
+                    .as_ref()
+                    .map_or(total_bytes.saturating_sub(routed_bytes), |plan| {
+                        plan.resident_bytes
+                    }),
+                expert_disk: if layer_plan.is_some() {
+                    0
+                } else {
+                    routed_bytes
+                },
                 stream_experts,
-                ecache: if concurrent_experts { force_ecache.unwrap_or_else(ecache_budget_bytes) as u64 } else { 0 },
+                ecache: if concurrent_experts {
+                    force_ecache.unwrap_or_else(ecache_budget_bytes) as u64
+                } else {
+                    0
+                },
                 // Zero when nothing streams: the reserve exists for the io lane's
                 // in-flight expert slabs, and a resident model never builds one.
                 // Charging it anyway projected 10.2 GB of buffers for a model that
                 // fits whole in RAM, which refused the load outright.
-                stream_transient: layer_plan.as_ref().map_or(0, |plan| plan.working_bytes)
+                stream_transient: layer_plan
+                    .as_ref()
+                    .map_or(0, |plan| plan.working_bytes)
                     .saturating_add(match mode {
                         ExpertMode::Concurrent => stream_transient_reserve(
-                            n_io_rings, default_workers(), 4 * max_expert_region_bytes(&st),
+                            n_io_rings,
+                            default_workers(),
+                            4 * max_expert_region_bytes(&st),
                         ) as u64,
                         ExpertMode::Demand => 4 * max_expert_region_bytes(&st) as u64,
                         ExpertMode::Resident => 0,
@@ -3520,15 +4688,21 @@ impl Model {
             });
             let avail = mem_available_bytes();
             eprintln!("{}", crate::ram::summary(&proj, avail));
-            let overcommit =
-                matches!(std::env::var("COLI_RAM_OVERCOMMIT").ok().as_deref(), Some("1") | Some("true"));
+            let overcommit = matches!(
+                std::env::var("COLI_RAM_OVERCOMMIT").ok().as_deref(),
+                Some("1") | Some("true")
+            );
             if let Err(msg) = crate::ram::ram_verdict(&proj, avail, overcommit) {
                 return Err(Error::Format(msg));
             }
             // The guard's ceiling: an explicit override, else the peak we just
             // projected. Using the projection means the guard corrects the
             // estimate against reality rather than needing a second one.
-            match std::env::var("COLI_RSS_GUARD_GB").ok().as_deref().map(str::trim) {
+            match std::env::var("COLI_RSS_GUARD_GB")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+            {
                 Some(v) if !v.is_empty() => match v.parse::<f64>() {
                     Ok(g) if g >= 0.0 => (g * 1e9) as u64,
                     _ => {
@@ -3545,19 +4719,47 @@ impl Model {
         let vocab = cfg.vocab as usize;
 
         let (embed_name, norm_name) = match cfg.arch {
-            Arch::GlmMla | Arch::DenseGqa => ("model.embed_tokens.weight", "model.norm.weight"),
-            Arch::HybridGdn => ("model.language_model.embed_tokens.weight", "model.language_model.norm.weight"),
+            Arch::GlmMla | Arch::DenseGqa | Arch::Glm5Next => {
+                ("model.embed_tokens.weight", "model.norm.weight")
+            }
+            Arch::Qwen4Exp => (
+                "model.embed_tokens.weight",
+                "model.hyper_connection_mixer.hc_norm.weight",
+            ),
+            Arch::HybridGdn => (
+                "model.language_model.embed_tokens.weight",
+                "model.language_model.norm.weight",
+            ),
         };
-        let embed = QtWeight::load(&st, embed_name, vocab, d)?;
-        let lm_head = QtWeight::load(&st, "lm_head.weight", vocab, d)?;
         let weights = TensorReader::new(&st);
-        let final_norm = if cfg.arch == Arch::HybridGdn {
+        let embed = QtWeight::load_from(&weights, embed_name, vocab, d)?;
+        let lm_head = QtWeight::load_from(&weights, "lm_head.weight", vocab, d)?;
+        // Qwen4Exp has no trunk final norm — the checkpoint's
+        // `hyper_connection_mixer.hc_norm` is `[hidden*hc]` (the global mixer's
+        // own norm, loaded as `qwen4_mixer` below) and cannot serve as the
+        // `[hidden]` final norm the generic path expects. The Qwen4 forward
+        // collapses streams through that global mixer and projects directly,
+        // so this field is an unused identity placeholder there.
+        let final_norm = if cfg.arch == Arch::Qwen4Exp {
+            vec![1.0; d]
+        } else if cfg.arch == Arch::HybridGdn {
             load_norm_zero_centered(&weights, norm_name, d)?
         } else {
             load_f32(&weights, norm_name, d)?
         };
+        let qwen4_mixer = match cfg.arch {
+            Arch::Qwen4Exp => Some(crate::qwen4::GatedResidual::load(
+                &st,
+                "model.hyper_connection_mixer",
+                &cfg,
+                false,
+            )?),
+            _ => None,
+        };
 
-        let layer_reserve = layer_plan.as_ref().map_or(0, |plan| plan.working_bytes as usize);
+        let layer_reserve = layer_plan
+            .as_ref()
+            .map_or(0, |plan| plan.working_bytes as usize);
         let layer_stream = layer_plan.map(|plan| LayerStream::new(plan, &st));
         let mut layers = if layer_stream.is_none() {
             (0..cfg.n_layers as usize)
@@ -3567,11 +4769,14 @@ impl Model {
             Vec::new()
         };
 
-        let kv = (0..cfg.n_layers).map(|_| LayerKv::with_dtype(kvl, qkr, kv_dtype())).collect();
+        let kv = (0..cfg.n_layers)
+            .map(|_| LayerKv::with_dtype(kvl, qkr, kv_dtype()))
+            .collect();
         let gdn: Vec<Option<GdnState>> = (0..cfg.n_layers as usize)
             .map(|i| {
-                (cfg.arch == Arch::HybridGdn && !cfg.full_attn.get(i).copied().unwrap_or(true))
-                    .then(|| GdnState::new(&cfg))
+                (matches!(cfg.arch, Arch::HybridGdn | Arch::Glm5Next | Arch::Qwen4Exp)
+                    && !cfg.full_attn.get(i).copied().unwrap_or(true))
+                .then(|| GdnState::new(&cfg))
             })
             .collect();
         // The concurrent MoE lane needs its own ring, set up once, so a layer's
@@ -3580,41 +4785,48 @@ impl Model {
         // the process (prefetch lanes, the SafeTensors loader) keep plain rings
         // — each SQPOLL ring costs a polling kthread, worth it only on the
         // per-token critical path, and only when measured to win.
-        let io_reactors: Vec<Mutex<Reactor>> = if concurrent_experts && crate::concurrent::engine_needs_rings() {
-            let n = n_io_rings;
-            let mut v = Vec::with_capacity(n);
-            for _ in 0..n {
-                let mut r =
-                    Reactor::new_streaming(256).ctx(|| "concurrent MoE io_uring reactor init".to_string())?;
-                // Fixed-file registration: reads whose fd is registered skip the
-                // per-op fd table lookup/refcount — the same shard fds are read
-                // every token. Non-fatal: on failure reads use the plain-fd path.
-                if let Err(e) = r.register_files(&st.shard_fds()) {
-                    peregrine_io::note_advisory_err("register shard fds with io_uring (plain-fd reads)", &e);
+        let io_reactors: Vec<Mutex<Reactor>> =
+            if concurrent_experts && crate::concurrent::engine_needs_rings() {
+                let n = n_io_rings;
+                let mut v = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let mut r = Reactor::new_streaming(256)
+                        .ctx(|| "concurrent MoE io_uring reactor init".to_string())?;
+                    // Fixed-file registration: reads whose fd is registered skip the
+                    // per-op fd table lookup/refcount — the same shard fds are read
+                    // every token. Non-fatal: on failure reads use the plain-fd path.
+                    if let Err(e) = r.register_files(&st.shard_fds()) {
+                        peregrine_io::note_advisory_err(
+                            "register shard fds with io_uring (plain-fd reads)",
+                            &e,
+                        );
+                    }
+                    v.push(Mutex::new(r));
                 }
-                v.push(Mutex::new(r));
-            }
-            // One boot line reporting what the rings actually run with, read
-            // back from the rings themselves rather than echoed from env: the
-            // sqpoll-on bench arm ran for a day with nothing in any log saying
-            // whether `COLI_SQPOLL` took, and `COLI_REGBUF` has a history of
-            // being inert — a knob whose effect no output can confirm is a
-            // knob that silently dies. `is_registered` verifies the first
-            // shard fd's fixed-file slot survived registration.
-            if let Some(first) = v.first() {
-                let r = first.lock();
-                let fixed = st.shard_fds().first().is_some_and(|&fd| r.is_registered(fd));
-                eprintln!(
-                    "peregrine: [io] rings={} sqpoll={} fixed_files={}",
-                    v.len(),
-                    if r.is_sqpoll() { "on" } else { "off" },
-                    if fixed { "registered" } else { "plain-fd" },
-                );
-            }
-            v
-        } else {
-            Vec::new()
-        };
+                // One boot line reporting what the rings actually run with, read
+                // back from the rings themselves rather than echoed from env: the
+                // sqpoll-on bench arm ran for a day with nothing in any log saying
+                // whether `COLI_SQPOLL` took, and `COLI_REGBUF` has a history of
+                // being inert — a knob whose effect no output can confirm is a
+                // knob that silently dies. `is_registered` verifies the first
+                // shard fd's fixed-file slot survived registration.
+                if let Some(first) = v.first() {
+                    let r = first.lock();
+                    let fixed = st
+                        .shard_fds()
+                        .first()
+                        .is_some_and(|&fd| r.is_registered(fd));
+                    eprintln!(
+                        "peregrine: [io] rings={} sqpoll={} fixed_files={}",
+                        v.len(),
+                        if r.is_sqpoll() { "on" } else { "off" },
+                        if fixed { "registered" } else { "plain-fd" },
+                    );
+                }
+                v
+            } else {
+                Vec::new()
+            };
         // The ring path prints `[io] rings=...` above. Say something equivalent
         // when there are no rings, so a host running the fallback engine is
         // never left guessing which one it got — a silent degrade that halves
@@ -3622,7 +4834,11 @@ impl Model {
         if demand_experts {
             eprintln!("peregrine: [io] engine=demand (one routed expert at a time)");
         } else if concurrent_experts && io_reactors.is_empty() {
-            eprintln!("peregrine: [io] rings=0 engine=pread (no io_uring) threads={}", default_workers());
+            eprintln!(
+                "peregrine: [io] rings=0 engine={} (no io_uring) threads={}",
+                crate::concurrent::engine_name(),
+                default_workers()
+            );
         }
         let workers = default_workers();
         // O_DIRECT streaming (opt-in via `COLI_DIRECT`): bypass the page cache for
@@ -3635,12 +4851,13 @@ impl Model {
         // rather than the outcome, because "requested but unavailable" on a host
         // whose disk is perfectly capable of O_DIRECT is a confusing thing to
         // read in a log.
-        let direct = want_direct && st.has_any_direct() && crate::concurrent::engine_supports_direct();
+        let direct =
+            want_direct && st.has_any_direct() && crate::concurrent::engine_supports_direct();
         if want_direct {
             let why = if direct {
                 "enabled"
             } else if !crate::concurrent::engine_supports_direct() {
-                "off — the pread engine has no aligned buffers; buffered fallback"
+                "off — the selected engine does not support direct reads; buffered fallback"
             } else {
                 "requested but unavailable — buffered fallback"
             };
@@ -3659,7 +4876,11 @@ impl Model {
         // clears one token's working set is what decides the `prefetch_protect`
         // default below.
         let (ecache, granted_ecache_budget) = {
-            let requested = if demand_experts { 0 } else { force_ecache.unwrap_or_else(ecache_budget_bytes) };
+            let requested = if demand_experts {
+                0
+            } else {
+                force_ecache.unwrap_or_else(ecache_budget_bytes)
+            };
             // Cap the warm cache so it + the streaming lanes' transient landing/compute
             // buffers + a safety margin fit in available RAM (already net of the
             // resident model), so batched prefill/decode can't OOM. This is the peak-RAM
@@ -3676,15 +4897,20 @@ impl Model {
                 // it improves every number the cache itself reports while collapsing
                 // throughput — so it is worth saying out loud rather than leaving to a
                 // benchmark nobody runs.
-                if let Some(w) = crate::ram::cache_cliff_warning(requested as u64, capped as u64, avail) {
+                if let Some(w) =
+                    crate::ram::cache_cliff_warning(requested as u64, capped as u64, avail)
+                {
                     eprintln!("peregrine: {w}");
                 }
                 capped
             } else {
                 requested
             };
-            let cache =
-                if stream_experts && budget > 0 { Some(Arc::new(Mutex::new(WarmCache::new(budget)))) } else { None };
+            let cache = if stream_experts && budget > 0 {
+                Some(Arc::new(Mutex::new(WarmCache::new(budget))))
+            } else {
+                None
+            };
             (cache, budget)
         };
         // Prefetch lane: a background worker warming the next token's predicted
@@ -3698,20 +4924,56 @@ impl Model {
                 // not spawn costs throughput, never correctness — and making it
                 // fatal is what stopped this engine loading at all on a host
                 // with no io_uring, since each lane wants its own ring.
-                let pool = match spawn_prefetch_pool(cache, &st, direct, prefetch_lanes(), &sweep) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        peregrine_io::note_advisory_err("spawn prefetch pool (running without prefetch)", &e);
-                        None
+                let pool = if crate::concurrent::engine_needs_rings() {
+                    match spawn_prefetch_pool(cache, &st, direct, prefetch_lanes(), &sweep) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            peregrine_io::note_advisory_err(
+                                "spawn prefetch pool (running without prefetch)",
+                                &e,
+                            );
+                            None
+                        }
                     }
+                } else {
+                    eprintln!(
+                        "peregrine: [io] ring-backed prefetch disabled for {}",
+                        crate::concurrent::engine_name()
+                    );
+                    None
                 };
-                (Some(Mutex::new(RouteHistory::new(cfg.n_layers as usize, route_hist_depth()))), pool)
+                (
+                    Some(Mutex::new(RouteHistory::new(
+                        cfg.n_layers as usize,
+                        route_hist_depth(),
+                    ))),
+                    pool,
+                )
             }
             None => (None, None),
         };
         // Optional GPU VRAM tier (opt-in via COLI_GPU): dequantize as many experts
         // as fit to f32 and upload. Reserve 2 GB headroom for activations/context.
-        let gpu = if !demand_experts && std::env::var("COLI_GPU").is_ok() {
+        // The device SwiGLU clamp (`coli_cuda_set_swiglu_limit`) is what lets a
+        // clamped architecture (Glm5Next `swiglu_limit=10`) share the GPU tier:
+        // without it a VRAM-resident expert would silently produce different
+        // activations than the CPU/streamed ones. Allowed exactly when the set
+        // took effect — a linked backend always takes it (0 included), an
+        // unlinked one never does, so the refusal below stays reachable on
+        // CPU-only builds rather than becoming a dead branch.
+        #[cfg(feature = "cuda")]
+        let gpu_allowed = peregrine_cuda::set_swiglu_limit(cfg.swiglu_limit);
+        #[cfg(not(feature = "cuda"))]
+        let gpu_allowed = cfg.swiglu_limit == 0.0;
+        if !gpu_allowed && std::env::var("COLI_GPU").is_ok() {
+            eprintln!(
+                "peregrine: COLI_GPU ignored — swiglu_limit={} but no GPU backend is linked in \
+                 this binary (rebuild with `--features cuda` on a host with nvcc/hipcc); experts \
+                 stay on the CPU lane",
+                cfg.swiglu_limit
+            );
+        }
+        let gpu = if gpu_allowed && !demand_experts && std::env::var("COLI_GPU").is_ok() {
             // Open the disk→GPU lane before anything allocates an aligned
             // buffer. `cudaHostRegister` pins pages in place, so it can only
             // catch allocations made after the hook is installed — installing
@@ -3725,10 +4987,17 @@ impl Model {
             let warm_heat = peek_persisted_heat(dir, &cfg);
             let tier = GpuTier::build(&st, &cfg, 2 * 1024 * 1024 * 1024, &warm_heat)?;
             if let Some(t) = &tier {
-                let src = if warm_heat.is_empty() { "cold" } else { "heat-ranked" };
+                let src = if warm_heat.is_empty() {
+                    "cold"
+                } else {
+                    "heat-ranked"
+                };
                 let pin = crate::pinned::stats();
                 let (async_up, blocking_up) = crate::gpu::upload_lane_counts();
-                eprintln!("peregrine: GPU tier holds {} experts in VRAM ({src})", t.len());
+                eprintln!(
+                    "peregrine: GPU tier holds {} experts in VRAM ({src})",
+                    t.len()
+                );
                 // Say which lane the uploads actually took. A tier that pinned
                 // nothing loads fine, computes the right answer, and prints the
                 // same line as one that did — the only difference is speed,
@@ -3761,7 +5030,10 @@ impl Model {
         // reproducible cannot have an off arm. (It read `is_ok()`, so
         // `COLI_GPU_DENSE=0` enabled the tier — found while trying to isolate a
         // regression by turning it off, which is exactly when it matters.)
-        let dense_requested = matches!(std::env::var("COLI_GPU_DENSE").as_deref(), Ok("1") | Ok("true"));
+        let dense_requested = matches!(
+            std::env::var("COLI_GPU_DENSE").as_deref(),
+            Ok("1") | Ok("true")
+        );
         if dense_requested && layer_stream.is_some() {
             eprintln!("peregrine: [layer-io] streamed attention and dense MLPs use the CPU");
         }
@@ -3777,14 +5049,18 @@ impl Model {
             // wins and the log below says what ran, but not for a measurement
             // arm, where the comparison must be repeatable. Pin it for gates,
             // leave it unset for serving.
-            let pinned = std::env::var("COLI_GPU_DENSE_LAYERS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+            let pinned = std::env::var("COLI_GPU_DENSE_LAYERS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok());
             let mut tier = crate::gpu::GpuDenseTier::new(0);
             let mut refused = None;
             for (li, l) in layers.iter().enumerate() {
                 if pinned.is_some_and(|n| li >= n) {
                     break;
                 }
-                let Some(mlp) = l.dense.as_ref() else { continue };
+                let Some(mlp) = l.dense.as_ref() else {
+                    continue;
+                };
                 match tier.try_add(li, &mlp.gate, &mlp.up, &mlp.down, headroom) {
                     // Budget exhausted: stop probing. Later layers are no
                     // smaller, so continuing would only repeat the same answer.
@@ -3843,7 +5119,8 @@ impl Model {
                     }
                 }
                 if let Some(m) = l.dense.as_ref() {
-                    matmul_total += m.gate.packed_bytes() + m.up.packed_bytes() + m.down.packed_bytes();
+                    matmul_total +=
+                        m.gate.packed_bytes() + m.up.packed_bytes() + m.down.packed_bytes();
                 }
             }
             let (n, bytes, skipped) = tier.stats();
@@ -3866,28 +5143,50 @@ impl Model {
                      {n} fused MLPs + {proj_n} projections{}{}",
                     resident as f64 / 1e9,
                     matmul_total as f64 / 1e9,
-                    if matmul_total > 0 { resident as f64 / matmul_total as f64 * 100.0 } else { 0.0 },
-                    if skipped > 0 { format!(", {skipped}+ skipped (VRAM budget)") } else { String::new() },
-                    if pinned.is_some() { " [pinned]" } else { " [fit-to-free-VRAM: not reproducible across boots]" }
+                    if matmul_total > 0 {
+                        resident as f64 / matmul_total as f64 * 100.0
+                    } else {
+                        0.0
+                    },
+                    if skipped > 0 {
+                        format!(", {skipped}+ skipped (VRAM budget)")
+                    } else {
+                        String::new()
+                    },
+                    if pinned.is_some() {
+                        " [pinned]"
+                    } else {
+                        " [fit-to-free-VRAM: not reproducible across boots]"
+                    }
                 );
                 // Names, not just counts: a PARTIAL placement's failure mode
                 // depends on which weights landed, and every count-only log
                 // this tier has emitted so far left that unanswerable. Capped
                 // so a 64-layer full placement does not flood the boot log.
                 if !placed_names.is_empty() {
-                    let head: Vec<&str> = placed_names.iter().take(12).map(String::as_str).collect();
+                    let head: Vec<&str> =
+                        placed_names.iter().take(12).map(String::as_str).collect();
                     eprintln!(
                         "peregrine: [gpu-dense] placed: {}{}",
                         head.join(" "),
-                        if placed_names.len() > 12 { format!(" (+{} more)", placed_names.len() - 12) } else { String::new() }
+                        if placed_names.len() > 12 {
+                            format!(" (+{} more)", placed_names.len() - 12)
+                        } else {
+                            String::new()
+                        }
                     );
                 }
                 if !skipped_names.is_empty() {
-                    let head: Vec<&str> = skipped_names.iter().take(12).map(String::as_str).collect();
+                    let head: Vec<&str> =
+                        skipped_names.iter().take(12).map(String::as_str).collect();
                     eprintln!(
                         "peregrine: [gpu-dense] skipped: {}{}",
                         head.join(" "),
-                        if skipped_names.len() > 12 { format!(" (+{} more)", skipped_names.len() - 12) } else { String::new() }
+                        if skipped_names.len() > 12 {
+                            format!(" (+{} more)", skipped_names.len() - 12)
+                        } else {
+                            String::new()
+                        }
                     );
                 }
                 Some(tier)
@@ -3904,24 +5203,49 @@ impl Model {
         // `bump` drops out-of-range silently, so that layer's experts could never
         // accumulate heat — the LFRU eviction score and the VRAM reheat ranking
         // both read this table, and both were blind to one layer's worth.
-        let heat = gpu.as_ref().map(|_| HeatTable::new(cfg.n_layers as usize + 1, cfg.n_experts as usize));
+        let heat = gpu
+            .as_ref()
+            .map(|_| HeatTable::new(cfg.n_layers as usize + 1, cfg.n_experts as usize));
 
         // Optional MTP head (checkpoints converted with --mtp): a full layer at
         // index n_layers plus the embed/hidden projection and norms.
         let n = cfg.n_layers as usize;
-        let mtp = if st.has(&format!("model.layers.{n}.eh_proj.weight")) {
+        let mtp = if weights
+            .index
+            .has(&format!("model.layers.{n}.eh_proj.weight"))
+        {
             // GLM: the MTP layer is the (n_layers)-th layer of the main stack.
-            if stream_experts && n >= cfg.first_dense as usize {
-                check_layer_experts(&st, &cfg, n)?;
-            }
+            // `full_attn: Some(true)` is what makes the layer load as MLA on
+            // Glm5Next (its per-layer schedule ends at n_layers-1, and the
+            // default there would be KDA — the checkpoint's MTP layer is DSA);
+            // on GLM-5.2 the override is a no-op (every layer is MLA).
             Some(MtpHead {
-                layer: load_layer(&weights, n, &cfg, stream_experts)?,
-                eh_proj: QtWeight::load(&st, &format!("model.layers.{n}.eh_proj.weight"), d, 2 * d)?,
+                layer: load_layer_at(
+                    &weights,
+                    n,
+                    &cfg,
+                    stream_experts,
+                    LayerSite {
+                        prefix: None,
+                        full_attn: Some(true),
+                        sparse: None,
+                    },
+                )?,
+                eh_proj: QtWeight::load_from(
+                    &weights,
+                    &format!("model.layers.{n}.eh_proj.weight"),
+                    d,
+                    2 * d,
+                )?,
                 enorm: load_f32(&weights, &format!("model.layers.{n}.enorm.weight"), d)?,
                 hnorm: load_f32(&weights, &format!("model.layers.{n}.hnorm.weight"), d)?,
-                mtp_norm: load_f32(&weights, &format!("model.layers.{n}.shared_head.norm.weight"), d)?,
+                mtp_norm: load_f32(
+                    &weights,
+                    &format!("model.layers.{n}.shared_head.norm.weight"),
+                    d,
+                )?,
             })
-        } else if st.has("mtp.fc.weight") {
+        } else if weights.index.has("mtp.fc.weight") {
             // Qwen family: the head lives under its own `mtp.` prefix, its single
             // layer is dense full-attention whatever the stack does at index `n`
             // (the hybrid's stack would say "linear attention" there), and — like
@@ -3943,9 +5267,13 @@ impl Model {
                     n,
                     &cfg,
                     stream_experts,
-                    LayerSite { prefix: Some("mtp.layers.0."), full_attn: Some(true), sparse: Some(false) },
+                    LayerSite {
+                        prefix: Some("mtp.layers.0."),
+                        full_attn: Some(true),
+                        sparse: Some(false),
+                    },
                 )?,
-                eh_proj: QtWeight::load(&st, "mtp.fc.weight", d, 2 * d)?,
+                eh_proj: QtWeight::load_from(&weights, "mtp.fc.weight", d, 2 * d)?,
                 enorm: norm("mtp.pre_fc_norm_embedding.weight")?,
                 hnorm: norm("mtp.pre_fc_norm_hidden.weight")?,
                 mtp_norm: norm("mtp.norm.weight")?,
@@ -3967,18 +5295,24 @@ impl Model {
             .then(|| crate::mtp::MtpPins::new(cfg.n_layers as usize, cfg.n_experts as usize));
         let model_n_layers = cfg.n_layers as usize; // read before `cfg` moves into the struct
         let model_topk = cfg.topk.max(1) as usize; // likewise
-        // Resolve every routed expert's location and quantized format once, while
-        // `st` and `cfg` are still borrowable. Only worth it when experts stream:
-        // a resident model never consults it. See `ExpertIndex` for why this is
-        // not done lazily per request.
-        let expert_index =
-            if concurrent_experts { Some(crate::concurrent::ExpertIndex::build(&st, &cfg)) } else { None };
+                                                   // Resolve every routed expert's location and quantized format once, while
+                                                   // `st` and `cfg` are still borrowable. Only worth it when experts stream:
+                                                   // a resident model never consults it. See `ExpertIndex` for why this is
+                                                   // not done lazily per request.
+        let expert_index = if concurrent_experts {
+            Some(crate::concurrent::ExpertIndex::build(&st, &cfg))
+        } else {
+            None
+        };
         // One token's routed working set, and therefore which of capacity or
         // policy binds on this deployment. Reported because an operator cannot
         // otherwise tell which side of the threshold they are on, and the two
         // sides want opposite settings.
-        let expert_per_token_bytes = expert_index.as_ref().map_or(0, |ix| ix.per_token_bytes(&cfg));
-        let prefetch_protect = prefetch_protect_default(granted_ecache_budget, expert_per_token_bytes);
+        let expert_per_token_bytes = expert_index
+            .as_ref()
+            .map_or(0, |ix| ix.per_token_bytes(&cfg));
+        let prefetch_protect =
+            prefetch_protect_default(granted_ecache_budget, expert_per_token_bytes);
         if expert_per_token_bytes > 0 {
             let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
             let ratio = 100.0 * granted_ecache_budget as f64 / expert_per_token_bytes as f64;
@@ -4013,7 +5347,10 @@ impl Model {
         let fd_device_table = if stream_experts && io_reactors.len() > 1 && device_sched {
             let table: std::collections::HashMap<std::os::unix::io::RawFd, u8> =
                 st.fd_devices().into_iter().collect();
-            let devices = table.values().collect::<std::collections::BTreeSet<_>>().len();
+            let devices = table
+                .values()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
             (devices > 1).then(|| {
                 // Say whether every device actually got a home ring. With
                 // fewer rings than devices one group is reachable only by
@@ -4046,8 +5383,14 @@ impl Model {
             && std::env::var("COLI_TOPIC_ROUTING").is_ok_and(|v| v.trim() == "1")
         {
             let tag = config_tag(&cfg);
-            let seeded = read_optional_artifact(dir, "topic_profiles.json")
-                .and_then(|v| crate::topic::TopicProfiles::from_json(&v, &tag, cfg.n_layers as usize, cfg.n_experts as usize));
+            let seeded = read_optional_artifact(dir, "topic_profiles.json").and_then(|v| {
+                crate::topic::TopicProfiles::from_json(
+                    &v,
+                    &tag,
+                    cfg.n_layers as usize,
+                    cfg.n_experts as usize,
+                )
+            });
             Some(seeded.unwrap_or_else(|| {
                 crate::topic::TopicProfiles::new(cfg.n_layers as usize, cfg.n_experts as usize)
             }))
@@ -4058,7 +5401,11 @@ impl Model {
         // routing (scaled down by entropy at run time); 0 keeps the static
         // all-time counters, which is the committed non-adaptive behaviour.
         let topic_halflife = env_usize("COLI_TOPIC_HALFLIFE", 512) as u64;
-        let predict_eval = if layer_stream.is_none() { predict_eval_init(model_topk) } else { None };
+        let predict_eval = if layer_stream.is_none() {
+            predict_eval_init(model_topk)
+        } else {
+            None
+        };
         let mut model = Model {
             route_hist_epoch: std::sync::atomic::AtomicBool::new(false),
             cfg,
@@ -4069,6 +5416,7 @@ impl Model {
             layers,
             layer_stream,
             final_norm,
+            qwen4_mixer,
             lm_head,
             kv,
             stream_experts,
@@ -4110,7 +5458,10 @@ impl Model {
             last_telemetry: Mutex::new(crate::telemetry::RuntimeTelemetry::default()),
             last_lane: Mutex::new(crate::lane::LaneTimings::default()),
             io_tuner: crate::iotune::IoTuner::new(
-                crate::iotune::IowqCap { bounded: 4, unbounded: 4 },
+                crate::iotune::IowqCap {
+                    bounded: 4,
+                    unbounded: 4,
+                },
                 1,
                 32,
             ),
@@ -4137,7 +5488,9 @@ impl Model {
         // the calib-capture subcommand use, this env spelling is for co-runs
         // (e.g. alongside COLI_PREDICT_EVAL in one instrumented pass).
         match std::env::var("COLI_CALIB_CAPTURE") {
-            Ok(p) if !p.trim().is_empty() => model.enable_calib_capture(std::path::PathBuf::from(p.trim())),
+            Ok(p) if !p.trim().is_empty() => {
+                model.enable_calib_capture(std::path::PathBuf::from(p.trim()))
+            }
             Ok(_) => {}
             Err(std::env::VarError::NotPresent) => {}
             Err(e) => peregrine_io::note_advisory_err("COLI_CALIB_CAPTURE read", &e),
@@ -4175,10 +5528,17 @@ impl Model {
         match peregrine_io::wire_resident() {
             peregrine_io::Wired::Skipped => {}
             peregrine_io::Wired::Locked { bytes } => {
-                eprintln!("peregrine: [mlock] trunk wired, {:.1} GB resident and unswappable", bytes as f64 / 1e9);
+                eprintln!(
+                    "peregrine: [mlock] trunk wired, {:.1} GB resident and unswappable",
+                    bytes as f64 / 1e9
+                );
             }
             peregrine_io::Wired::Refused { errno, limit } => {
-                let lim = if limit == u64::MAX { "unlimited".to_string() } else { format!("{:.1} MB", limit as f64 / 1e6) };
+                let lim = if limit == u64::MAX {
+                    "unlimited".to_string()
+                } else {
+                    format!("{:.1} MB", limit as f64 / 1e6)
+                };
                 eprintln!(
                     "peregrine: [mlock] COLI_MLOCK=1 but the kernel refused (errno {errno}, RLIMIT_MEMLOCK {lim}) \
                      — running unwired. Raise it with `ulimit -l unlimited` or grant CAP_IPC_LOCK; \
@@ -4197,13 +5557,17 @@ impl Model {
     /// each goes through the same validation as its standalone file. Applied
     /// after the standalone artifacts, so a plan wins where both exist.
     fn try_load_plan(&mut self, dir: &std::path::Path) {
-        let Some(v) = read_optional_artifact(dir, "plan.json") else { return };
+        let Some(v) = read_optional_artifact(dir, "plan.json") else {
+            return;
+        };
         let tag = config_tag(&self.cfg);
         if let Some(av) = v.get("automaton") {
             if let Some(table) = TransitionTable::from_json(av) {
                 if table.tag() == tag {
-                    self.predictor =
-                        PredictSource::Automaton { table: Arc::new(table), fallback: Momentum::default() };
+                    self.predictor = PredictSource::Automaton {
+                        table: Arc::new(table),
+                        fallback: Momentum::default(),
+                    };
                 }
             }
         }
@@ -4211,8 +5575,10 @@ impl Model {
             if let Some(table) = crate::predict::MacroTable::from_json(mv) {
                 if table.tag() == tag {
                     let inner = std::mem::take(&mut self.predictor);
-                    self.predictor =
-                        PredictSource::WithMacro { table: Arc::new(table), inner: Box::new(inner) };
+                    self.predictor = PredictSource::WithMacro {
+                        table: Arc::new(table),
+                        inner: Box::new(inner),
+                    };
                 }
             }
         }
@@ -4237,32 +5603,55 @@ impl Model {
     /// warms for the RAM-tier experts — bounded at 256 entries so a huge plan
     /// can't stall load. No-op without a prefetch pool / warm cache.
     fn try_seed_tiers(&self, dir: &std::path::Path) {
-        let Some(v) = read_optional_artifact(dir, "tiers.json") else { return };
+        let Some(v) = read_optional_artifact(dir, "tiers.json") else {
+            return;
+        };
         self.seed_tiers_from_value(&v);
     }
 
     /// Shared tier-seed application (standalone tiers.json and plan.json both
     /// land here).
     fn seed_tiers_from_value(&self, v: &serde_json::Value) {
-        if matches!(std::env::var("COLI_TIER_SEED").as_deref(), Ok("0") | Ok("false")) {
+        if matches!(
+            std::env::var("COLI_TIER_SEED").as_deref(),
+            Ok("0") | Ok("false")
+        ) {
             return;
         }
-        let (Some(pool), Some(_)) = (&self.prefetch, &self.ecache) else { return };
-        let Some(ram) = v.get("ram").and_then(|r| r.as_array()) else { return };
+        let (Some(pool), Some(_)) = (&self.prefetch, &self.ecache) else {
+            return;
+        };
+        let Some(ram) = v.get("ram").and_then(|r| r.as_array()) else {
+            return;
+        };
         let mut items = Vec::new();
         for pair in ram.iter().take(256) {
             let Some(a) = pair.as_array() else { continue };
-            let (Some(l), Some(e)) = (a.first().and_then(|x| x.as_u64()), a.get(1).and_then(|x| x.as_u64()))
-            else {
+            let (Some(l), Some(e)) = (
+                a.first().and_then(|x| x.as_u64()),
+                a.get(1).and_then(|x| x.as_u64()),
+            ) else {
                 continue;
             };
-            match crate::concurrent::prefetch_item(self.expert_index.as_ref(), &self.st, &self.cfg, l as usize, e as usize) {
+            match crate::concurrent::prefetch_item(
+                self.expert_index.as_ref(),
+                &self.st,
+                &self.cfg,
+                l as usize,
+                e as usize,
+            ) {
                 Ok(item) => items.push(item),
                 // seed warming is speculative; a bad tier entry is skipped
                 Err(e) => peregrine_io::note_advisory_err("tier-seed prefetch resolve", &e),
             }
         }
-        if !items.is_empty() && pool.lane(0).tx.send(PrefetchMsg::Warm(items, u64::MAX)).is_err() {
+        if !items.is_empty()
+            && pool
+                .lane(0)
+                .tx
+                .send(PrefetchMsg::Warm(items, u64::MAX))
+                .is_err()
+        {
             peregrine_io::note_advisory_err("prefetch warm dispatch", &"prefetch lane is down");
         }
     }
@@ -4427,7 +5816,11 @@ impl Model {
     /// So attribution happens where both facts are known together — the engine
     /// holds each sequence's own `RouteHistory` and each sequence's own class —
     /// rather than being inferred from model-global state inside the forward.
-    pub fn accumulate_topic_for(&self, class: crate::workload::TokenClass, hist: &Mutex<RouteHistory>) {
+    pub fn accumulate_topic_for(
+        &self,
+        class: crate::workload::TokenClass,
+        hist: &Mutex<RouteHistory>,
+    ) {
         let Some(profiles) = &self.topic_profiles else {
             return;
         };
@@ -4466,7 +5859,10 @@ impl Model {
         // the class is still cold, so it is never worse than the pre-topic
         // behaviour. Still correctness-neutral: only the low-bits tiebreak of a
         // protection priority changes, never the predicted set or any read.
-        let topic = self.topic_profiles.as_ref().map(|p| (p, *self.workload_class.lock()));
+        let topic = self
+            .topic_profiles
+            .as_ref()
+            .map(|p| (p, *self.workload_class.lock()));
         let topic = topic.filter(|(p, class)| p.is_warm(*class));
         // Build the whole protection set under the *history* lock only, then
         // apply it in one short cache-lock hold. Previously both locks were held
@@ -4480,7 +5876,10 @@ impl Model {
                 for (e, score) in self.predictor.predict_layer(layer, &hist) {
                     let tie = match &topic {
                         Some((p, class)) => p.heat_for(*class, layer, e as usize),
-                        None => heat.as_ref().and_then(|c| c.get(layer * n_experts + e as usize).copied()).unwrap_or(0),
+                        None => heat
+                            .as_ref()
+                            .and_then(|c| c.get(layer * n_experts + e as usize).copied())
+                            .unwrap_or(0),
                     };
                     v.push(((layer as u32, e), pack_prio(score, tie)));
                 }
@@ -4515,6 +5914,17 @@ impl Model {
         self.mtp.is_some()
     }
 
+    /// How many mHC residual streams the main stack runs on — 1 everywhere
+    /// except Glm5Next, whose forward loops widen the hidden buffer to
+    /// `[s_n, hc*hidden]` between the embedding and the final collapse.
+    fn hc_streams(&self) -> usize {
+        if self.cfg.arch == Arch::Glm5Next {
+            self.cfg.hc_mult.max(1) as usize
+        } else {
+            1
+        }
+    }
+
     /// Whether rejecting a draft is a pure KV rewind. `SeqKv::truncate` rewinds
     /// the KV layers exactly, so on a KV-only arch a rejected speculative tail
     /// leaves no trace. A recurrent arch does not have that property: the verify
@@ -4541,7 +5951,10 @@ impl Model {
     }
 
     pub fn spec_reject_is_kv_only(&self) -> bool {
-        self.cfg.arch != Arch::HybridGdn
+        !matches!(
+            self.cfg.arch,
+            Arch::HybridGdn | Arch::Glm5Next | Arch::Qwen4Exp
+        )
     }
 
     /// Which chat-prompt markup this checkpoint expects. GLM ships no chat
@@ -4550,7 +5963,7 @@ impl Model {
     /// serving layer selects its prompt builder from this so a Qwen model is not
     /// fed GLM control tokens (which tokenize to garbage and degenerate output).
     pub fn uses_chatml_prompt(&self) -> bool {
-        !matches!(self.cfg.arch, Arch::GlmMla)
+        !matches!(self.cfg.arch, Arch::GlmMla | Arch::Glm5Next)
     }
 
     /// `(hits, misses, disk_reads)` from the warm tier, or `None` when not
@@ -4566,7 +5979,8 @@ impl Model {
     pub fn lane_totals(&self) -> (crate::lane::LaneTimings, u64) {
         (
             self.lane_totals.snapshot(),
-            self.lane_forwards.load(std::sync::atomic::Ordering::Relaxed),
+            self.lane_forwards
+                .load(std::sync::atomic::Ordering::Relaxed),
         )
     }
 
@@ -4582,7 +5996,9 @@ impl Model {
     /// Disk reads the warm tier has attributed to `layer` so far (for the
     /// prefetch test, which isolates the effect on one layer).
     pub fn ecache_disk_reads_for_layer(&self, layer: usize) -> Option<u64> {
-        self.ecache.as_ref().map(|c| c.lock().disk_reads_for_layer(layer as u32))
+        self.ecache
+            .as_ref()
+            .map(|c| c.lock().disk_reads_for_layer(layer as u32))
     }
 
     /// Experts the prefetch lane has streamed ahead of time (off the critical path).
@@ -4597,13 +6013,20 @@ impl Model {
         if self.io_reactors.is_empty() {
             return None;
         }
-        Some(self.io_reactors.iter().map(|r| r.lock().slab_in_use()).sum())
+        Some(
+            self.io_reactors
+                .iter()
+                .map(|r| r.lock().slab_in_use())
+                .sum(),
+        )
     }
 
     /// Prefetch-lane reads the warm tier has attributed to `layer` (lets the
     /// look-ahead test confirm early layers were warmed mid-forward).
     pub fn ecache_prefetch_reads_for_layer(&self, layer: usize) -> Option<u64> {
-        self.ecache.as_ref().map(|c| c.lock().prefetch_reads_for_layer(layer as u32))
+        self.ecache
+            .as_ref()
+            .map(|c| c.lock().prefetch_reads_for_layer(layer as u32))
     }
 
     /// Low-confidence experts the prefetch lane hinted to the page cache via
@@ -4616,7 +6039,9 @@ impl Model {
     /// *this* container's layout — a rewritten or straddling checkpoint can drop
     /// the mergeable count without anything else changing.
     pub fn expert_map_stats(&self) -> Option<(usize, usize)> {
-        self.expert_index.as_ref().map(|ix| (ix.resolved(), ix.mergeable()))
+        self.expert_index
+            .as_ref()
+            .map(|ix| (ix.resolved(), ix.mergeable()))
     }
 
     /// Bytes one token's routing touches, and whether predictive eviction
@@ -4627,7 +6052,8 @@ impl Model {
     /// policy; above it, recency works unaided. The two regimes want opposite
     /// settings, so a hit rate quoted without this is not interpretable.
     pub fn expert_working_set(&self) -> Option<(u64, bool)> {
-        (self.expert_per_token_bytes > 0).then_some((self.expert_per_token_bytes, self.prefetch_protect))
+        (self.expert_per_token_bytes > 0)
+            .then_some((self.expert_per_token_bytes, self.prefetch_protect))
     }
 
     pub fn ecache_fadvise_hints(&self) -> Option<u64> {
@@ -4643,7 +6069,9 @@ impl Model {
     /// Speculative warm items the lane discarded unread because their layer window
     /// had passed (`COLI_PREFETCH_STALE_DROP`). Each is a disk read not spent.
     pub fn ecache_prefetch_stale_dropped(&self) -> Option<u64> {
-        self.ecache.as_ref().map(|c| c.lock().prefetch_stale_dropped)
+        self.ecache
+            .as_ref()
+            .map(|c| c.lock().prefetch_stale_dropped)
     }
 
     /// The warm cache's achieved compression ratio (uncompressed ÷ admitted).
@@ -4651,7 +6079,9 @@ impl Model {
     /// is the expected figure for packed int4 experts; near 1.0 means the decode
     /// on every hit is buying nothing.
     pub fn ecache_compression_ratio(&self) -> Option<f64> {
-        self.ecache.as_ref().and_then(|c| c.lock().compression_ratio())
+        self.ecache
+            .as_ref()
+            .and_then(|c| c.lock().compression_ratio())
     }
 
     /// Prefetch accuracy = `used / (used + wasted)` — the share of speculative reads
@@ -4786,7 +6216,9 @@ impl Model {
         if k == 0 {
             return;
         }
-        let (Some(gpu), Some(pool), Some(cache)) = (self.gpu.as_ref(), &self.prefetch, &self.ecache) else {
+        let (Some(gpu), Some(pool), Some(cache)) =
+            (self.gpu.as_ref(), &self.prefetch, &self.ecache)
+        else {
             return;
         };
         let Some(heat) = &self.heat else { return };
@@ -4814,13 +6246,25 @@ impl Model {
                 if c.contains(key) {
                     continue;
                 }
-                match crate::concurrent::prefetch_item(self.expert_index.as_ref(), &self.st, &self.cfg, layer, e) {
+                match crate::concurrent::prefetch_item(
+                    self.expert_index.as_ref(),
+                    &self.st,
+                    &self.cfg,
+                    layer,
+                    e,
+                ) {
                     Ok(item) => items.push(item),
                     Err(e) => peregrine_io::note_advisory_err("warm-list prefetch resolve", &e),
                 }
             }
         }
-        if !items.is_empty() && pool.lane(0).tx.send(PrefetchMsg::Warm(items, u64::MAX)).is_err() {
+        if !items.is_empty()
+            && pool
+                .lane(0)
+                .tx
+                .send(PrefetchMsg::Warm(items, u64::MAX))
+                .is_err()
+        {
             peregrine_io::note_advisory_err("prefetch warm dispatch", &"prefetch lane is down");
         }
     }
@@ -4904,8 +6348,13 @@ impl Model {
         // `mtp::granted_pin_budget` for why half is the line.
         let cache_budget = cache.lock().budget();
         static CLAMPED: std::sync::Once = std::sync::Once::new();
-        let effective =
-            crate::mtp::granted_pin_budget("COLI_MTP_PIN_MB", "warm cache", budget, cache_budget, &CLAMPED);
+        let effective = crate::mtp::granted_pin_budget(
+            "COLI_MTP_PIN_MB",
+            "warm cache",
+            budget,
+            cache_budget,
+            &CLAMPED,
+        );
         let plan = crate::mtp::plan_pins(&counts, effective, |_| per_expert);
         // Ascending expert id is ascending disk offset within one layer, and the
         // warm enqueue below turns straight into io_uring submits — the same
@@ -4944,12 +6393,24 @@ impl Model {
         let Some(pool) = &self.prefetch else { return };
         let mut items = Vec::new();
         for e in absent {
-            match crate::concurrent::prefetch_item(self.expert_index.as_ref(), &self.st, &self.cfg, layer, e) {
+            match crate::concurrent::prefetch_item(
+                self.expert_index.as_ref(),
+                &self.st,
+                &self.cfg,
+                layer,
+                e,
+            ) {
                 Ok(item) => items.push(item),
                 Err(err) => peregrine_io::note_advisory_err("mtp pin prefetch resolve", &err),
             }
         }
-        if !items.is_empty() && pool.lane(0).tx.send(PrefetchMsg::Warm(items, u64::MAX)).is_err() {
+        if !items.is_empty()
+            && pool
+                .lane(0)
+                .tx
+                .send(PrefetchMsg::Warm(items, u64::MAX))
+                .is_err()
+        {
             peregrine_io::note_advisory_err("mtp pin warm dispatch", &"prefetch lane is down");
         }
     }
@@ -4957,7 +6418,10 @@ impl Model {
     /// Whether runtime expert replication is enabled and the target replica set
     /// size from env (`COLI_REPLICATE_K`). Default `0` (off).
     fn replica_k() -> usize {
-        std::env::var("COLI_REPLICATE_K").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+        std::env::var("COLI_REPLICATE_K")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
     }
 
     /// Load a matching `automaton.json` next to the checkpoint and, if its tag matches
@@ -4965,12 +6429,17 @@ impl Model {
     /// momentum fallback). A missing, malformed, or stale artifact is silently ignored
     /// (the model stays on momentum). Correctness-neutral.
     fn try_attach_automaton(&mut self, dir: &std::path::Path) {
-        let Some(v) = read_optional_artifact(dir, "automaton.json") else { return; };
+        let Some(v) = read_optional_artifact(dir, "automaton.json") else {
+            return;
+        };
         let Some(table) = TransitionTable::from_json(&v) else {
             return;
         };
         if table.tag() == config_tag(&self.cfg) {
-            self.predictor = PredictSource::Automaton { table: Arc::new(table), fallback: Momentum::default() };
+            self.predictor = PredictSource::Automaton {
+                table: Arc::new(table),
+                fallback: Momentum::default(),
+            };
         }
     }
 
@@ -4979,13 +6448,18 @@ impl Model {
     /// after [`Self::try_attach_automaton`] so it composes over whichever base
     /// source won. Missing/stale artifacts are silently ignored.
     fn try_attach_macrostates(&mut self, dir: &std::path::Path) {
-        let Some(v) = read_optional_artifact(dir, "macrostates.json") else { return; };
+        let Some(v) = read_optional_artifact(dir, "macrostates.json") else {
+            return;
+        };
         let Some(table) = crate::predict::MacroTable::from_json(&v) else {
             return;
         };
         if table.tag() == config_tag(&self.cfg) {
             let inner = std::mem::take(&mut self.predictor);
-            self.predictor = PredictSource::WithMacro { table: Arc::new(table), inner: Box::new(inner) };
+            self.predictor = PredictSource::WithMacro {
+                table: Arc::new(table),
+                inner: Box::new(inner),
+            };
         }
     }
 
@@ -4998,7 +6472,9 @@ impl Model {
         if !route_stats_persist_enabled() {
             return;
         }
-        let Some(v) = read_optional_artifact(dir, "route_stats.json") else { return; };
+        let Some(v) = read_optional_artifact(dir, "route_stats.json") else {
+            return;
+        };
         let tag = config_tag(&self.cfg);
         // The file carries the config fingerprint it was written under, but only
         // the history checked it. Heat is a flat `[layer * n_experts + expert]`
@@ -5018,13 +6494,19 @@ impl Model {
             return;
         }
         if let Some(hist_v) = v.get("hist") {
-            if let (Some(hist), Some(new_hist)) = (self.route_hist.as_ref(), RouteHistory::from_json(hist_v, &tag)) {
+            if let (Some(hist), Some(new_hist)) = (
+                self.route_hist.as_ref(),
+                RouteHistory::from_json(hist_v, &tag),
+            ) {
                 *hist.lock() = new_hist;
             }
         }
         if let Some(heat_v) = v.get("heat") {
             if let (Some(heat), Some(arr)) = (self.heat.as_ref(), heat_v.as_array()) {
-                let snap: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
+                let snap: Vec<u32> = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect();
                 if !heat.restore(&snap) {
                     peregrine_io::note_advisory_err(
                         "route_stats heat snapshot ignored (shape mismatch)",
@@ -5065,8 +6547,13 @@ impl Model {
         for t in ["gate_proj.weight", "up_proj.weight", "down_proj.weight"] {
             let name = format!("model.layers.{layer}.mlp.experts.{expert}.{t}");
             let w = self.st.uncompressed_nbytes(&name)?;
-            let s = self.st.uncompressed_nbytes(&format!("{name}.qs")).unwrap_or(0);
-            total = total.saturating_add(w.max(0) as u64).saturating_add(s.max(0) as u64);
+            let s = self
+                .st
+                .uncompressed_nbytes(&format!("{name}.qs"))
+                .unwrap_or(0);
+            total = total
+                .saturating_add(w.max(0) as u64)
+                .saturating_add(s.max(0) as u64);
         }
         Some(total)
     }
@@ -5105,8 +6592,15 @@ impl Model {
 
     /// This class's routed-count for one `(layer, expert)`, or `None` without a
     /// profile. For tests and for whatever reads the map offline.
-    pub fn topic_heat_for(&self, class: crate::workload::TokenClass, layer: usize, expert: usize) -> Option<u32> {
-        self.topic_profiles.as_ref().map(|p| p.heat_for(class, layer, expert))
+    pub fn topic_heat_for(
+        &self,
+        class: crate::workload::TokenClass,
+        layer: usize,
+        expert: usize,
+    ) -> Option<u32> {
+        self.topic_profiles
+            .as_ref()
+            .map(|p| p.heat_for(class, layer, expert))
     }
 
     /// Install the calibration accumulator (ideas #7), directing the sidecar
@@ -5131,8 +6625,8 @@ impl Model {
             return Ok(None);
         };
         let v = acc.lock().to_sidecar_json();
-        let bytes =
-            serde_json::to_vec_pretty(&v).map_err(|e| Error::Format(format!("calibration sidecar: {e}")))?;
+        let bytes = serde_json::to_vec_pretty(&v)
+            .map_err(|e| Error::Format(format!("calibration sidecar: {e}")))?;
         peregrine_core::durable::write_atomic(out, &bytes)?;
         Ok(Some(out.clone()))
     }
@@ -5157,7 +6651,8 @@ impl Model {
         self.lane_totals.add_cpu_bytes(sample.cpu_bytes);
         self.lane_totals.add_lane_wall(sample.lane_wall_us);
         self.lane_totals.add_cache_wait(sample.cache_wait_us);
-        self.lane_forwards.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.lane_forwards
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Advance the heat table's recency clock exactly once per forward. This
         // is the per-forward tick every other adaptive structure already hangs
         // off, which is why it lives here rather than beside the per-layer heat
@@ -5181,7 +6676,13 @@ impl Model {
         });
         let mut telemetry = {
             let mut bubble = self.bubble.lock();
-            self.plan_optimizer.lock().tick(&mut bubble, &self.io_tuner, sample, 10_000, cache_counters)
+            self.plan_optimizer.lock().tick(
+                &mut bubble,
+                &self.io_tuner,
+                sample,
+                10_000,
+                cache_counters,
+            )
         };
         // Routing entropy is computed per forward and, until now, had no way
         // out of the model: `routing_entropy_ewma()` said "for telemetry
@@ -5221,7 +6722,8 @@ impl Model {
         // happened to be off.
         // Topic routing's adaptive decay reads this EWMA too, so keep it live
         // whenever topic profiles exist — not only under COLI_ENTROPY_ADAPT.
-        if entropy_adapt_enabled() || self.learner.lock().is_some() || self.topic_profiles.is_some() {
+        if entropy_adapt_enabled() || self.learner.lock().is_some() || self.topic_profiles.is_some()
+        {
             if let Some(h) = self.routing_entropy() {
                 let mut e = self.entropy_ewma.lock();
                 *e = 0.7 * *e + 0.3 * h;
@@ -5257,10 +6759,13 @@ impl Model {
                     workers: self.effective_workers.load(Ordering::Relaxed),
                 };
                 let next = l.choose(bias, entropy, cur, self.workers);
-                self.learned_prefetch.store(next.prefetch_distance, Ordering::Relaxed);
+                self.learned_prefetch
+                    .store(next.prefetch_distance, Ordering::Relaxed);
                 // Clamped by the governor's ceiling, so a learned policy can
                 // only ever choose *within* the safe envelope.
-                let w = next.workers.clamp(2, self.workers.min(governor_ceiling.max(2)));
+                let w = next
+                    .workers
+                    .clamp(2, self.workers.min(governor_ceiling.max(2)));
                 self.effective_workers.store(w, Ordering::Relaxed);
             }
         }
@@ -5275,7 +6780,9 @@ impl Model {
         // reached a co-firing rate of ~1.0, the fusion threshold declared them
         // all fused, and that fabricated snapshot was persisted for the next
         // session to start from.
-        let advanced = self.route_hist_epoch.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let advanced = self
+            .route_hist_epoch
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(hist) = self.route_hist.as_ref().filter(|_| advanced) {
             self.accumulate_coactivation(hist);
         }
@@ -5293,7 +6800,11 @@ impl Model {
         // this delta reads near-zero and the halving trigger goes quiet — the
         // read-µs EWMA is then the tuner's live signal. The io-wq caps the tuner
         // sets still bind: cold reads punt to io-wq under SQPOLL all the same.
-        let sq_full_delta: u64 = self.io_reactors.iter().map(|r| r.lock().take_sq_full()).sum();
+        let sq_full_delta: u64 = self
+            .io_reactors
+            .iter()
+            .map(|r| r.lock().take_sq_full())
+            .sum();
         if sample.io_us > 0 || sq_full_delta > 0 {
             self.io_tuner.note_read(sample.io_us, sq_full_delta);
         }
@@ -5326,7 +6837,9 @@ impl Model {
 
     /// The governor-adjusted CPU-lane worker count for the next forward.
     pub fn effective_workers(&self) -> usize {
-        self.effective_workers.load(std::sync::atomic::Ordering::Relaxed).max(1)
+        self.effective_workers
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1)
     }
 
     /// Rebuild the affinity snapshot from the co-activation tracker: fused
@@ -5342,6 +6855,19 @@ impl Model {
         let co = self.coactivation.lock();
         let pairs = co.fused_pairs(threshold);
         let loose = co.fused_pairs(threshold * 0.5);
+        // Joint eviction (`COLI_JOINT_EVICTION`): publish the full pair table
+        // into the warm cache so its victim score can spare a coupled half.
+        // The cache applies it only when the knob is on; the publish rides a
+        // lock hold this rebuild already pays, every 64 forwards.
+        let joint_pairs: std::collections::HashMap<(u32, u32, u32), u32> = if self
+            .ecache
+            .as_ref()
+            .is_some_and(|c| c.lock().joint_eviction_enabled())
+        {
+            co.pair_table()
+        } else {
+            std::collections::HashMap::new()
+        };
         drop(co);
         // Union-find per layer over the loose pairs → expert → component id.
         let mut groups: Vec<std::collections::HashMap<u32, u32>> = Vec::with_capacity(loose.len());
@@ -5377,6 +6903,9 @@ impl Model {
             groups.push(map);
         }
         *self.affinity.lock() = Arc::new(crate::concurrent::AffinityHints { pairs, groups });
+        if let Some(cache) = &self.ecache {
+            cache.lock().set_joint_pairs(joint_pairs);
+        }
     }
 
     /// The current affinity snapshot (cheap Arc clone).
@@ -5473,7 +7002,10 @@ impl Model {
     }
 
     pub fn idle_maintenance(&self) -> usize {
-        if !matches!(std::env::var("COLI_CACHE_COMPRESS_IDLE").as_deref(), Ok("1") | Ok("true")) {
+        if !matches!(
+            std::env::var("COLI_CACHE_COMPRESS_IDLE").as_deref(),
+            Ok("1") | Ok("true")
+        ) {
             return 0;
         }
         match &self.ecache {
@@ -5540,30 +7072,32 @@ impl Model {
     /// at the boundary (~151 MB per entry at 27B dims) — a trade to measure,
     /// not assume (Track C phase 2a).
     pub fn prefix_cachable(&self) -> bool {
-        self.cfg.arch != Arch::HybridGdn
+        !matches!(self.cfg.arch, Arch::HybridGdn | Arch::Glm5Next)
     }
 
     pub fn save_topic_profiles_here(&self) -> Result<(), Error> {
-        let Some(profiles) = &self.topic_profiles else { return Ok(()) };
+        let Some(profiles) = &self.topic_profiles else {
+            return Ok(());
+        };
         let path = self.checkpoint_dir.join("topic_profiles.json");
         crate::topic::save_profiles(profiles, &config_tag(&self.cfg), &path)
     }
 
-    /// Serialize the current routing history and heat snapshot to
-    /// `<dir>/route_stats.json`. Overwrites any existing file. Best-effort — a
-    /// missing history or non-writable dir returns `Ok(())` without an error, so
-    /// callers can invoke this from shutdown paths without special-casing.
     /// Restore `<dir>/kernel_tuning.json` into the GPU tier's autotuner.
     ///
-    /// Best-effort and silent on every failure: this file only ever changes
-    /// which of three equally-correct kernel instantiations runs, so a missing,
-    /// truncated or foreign-GPU table costs an exploration round and nothing
-    /// else. Surfacing it as an error would make a performance hint able to fail
-    /// a model load.
+    /// Best-effort: this file only ever changes which of three equally-correct
+    /// kernel instantiations runs, so nothing here can fail a model load. But
+    /// it is not uniformly silent — the distinction [`read_optional_artifact`]
+    /// draws is exactly the operator-relevant one. An absent file is the normal
+    /// first-run case and passes without a word; a present-but-unreadable or
+    /// unparseable table (truncated write, another GPU's timings) is reported
+    /// through `note_advisory_err`, because silently running default kernels
+    /// costs an exploration round nobody can explain after the fact.
     fn try_load_kernel_tuning(&self, dir: &std::path::Path) {
         let Some(gpu) = self.gpu.as_ref() else { return };
-        let Ok(bytes) = peregrine_io::read_file(&dir.join("kernel_tuning.json")) else { return };
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return };
+        let Some(v) = read_optional_artifact(dir, "kernel_tuning.json") else {
+            return;
+        };
         gpu.restore_tuning(&v);
     }
 
@@ -5592,7 +7126,8 @@ impl Model {
             "coact": coact_json,
             "learn": learn_json,
         });
-        let bytes = serde_json::to_vec(&doc).map_err(|e| Error::Format(format!("serialize route stats: {e}")))?;
+        let bytes = serde_json::to_vec(&doc)
+            .map_err(|e| Error::Format(format!("serialize route stats: {e}")))?;
         // best-effort: a non-writable checkpoint dir is not an error — the model
         // continues to run with in-memory-only history.
         if let Err(e) = peregrine_core::write_atomic(&dir.join("route_stats.json"), &bytes) {
@@ -5606,7 +7141,9 @@ impl Model {
         if let Some(tuning) = self.gpu.as_ref().and_then(|g| g.tuning_json()) {
             match serde_json::to_vec(&tuning) {
                 Ok(tb) => {
-                    if let Err(e) = peregrine_core::write_atomic(&dir.join("kernel_tuning.json"), &tb) {
+                    if let Err(e) =
+                        peregrine_core::write_atomic(&dir.join("kernel_tuning.json"), &tb)
+                    {
                         peregrine_io::note_advisory_err("persist kernel_tuning.json", &e);
                     }
                 }
@@ -5622,7 +7159,9 @@ impl Model {
     /// model's config fingerprint. Resets the KV cache first.
     pub fn build_automaton(&mut self, corpus: &[i32]) -> Result<TransitionTable, Error> {
         if self.route_hist.is_none() {
-            return Err(Error::Format("build_automaton requires streaming mode (COLI_STREAM=1)".into()));
+            return Err(Error::Format(
+                "build_automaton requires streaming mode (COLI_STREAM=1)".into(),
+            ));
         }
         let n_layers = self.cfg.n_layers as usize;
         let first_dense = self.cfg.first_dense as usize;
@@ -5648,7 +7187,9 @@ impl Model {
     /// layout tools). Streaming mode only. Resets the KV cache first.
     pub fn build_artifacts(&mut self, corpus: &[i32]) -> Result<OfflineArtifacts, Error> {
         if self.route_hist.is_none() {
-            return Err(Error::Format("build_artifacts requires streaming mode (COLI_STREAM=1)".into()));
+            return Err(Error::Format(
+                "build_artifacts requires streaming mode (COLI_STREAM=1)".into(),
+            ));
         }
         let n_layers = self.cfg.n_layers as usize;
         let first_dense = self.cfg.first_dense as usize;
@@ -5678,7 +7219,9 @@ impl Model {
     /// mode only. Resets the KV cache first.
     pub fn dump_routes(&mut self, corpus: &[i32]) -> Result<Vec<Vec<Vec<i32>>>, Error> {
         if self.route_hist.is_none() {
-            return Err(Error::Format("dump_routes requires streaming mode (COLI_STREAM=1)".into()));
+            return Err(Error::Format(
+                "dump_routes requires streaming mode (COLI_STREAM=1)".into(),
+            ));
         }
         let n_layers = self.cfg.n_layers as usize;
         let mut trace = Vec::with_capacity(corpus.len());
@@ -5692,9 +7235,14 @@ impl Model {
 
     /// Run `dump_routes` and write the trace to `path` as JSON, returning the number
     /// of forwards captured. Keeps trace serialization inside this crate.
-    pub fn dump_routes_to(&mut self, corpus: &[i32], path: &std::path::Path) -> Result<usize, Error> {
+    pub fn dump_routes_to(
+        &mut self,
+        corpus: &[i32],
+        path: &std::path::Path,
+    ) -> Result<usize, Error> {
         let trace = self.dump_routes(corpus)?;
-        let json = serde_json::to_vec(&trace).map_err(|e| Error::Format(format!("serialize trace: {e}")))?;
+        let json = serde_json::to_vec(&trace)
+            .map_err(|e| Error::Format(format!("serialize trace: {e}")))?;
         peregrine_core::write_atomic(path, &json)?;
         Ok(trace.len())
     }
@@ -5712,7 +7260,11 @@ impl Model {
     /// the resident path logs nothing, so a resident model yields an empty
     /// trace. Refused loudly rather than written empty — an empty trace that
     /// parses is exactly the failure that made this defect invisible.
-    pub fn dump_routes_weighted_to(&mut self, corpus: &[i32], path: &std::path::Path) -> Result<usize, Error> {
+    pub fn dump_routes_weighted_to(
+        &mut self,
+        corpus: &[i32],
+        path: &std::path::Path,
+    ) -> Result<usize, Error> {
         self.gate_trace = Some(Mutex::new(GateTrace::default()));
         let n_experts = self.cfg.n_experts as usize;
         let run = self.dump_routes(corpus);
@@ -5739,7 +7291,9 @@ impl Model {
         match &self.route_hist {
             Some(h) => {
                 let h = h.lock();
-                (0..n_layers).map(|l| h.latest(l).cloned().unwrap_or_else(Vec::new)).collect()
+                (0..n_layers)
+                    .map(|l| h.latest(l).cloned().unwrap_or_else(Vec::new))
+                    .collect()
             }
             None => vec![Vec::new(); n_layers],
         }
@@ -5805,7 +7359,10 @@ impl Model {
     /// experts per layer and page-cache-hint the next `hint_paths` (suppressed under
     /// O_DIRECT). Overrides the `COLI_PREFETCH_*_PATHS` env defaults.
     pub fn set_prefetch_policy(&mut self, warm_paths: usize, hint_paths: usize) {
-        self.prefetch_policy = PrefetchPolicy { warm_paths, hint_paths };
+        self.prefetch_policy = PrefetchPolicy {
+            warm_paths,
+            hint_paths,
+        };
     }
 
     /// Enable the adaptive prefetch-distance controller (bypasses `COLI_PREFETCH_TUNE`).
@@ -5863,13 +7420,178 @@ impl Model {
     /// A resident expert's eviction-protection score (0 if unprotected / not resident).
     /// For tests/introspection.
     pub fn ecache_priority(&self, layer: usize, expert: usize) -> Option<u32> {
-        self.ecache.as_ref().map(|c| c.lock().priority((layer as u32, expert as u32)))
+        self.ecache
+            .as_ref()
+            .map(|c| c.lock().priority((layer as u32, expert as u32)))
+    }
+
+    /// Qwen4Exp single-stream forward: `[s_n, hidden]` embed → replicate to
+    /// `[s_n, hidden*hc]` streams → per-layer PLE / gated-residual attention /
+    /// gated-residual softmax-MoE → global mixer collapse → `[s_n, hidden]`.
+    ///
+    /// Sequential by construction (PLE hash history, GDN recurrence, KV and
+    /// indexer-key appends all advance in token order), so one call over `s_n`
+    /// rows and `s_n` single-row calls are bit-identical — the property
+    /// `generate` (prefill-then-decode) depends on.
+    fn forward_hidden_qwen4(&mut self, tokens: &[i32], pos_base: usize) -> Result<Vec<f32>, Error> {
+        let s_n = tokens.len();
+        let d = self.cfg.hidden as usize;
+        if s_n == 0 {
+            return Ok(Vec::new());
+        }
+        let hc = self
+            .cfg
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Format("qwen4_exp: missing validated Qwen4Cfg".into()))?
+            .hc_count as usize;
+        if hc < 2 {
+            return Err(Error::Format("qwen4_exp: hc_count must be >= 2".into()));
+        }
+        let width = d * hc;
+        let vocab = self.cfg.vocab as usize;
+        let mut embed = vec![0f32; s_n * d];
+        for (s, &t) in tokens.iter().enumerate() {
+            let tid = (t.max(0) as usize).min(vocab.saturating_sub(1));
+            self.embed
+                .dequant_row_into(tid, &mut embed[s * d..s * d + d]);
+        }
+        // Replicate the embedding into every stream (the HF reference's
+        // `expand`); the per-site mixers then collapse and re-inject.
+        let mut streams = vec![0f32; s_n * width];
+        for s in 0..s_n {
+            for h in 0..hc {
+                streams[s * width + h * d..s * width + (h + 1) * d]
+                    .copy_from_slice(&embed[s * d..(s + 1) * d]);
+            }
+        }
+        // Split disjoint fields so layers (imm) + kv/gdn (mut) borrow together.
+        let Model {
+            cfg,
+            layers,
+            kv,
+            gdn,
+            st,
+            qwen4_mixer,
+            stream_experts,
+            ..
+        } = self;
+        let mixer = qwen4_mixer.as_ref().ok_or_else(|| {
+            Error::Format("qwen4_exp: missing global hyper-connection mixer".into())
+        })?;
+        for (li, l) in layers.iter().enumerate() {
+            let ql = l.qwen4.as_ref().ok_or_else(|| {
+                Error::Format(format!(
+                    "qwen4_exp: layer {li} missing gated-residual weights"
+                ))
+            })?;
+            // PLE enriches the streams before the attention mixer. One token at
+            // a time, in order — the ngram hash and conv history are sequential
+            // state, so a chunked prefill and stepwise decode coincide.
+            if let Some(ple) = ql.ple.as_ref() {
+                let g = gdn[li].as_mut().ok_or_else(|| {
+                    Error::Format(format!("qwen4_exp: layer {li} PLE needs a recurrent state"))
+                })?;
+                for s in 0..s_n {
+                    let row = &mut streams[s * width..(s + 1) * width];
+                    ple.inject(st, tokens[s], row, &mut g.ple)?;
+                }
+            }
+            // Attention site.
+            let mixed_in = ql.attn.mix(&streams).map_err(|e| {
+                Error::Format(format!("qwen4_exp: layer {li} attn mix failed: {e}"))
+            })?;
+            let injection_a = mixed_in.injection.ok_or_else(|| {
+                Error::Format(format!(
+                    "qwen4_exp: layer {li} attn mixer missing injection"
+                ))
+            })?;
+            let attn_out = if cfg.full_attn.get(li).copied().unwrap_or(false) {
+                qwen4_gqa_forward(l, ql, &mut kv[li], &mixed_in.mixed, s_n, pos_base, cfg).map_err(
+                    |e| Error::Format(format!("qwen4_exp: layer {li} QSA forward failed: {e}")),
+                )?
+            } else {
+                let g = gdn[li].as_mut().ok_or_else(|| {
+                    Error::Format(format!("qwen4_exp: layer {li} GDN needs a recurrent state"))
+                })?;
+                // Qwen4 z/a/b live as full-precision `Matrix` weights
+                // (`gdn_abz`); the generic `QtWeight` slots are dummies (see
+                // the loader). Project here, then run the shared projected
+                // core — the only part that reads `conv`/`norm`/`out`.
+                let gw = l.gdn()?;
+                let (mat_a, mat_b, mat_z) = ql.gdn_abz.as_ref().ok_or_else(|| {
+                    Error::Format(format!(
+                        "qwen4_exp: layer {li} missing GDN a/b/z projections"
+                    ))
+                })?;
+                let qkv_pre = gw.in_qkv.apply_vec(&mixed_in.mixed, s_n);
+                let z_all = mat_z.apply(&mixed_in.mixed).map_err(|e| {
+                    Error::Format(format!("qwen4_exp: layer {li} GDN z-proj failed: {e}"))
+                })?;
+                let a_all = mat_a.apply(&mixed_in.mixed).map_err(|e| {
+                    Error::Format(format!("qwen4_exp: layer {li} GDN a-proj failed: {e}"))
+                })?;
+                let b_all = mat_b.apply(&mixed_in.mixed).map_err(|e| {
+                    Error::Format(format!("qwen4_exp: layer {li} GDN b-proj failed: {e}"))
+                })?;
+                crate::gdn::gdn_forward_projected(&gw, &qkv_pre, &z_all, &a_all, &b_all, g, cfg)
+                    .map_err(|e| {
+                        Error::Format(format!("qwen4_exp: layer {li} GDN forward failed: {e}"))
+                    })?
+            };
+            streams = ql
+                .attn
+                .combine(&streams, &attn_out, &injection_a)
+                .map_err(|e| {
+                    Error::Format(format!("qwen4_exp: layer {li} attn combine failed: {e}"))
+                })?;
+            // MLP site (softmax MoE + gated shared expert).
+            let mixed_mlp = ql
+                .mlp
+                .mix(&streams)
+                .map_err(|e| Error::Format(format!("qwen4_exp: layer {li} mlp mix failed: {e}")))?;
+            let injection_m = mixed_mlp.injection.ok_or_else(|| {
+                Error::Format(format!("qwen4_exp: layer {li} mlp mixer missing injection"))
+            })?;
+            let mlp_out = crate::qwen4::moe_forward_qwen4(
+                &mixed_mlp.mixed,
+                &l.router,
+                &ql.shared_gate,
+                &l.experts,
+                l.shared.as_ref(),
+                crate::qwen4::Qwen4MoeCtx {
+                    st,
+                    layer: li,
+                    stream_experts: *stream_experts,
+                    cfg,
+                },
+                s_n,
+            )
+            .map_err(|e| Error::Format(format!("qwen4_exp: layer {li} MoE failed: {e}")))?;
+            streams = ql
+                .mlp
+                .combine(&streams, &mlp_out, &injection_m)
+                .map_err(|e| {
+                    Error::Format(format!("qwen4_exp: layer {li} mlp combine failed: {e}"))
+                })?;
+        }
+        let final_mix = mixer
+            .mix(&streams)
+            .map_err(|e| Error::Format(format!("qwen4_exp: global mixer failed: {e}")))?;
+        Ok(final_mix.mixed)
     }
 
     /// Run `tokens` (new positions from `pos_base`) through all layers, appending
     /// to the KV cache, and return the **pre-final-norm** hidden state `[S,
     /// hidden]`. The MTP head reuses the last position's hidden as its draft seed.
     pub fn forward_hidden(&mut self, tokens: &[i32], pos_base: usize) -> Result<Vec<f32>, Error> {
+        // Qwen4Exp runs its own stream-form stack (gated residuals, PLE, QSA);
+        // the generic single-residual path below cannot execute it.
+        if self.cfg.arch == Arch::Qwen4Exp {
+            let out = self.forward_hidden_qwen4(tokens, pos_base)?;
+            self.publish_lane_timings();
+            return Ok(out);
+        }
         let s_n = tokens.len();
         let d = self.cfg.hidden as usize;
 
@@ -5881,24 +7603,62 @@ impl Model {
             let tid = (t.max(0) as usize).min(vocab.saturating_sub(1));
             self.embed.dequant_row_into(tid, &mut x[s * d..s * d + d]);
         }
+        // Glm5Next runs the stack on `hc_mult` mHC residual streams: replicate
+        // the embedding into the stream form here, collapse (unweighted mean)
+        // after the last layer — so every consumer of this function's return
+        // value keeps seeing the ordinary `[s_n, hidden]` shape.
+        let hc = self.hc_streams();
+        if hc > 1 {
+            x = expand_hc_streams(&x, s_n, d, hc);
+        }
 
         // This forward logs into `route_hist` (see the `route_log` field below),
         // so the co-activation fold in `publish_lane_timings` has a fresh frame.
-        self.route_hist_epoch.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.route_hist_epoch
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let lookahead = prefetch_lookahead();
         // Per-class breadth first (Copy; read before the disjoint destructure),
         // then the adaptive controller's cap wins over both when active.
         let policy = self.class_policy(); // already tuner-capped (see `class_policy`)
-        // Run the stack in a block so the split borrows of `self` end before we
-        // re-borrow `self` to enqueue prefetch.
+                                          // Run the stack in a block so the split borrows of `self` end before we
+                                          // re-borrow `self` to enqueue prefetch.
         {
             // split disjoint fields so attention can borrow layers (imm) + kv (mut)
             let balancer = self.build_balancer();
-            let heat_snapshot = balancer.as_ref().and_then(|_| self.heat.as_ref().map(|h| h.snapshot()));
+            let heat_snapshot = balancer
+                .as_ref()
+                .and_then(|_| self.heat.as_ref().map(|h| h.snapshot()));
             let eff_workers = self.effective_workers();
             let aff = self.affinity_snapshot();
             let Model {
-                cfg, layers, layer_stream, kv, gdn, st, expert_index, fd_device_table, stream_experts, demand_experts, direct, io_reactors, ecache, route_hist, predictor, predict_eval, prefetch, gpu, gpu_dense, heat, spill_log, lane_timings, layout_schedule, absorb, dsa, sweep, calib, ..
+                cfg,
+                layers,
+                layer_stream,
+                kv,
+                gdn,
+                st,
+                expert_index,
+                fd_device_table,
+                stream_experts,
+                demand_experts,
+                direct,
+                io_reactors,
+                ecache,
+                route_hist,
+                predictor,
+                predict_eval,
+                prefetch,
+                gpu,
+                gpu_dense,
+                heat,
+                spill_log,
+                lane_timings,
+                layout_schedule,
+                absorb,
+                dsa,
+                sweep,
+                calib,
+                ..
             } = self;
             let sweep: &SweepClock = sweep;
             let ctx = ForwardCtx {
@@ -5916,7 +7676,7 @@ impl Model {
                 route_log: route_hist.as_ref(),
                 calib: calib.as_ref().map(|(_, a)| a),
                 route_log_multi: None,
-            gate_trace: self.gate_trace.as_ref(),
+                gate_trace: self.gate_trace.as_ref(),
                 direct: *direct,
                 heat: heat.as_ref(),
                 pins: None, // the main stack never routes the MTP head's experts
@@ -5934,7 +7694,12 @@ impl Model {
             // finishes (its read then overlaps later layers' compute). `None` when
             // look-ahead is off or the prefetch lane/cache is absent — the bulk
             // enqueue below runs instead. Mutually exclusive, so no double-enqueue.
-            let pfc = match (lookahead, prefetch.as_ref(), route_hist.as_ref(), ecache.as_ref()) {
+            let pfc = match (
+                lookahead,
+                prefetch.as_ref(),
+                route_hist.as_ref(),
+                ecache.as_ref(),
+            ) {
                 (true, Some(pool), Some(rh), Some(ec)) => Some(PrefetchCtx {
                     prefetch: pool.lane(0),
                     predictor,
@@ -5971,7 +7736,14 @@ impl Model {
             // and that is the one the new multi-row look-ahead lives in. Keep this gate
             // the historical shape (single-row decode-only) so chunk-prefill stays
             // measured-neutral.
-            let la_width = if layer_stream.is_none() && router_lookahead() && s_n == 1 {
+            // `hc == 1` guard: the look-ahead ranks the next layer's router
+            // over `x`, and in stream form `x` rows are `[hc*d]` — the router
+            // wants the collapsed `[d]` view, which does not exist mid-stack.
+            // Wiring a per-layer collapse for prediction is future work. The
+            // `layer_stream.is_none()` guard is main's own: under SSD layer
+            // streaming the next layer's weights may not be loaded yet, so the
+            // look-ahead cannot read its router there either.
+            let la_width = if layer_stream.is_none() && router_lookahead() && s_n == 1 && hc == 1 {
                 router_lookahead_width()
             } else {
                 0
@@ -5982,42 +7754,68 @@ impl Model {
             // make `COLI_PREFETCH_LOOKAHEAD=0` silently disable the router look-ahead
             // as well, which is not what that knob says it does.
             let la = match (la_width > 0, prefetch.as_ref(), ecache.as_ref()) {
-                (true, Some(pool), Some(ec)) => {
-                    Some(LookaheadCtx {
-                        prefetch: pool.lane(0),
-                        cache: ec,
-                        gpu: gpu.as_ref(),
-                        st,
-                        cfg,
-                        expert_index: None,
-                        sweep,
-                    })
-                }
+                (true, Some(pool), Some(ec)) => Some(LookaheadCtx {
+                    prefetch: pool.lane(0),
+                    cache: ec,
+                    gpu: gpu.as_ref(),
+                    st,
+                    cfg,
+                    expert_index: None,
+                    sweep,
+                }),
                 _ => None,
             };
             // The scoreboard rides the same decode-only rule, and on the same
             // reasoning: a prefill chunk's "actual set" is a union over positions, so
             // recall against it would not be the number any of these predictors is
             // trying to hit.
-            let eval = (s_n == 1).then_some(predict_eval.as_ref()).flatten();
+            let eval = (s_n == 1 && hc == 1)
+                .then_some(predict_eval.as_ref())
+                .flatten();
+            // Multi-layer look-ahead: horizon widths decay geometrically from the
+            // full window, so horizon 1 is today's behaviour and each deeper layer
+            // spends half the slots. Zeros end the loop — the sequence halts itself.
+            let la_widths = lookahead_horizon_widths(la_width, router_lookahead_k());
             // Per-step carry for the Δ=2 eval arm: `deep[t]` is layer `t`'s
             // predicted set ranked two layers early. Fresh each forward step.
-            let mut deep: Vec<Vec<i32>> =
-                if eval.is_some() { vec![Vec::new(); layers.len()] } else { Vec::new() };
+            let mut deep: Vec<Vec<i32>> = if eval.is_some() {
+                vec![Vec::new(); layers.len()]
+            } else {
+                Vec::new()
+            };
             let layers: &[LayerW] = layers;
-            let mut pass = LayerPass::new(cfg, st, layers, layer_stream.as_ref(), *stream_experts, 0)?;
+            let mut pass =
+                LayerPass::new(cfg, st, layers, layer_stream.as_ref(), *stream_experts, 0)?;
             while let Some((li, l)) = pass.next_layer()? {
                 sweep.tick();
-                forward_layer(l, li, LayerState { kv: &mut kv[li], gdn: gdn[li].as_mut() }, &ctx, &mut x, s_n, pos_base)?;
+                forward_layer(
+                    l,
+                    li,
+                    LayerState {
+                        kv: &mut kv[li],
+                        gdn: gdn[li].as_mut(),
+                    },
+                    &ctx,
+                    &mut x,
+                    s_n,
+                    pos_base,
+                )?;
                 if let Some(pfc) = &pfc {
                     pfc.emit_layer(li);
                 }
                 // Emitted here, after this layer's own reads have been consumed and
                 // before the next layer's attention, because that gap is the whole
                 // resource being spent. `x` is this layer's output, which is the next
-                // layer's input.
+                // layer's input. Deeper horizons rank layers L+2… from the same
+                // state — advisory guesses whose recall decays with distance, spent
+                // out of a shrinking window.
                 if let Some(la) = &la {
-                    la.emit(layers, li + 1, &x, la_width);
+                    for (h, &w) in la_widths.iter().enumerate() {
+                        if w == 0 {
+                            break;
+                        }
+                        la.emit(layers, li + 1 + h, &x, w);
+                    }
                 }
                 if let (Some(eval), Some(rh)) = (eval, route_hist.as_ref()) {
                     // Score first, then predict. `forward_layer` has just pushed this
@@ -6025,10 +7823,19 @@ impl Model {
                     // prediction stashed for `li` one layer ago — while `latest(li+1)`
                     // is still the *previous token's* set there, which is exactly the
                     // baseline arm.
-                    let sc = ScoreCtx { eval, rh, predictor, layers, cfg };
+                    let sc = ScoreCtx {
+                        eval,
+                        rh,
+                        predictor,
+                        layers,
+                        cfg,
+                    };
                     score_and_stash(&sc, li, &x, &mut deep);
                 }
             }
+        }
+        if hc > 1 {
+            x = collapse_hc_streams(&x, s_n, d, hc);
         }
         // When look-ahead is off, fall back to one bulk next-token enqueue after the
         // forward (main forward only).
@@ -6098,7 +7905,9 @@ impl Model {
         // tuner. Only meaningful with the tuner on; nudged toward the target one
         // step per forward so the change stays smooth.
         {
-            let target = self.learned_prefetch.load(std::sync::atomic::Ordering::Relaxed);
+            let target = self
+                .learned_prefetch
+                .load(std::sync::atomic::Ordering::Relaxed);
             if target > 0 {
                 if let Some(t) = self.prefetch_tuner.as_mut() {
                     match t.distance().cmp(&target) {
@@ -6125,7 +7934,7 @@ impl Model {
         let eps = self.cfg.eps;
         let x = self.forward_hidden(tokens, pos_base)?;
         let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
-        Ok(self.lm_head.apply_vec(&xf, s_n))
+        project_logits(&self.lm_head, &xf, s_n, "forward_step")
     }
 
     /// **RLM recursive pass** — re-runs the last `K = COLI_RLM_LAYERS` transformer
@@ -6160,7 +7969,9 @@ impl Model {
         s_n: usize,
         pos_base: usize,
     ) -> Result<Vec<f32>, Error> {
-        self.forward_hidden_recursive_with(h, s_n, pos_base, &|li| self.kv[li].clone_prefix(pos_base))
+        self.forward_hidden_recursive_with(h, s_n, pos_base, &|li| {
+            self.kv[li].clone_prefix(pos_base)
+        })
     }
 
     /// [`Self::forward_hidden_recursive`] over an **external** per-sequence KV
@@ -6174,7 +7985,9 @@ impl Model {
         s_n: usize,
         pos_base: usize,
     ) -> Result<Vec<f32>, Error> {
-        self.forward_hidden_recursive_with(h, s_n, pos_base, &|li| seq.layers[li].clone_prefix(pos_base))
+        self.forward_hidden_recursive_with(h, s_n, pos_base, &|li| {
+            seq.layers[li].clone_prefix(pos_base)
+        })
     }
 
     /// Shared body of the two entries above, parameterized on where a replay
@@ -6187,6 +8000,20 @@ impl Model {
         pos_base: usize,
         kv_at: &dyn Fn(usize) -> LayerKv,
     ) -> Result<Vec<f32>, Error> {
+        // The replay re-runs main-stack layers on a `[d]`-wide hidden; a
+        // Glm5Next layer operates on the `[hc*d]` stream form, which does not
+        // exist post-collapse. Refuse rather than index garbage.
+        if self.hc_streams() > 1 {
+            return Err(Error::Format(
+                "RLM recursive replay is not supported on an mHC-stream architecture (glm5_next)"
+                    .into(),
+            ));
+        }
+        if self.cfg.arch == Arch::Qwen4Exp {
+            return Err(crate::qwen4::unsupported(
+                "RLM recursive replay (replays a [hidden]-wide hidden the stream-form layers cannot consume)",
+            ));
+        }
         let n_layers = self.cfg.n_layers as usize;
         let k = crate::rlm::rlm_layers().min(n_layers);
         let start = n_layers - k;
@@ -6212,13 +8039,24 @@ impl Model {
             let ctx = self.forward_ctx();
             let mut pass = self.layer_pass(start)?;
             while let Some((li, l)) = pass.next_layer()? {
-                forward_layer(l, li, LayerState { kv: &mut kv_local[li - start], gdn: None }, &ctx, h, s_n, pos_base)?;
+                forward_layer(
+                    l,
+                    li,
+                    LayerState {
+                        kv: &mut kv_local[li - start],
+                        gdn: None,
+                    },
+                    &ctx,
+                    h,
+                    s_n,
+                    pos_base,
+                )?;
             }
             drop(pass);
             // Drop `kv_local` here is unnecessary — it owns no shared `&self`
             // borrow; the constraint is just `ctx` going out of scope.
             let xf = rmsnorm_rows(h, &self.final_norm, s_n, d, eps);
-            self.lm_head.apply_vec(&xf, s_n)
+            project_logits(&self.lm_head, &xf, s_n, "forward_hidden_recursive")?
         };
         Ok(lg)
     }
@@ -6273,7 +8111,14 @@ impl Model {
     /// prefill paths use (the B-way expert union is not a useful next-token
     /// predictor, so prefetch is gated off under batching).
     fn layer_pass(&self, start: usize) -> Result<LayerPass<'_>, Error> {
-        LayerPass::new(&self.cfg, &self.st, &self.layers, self.layer_stream.as_ref(), self.stream_experts, start)
+        LayerPass::new(
+            &self.cfg,
+            &self.st,
+            &self.layers,
+            self.layer_stream.as_ref(),
+            self.stream_experts,
+            start,
+        )
     }
 
     fn forward_ctx(&self) -> ForwardCtx<'_> {
@@ -6313,7 +8158,12 @@ impl Model {
     /// writing to caller-owned KV via `&self`, so the batching scheduler can
     /// prefill each new sequence before batching its decode steps. Bit-identical to
     /// `forward_step` on a fresh model (external vs internal cache is the only diff).
-    pub fn forward_prefill_seq(&self, tokens: &[i32], seq: &mut SeqKv, pos_base: usize) -> Result<Vec<f32>, Error> {
+    pub fn forward_prefill_seq(
+        &self,
+        tokens: &[i32],
+        seq: &mut SeqKv,
+        pos_base: usize,
+    ) -> Result<Vec<f32>, Error> {
         let s_n = tokens.len();
         let d = self.cfg.hidden as usize;
         let eps = self.cfg.eps;
@@ -6323,6 +8173,12 @@ impl Model {
             let tid = (t.max(0) as usize).min(vocab.saturating_sub(1));
             self.embed.dequant_row_into(tid, &mut x[s * d..s * d + d]);
         }
+        // mHC stream form between embedding and final collapse — same shape
+        // discipline as `forward_hidden`.
+        let hc = self.hc_streams();
+        if hc > 1 {
+            x = expand_hc_streams(&x, s_n, d, hc);
+        }
         let ctx = self.forward_ctx();
         let mut pass = self.layer_pass(0)?;
         while let Some((li, l)) = pass.next_layer()? {
@@ -6331,11 +8187,24 @@ impl Model {
             // decode step's, so a warm item queued just before a long prefill is
             // stale by the end of it — and should read as such.
             self.sweep.tick();
-            forward_layer(l, li, LayerState { kv: &mut seq.layers[li], gdn: seq.gdn[li].as_mut() }, &ctx, &mut x, s_n, pos_base)?;
+            forward_layer(
+                l,
+                li,
+                LayerState {
+                    kv: &mut seq.layers[li],
+                    gdn: seq.gdn[li].as_mut(),
+                },
+                &ctx,
+                &mut x,
+                s_n,
+                pos_base,
+            )?;
         }
-        drop(pass);
+        if hc > 1 {
+            x = collapse_hc_streams(&x, s_n, d, hc);
+        }
         let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
-        Ok(self.lm_head.apply_vec(&xf, s_n))
+        project_logits(&self.lm_head, &xf, s_n, "forward_prefill_seq")
     }
 
     /// Batched decode step over B **independent sequences** (one new token each):
@@ -6437,7 +8306,8 @@ impl Model {
         // The hidden form, because the next round's draft starts from the
         // hidden at the accepted position — and this forward already computed
         // it. Recovering it with a second pass would hand back the speedup.
-        let (logits, hidden) = self.forward_rows_batched_hidden(&tokens, &owner, seqs, &rows_pos, None)?;
+        let (logits, hidden) =
+            self.forward_rows_batched_hidden(&tokens, &owner, seqs, &rows_pos, None)?;
         let d = self.cfg.hidden as usize;
         let mut hlast = Vec::with_capacity(b * d);
 
@@ -6449,7 +8319,9 @@ impl Model {
             // `next_of[s]` is already confirmed — it was the model's argmax
             // last round. Everything after it is judged by `accept_run`, the
             // one definition of the greedy-identity rule.
-            let rows = logits.get(base * vocab..(base + g + 1) * vocab).unwrap_or(&[]);
+            let rows = logits
+                .get(base * vocab..(base + g + 1) * vocab)
+                .unwrap_or(&[]);
             let (k, next) = accept_run(rows, vocab, &drafts[s]);
             let mut confirmed = vec![next_of[s]];
             confirmed.extend_from_slice(&drafts[s][..k.min(g)]);
@@ -6460,7 +8332,11 @@ impl Model {
             // hidden is what the next draft continues from.
             let h = (base + k) * d;
             hlast.extend_from_slice(hidden.get(h..h + d).unwrap_or(&[]));
-            out.push(Verified { tokens: confirmed, next, accepted: k });
+            out.push(Verified {
+                tokens: confirmed,
+                next,
+                accepted: k,
+            });
         }
         Ok((out, hlast))
     }
@@ -6512,7 +8388,9 @@ impl Model {
         pos_of: &[usize],
         histories: Option<&[&Mutex<RouteHistory>]>,
     ) -> Result<Vec<f32>, Error> {
-        Ok(self.forward_rows_inner(tokens, owner, seqs, pos_of, histories)?.0)
+        Ok(self
+            .forward_rows_inner(tokens, owner, seqs, pos_of, histories)?
+            .0)
     }
 
     /// One batched forward over a **token tree** per sequence.
@@ -6597,6 +8475,15 @@ impl Model {
         tree: Option<crate::tree::TreeRows<'_>>,
         histories: Option<&[&Mutex<RouteHistory>]>,
     ) -> Result<(Vec<f32>, Vec<f32>), Error> {
+        // Qwen4Exp serves single-stream only for now: its per-sequence GDN/PLE
+        // recurrence and stream-form residuals have no batched counterpart yet.
+        // Refuse loudly rather than run the generic batched stack (which would
+        // skip mixers/PLE/QSA and return plausible-looking wrong logits).
+        if self.cfg.arch == Arch::Qwen4Exp {
+            return Err(crate::qwen4::unsupported(
+                "batched / concurrent serving (per-sequence GDN/PLE recurrence has no multi-sequence counterpart yet)",
+            ));
+        }
         let s_n = tokens.len();
         if owner.len() != s_n || pos_of.len() != s_n {
             return Err(Error::Format(format!(
@@ -6613,7 +8500,10 @@ impl Model {
         }
         if let Some(h) = histories {
             if h.len() != s_n {
-                return Err(Error::Format(format!("forward_rows_batched: {s_n} rows but {} histories", h.len())));
+                return Err(Error::Format(format!(
+                    "forward_rows_batched: {s_n} rows but {} histories",
+                    h.len()
+                )));
             }
         }
         let d = self.cfg.hidden as usize;
@@ -6624,10 +8514,18 @@ impl Model {
             let tid = (t.max(0) as usize).min(vocab.saturating_sub(1));
             self.embed.dequant_row_into(tid, &mut x[s * d..s * d + d]);
         }
+        // mHC stream form between embedding and final collapse — same shape
+        // discipline as `forward_hidden`.
+        let hc = self.hc_streams();
+        if hc > 1 {
+            x = expand_hc_streams(&x, s_n, d, hc);
+        }
         // Built inline (not via `forward_ctx`) so the per-sequence history borrow and
         // the model borrows share one inferred lifetime.
         let balancer = self.build_balancer();
-        let heat_snapshot = balancer.as_ref().and_then(|_| self.heat.as_ref().map(|h| h.snapshot()));
+        let heat_snapshot = balancer
+            .as_ref()
+            .and_then(|_| self.heat.as_ref().map(|h| h.snapshot()));
         let aff = self.affinity_snapshot();
         let ctx = ForwardCtx {
             st: &self.st,
@@ -6674,6 +8572,7 @@ impl Model {
         };
         let la_width = if self.layer_stream.is_none()
             && router_lookahead()
+            && hc == 1
             && (s_n == 1 || (batched_decode && router_lookahead_batch()))
         {
             router_lookahead_width()
@@ -6681,6 +8580,7 @@ impl Model {
             0
         };
         let la = (la_width > 0).then(|| self.lookahead_ctx()).flatten();
+        let la_widths = lookahead_horizon_widths(la_width, router_lookahead_k());
         let layers: &[LayerW] = &self.layers;
         let mut pass = self.layer_pass(0)?;
         while let Some((li, l)) = pass.next_layer()? {
@@ -6697,18 +8597,32 @@ impl Model {
             // `rows_at` is the chain layout unless a tree supplied depths and
             // key sets; `RowLayout::rows` is exactly `tree: None`.
             let rows_at = match tree {
-                Some(t) => RowLayout { pos_of, owner, rope_pos: Some(t.rope_pos), sel: Some(t.sel) },
+                Some(t) => RowLayout {
+                    pos_of,
+                    owner,
+                    rope_pos: Some(t.rope_pos),
+                    sel: Some(t.sel),
+                },
                 None => RowLayout::rows(pos_of, owner),
             };
             forward_layer_batched(l, li, &mut caches, &mut gstates, rows_at, &ctx, &mut x)?;
             if let Some(la) = &la {
-                la.emit(layers, li + 1, &x, la_width);
+                for (h, &w) in la_widths.iter().enumerate() {
+                    if w == 0 {
+                        break;
+                    }
+                    la.emit(layers, li + 1 + h, &x, w);
+                }
             }
         }
         drop(pass);
         self.publish_lane_timings();
+        if hc > 1 {
+            x = collapse_hc_streams(&x, s_n, d, hc);
+        }
         let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
-        Ok((self.lm_head.apply_vec(&xf, s_n), x))
+        let logits = project_logits(&self.lm_head, &xf, s_n, "forward_rows_tree_inner")?;
+        Ok((logits, x))
     }
 
     /// Re-select the GPU tier's resident experts as the current hottest set (by
@@ -6752,7 +8666,11 @@ impl Model {
             gpu.reheat(
                 &self.st,
                 &self.cfg,
-                &crate::gpu::HeatView { counts: &counts, last: &last, clock },
+                &crate::gpu::HeatView {
+                    counts: &counts,
+                    last: &last,
+                    clock,
+                },
                 &pins,
             )?;
         }
@@ -6765,7 +8683,12 @@ impl Model {
 
     /// Greedy/sampled generation: prefill `prompt`, then decode `n_new` tokens.
     /// Resets the KV cache first. Returns the newly generated token ids.
-    pub fn generate(&mut self, prompt: &[i32], n_new: usize, sampler: &mut Sampler) -> Result<Vec<i32>, Error> {
+    pub fn generate(
+        &mut self,
+        prompt: &[i32],
+        n_new: usize,
+        sampler: &mut Sampler,
+    ) -> Result<Vec<i32>, Error> {
         // an empty prompt has no last-position logits to sample from, and no
         // requested tokens is a no-op — both would otherwise underflow below.
         if prompt.is_empty() || n_new == 0 {
@@ -6781,7 +8704,7 @@ impl Model {
         // unchanged — same algebra, bit-identical.
         let mut x_all = self.forward_hidden(prompt, 0)?;
         let xf = rmsnorm_rows(&x_all, &self.final_norm, prompt.len(), d, eps);
-        let logits = self.lm_head.apply_vec(&xf, prompt.len());
+        let logits = project_logits(&self.lm_head, &xf, prompt.len(), "generate prefill")?;
         let mut h_last = x_all[(prompt.len() - 1) * d..prompt.len() * d].to_vec();
         let mut lg = logits[(prompt.len() - 1) * vocab..prompt.len() * vocab].to_vec();
         // RLM refinement loop: each pass refines `h_last` and recomputes the head.
@@ -6790,7 +8713,7 @@ impl Model {
         while self.rlm.should_recurse(&lg, sampler.temp) {
             self.forward_hidden_recursive(&mut h_last, 1, prompt.len() - 1)?;
             let xf2 = rmsnorm_rows(&h_last, &self.final_norm, 1, d, eps);
-            lg = self.lm_head.apply_vec(&xf2, 1);
+            lg = project_logits(&self.lm_head, &xf2, 1, "generate recursive")?;
         }
         let mut next = sampler.pick(&lg, -1) as i32;
         let mut out = vec![next];
@@ -6803,19 +8726,19 @@ impl Model {
         }
         for step in 1..n_new {
             let pos = prompt.len() + step - 1; // first decode attends at prompt.len()
-            // RLM: reset per-token recursion at the start of each step.
+                                               // RLM: reset per-token recursion at the start of each step.
             self.rlm.reset();
             // Forward to last-layer hidden with the single next token.
             x_all = self.forward_hidden(&[next], pos)?;
             h_last = x_all[..d].to_vec();
             let xf = rmsnorm_rows(&x_all, &self.final_norm, 1, d, eps);
-            lg = self.lm_head.apply_vec(&xf, 1);
+            lg = project_logits(&self.lm_head, &xf, 1, "generate decode")?;
             // RLM recursion: refine `h_last` and recompute logits while the
             // controller says to. No-op (structurally — see `rlm.rs:114`) when off.
             while self.rlm.should_recurse(&lg, sampler.temp) {
                 self.forward_hidden_recursive(&mut h_last, 1, pos)?;
                 let xf2 = rmsnorm_rows(&h_last, &self.final_norm, 1, d, eps);
-                lg = self.lm_head.apply_vec(&xf2, 1);
+                lg = project_logits(&self.lm_head, &xf2, 1, "generate recursive")?;
             }
             next = sampler.pick(&lg, -1) as i32;
             out.push(next);
@@ -6877,8 +8800,16 @@ impl Model {
     /// behavior). Depth-only: acceptance is the caller's `accept_run`, so the
     /// floor can never change an emitted token — it trades draft depth for
     /// fewer rejected verify rows, each of which streams expert bytes.
-    pub fn mtp_draft(&self, next_tok: i32, g_draft: usize, hlast: &[f32], conf_floor: f32) -> Result<Vec<i32>, Error> {
-        self.mtp_draft_with(next_tok, g_draft, hlast, conf_floor, |lo| crate::sample::argmax(lo) as i32)
+    pub fn mtp_draft(
+        &self,
+        next_tok: i32,
+        g_draft: usize,
+        hlast: &[f32],
+        conf_floor: f32,
+    ) -> Result<Vec<i32>, Error> {
+        self.mtp_draft_with(next_tok, g_draft, hlast, conf_floor, |lo| {
+            crate::sample::argmax(lo) as i32
+        })
     }
 
     /// Draft `g_draft` tokens **sampled from `sampler`'s own distribution**,
@@ -6937,15 +8868,43 @@ impl Model {
         conf_floor: f32,
         mut pick: impl FnMut(&[f32]) -> i32,
     ) -> Result<Vec<i32>, Error> {
+        // No Qwen4 checkpoint carries an MTP head; name the architecture
+        // rather than reporting a missing head the checkpoint was never
+        // supposed to have.
+        if self.cfg.arch == Arch::Qwen4Exp {
+            return Err(crate::qwen4::mtp_unsupported());
+        }
         let d = self.cfg.hidden as usize;
         let eps = self.cfg.eps;
         let vocab = self.cfg.vocab as usize;
         let n_layers = self.cfg.n_layers as usize;
         let (kvl, qkr) = (self.cfg.kv_row_a() as usize, self.cfg.kv_row_b() as usize);
 
-        let Model { mtp, st, embed, lm_head, final_norm, io_reactors, workers, ecache, direct, gpu, gpu_dense, stream_experts, demand_experts, cfg, absorb, dsa, expert_index, heat, mtp_pins, .. } =
-            self;
-        let mtp = mtp.as_ref().ok_or_else(|| Error::Format("mtp_draft without an MTP head".into()))?;
+        let Model {
+            mtp,
+            st,
+            embed,
+            lm_head,
+            final_norm,
+            io_reactors,
+            workers,
+            ecache,
+            direct,
+            gpu,
+            gpu_dense,
+            stream_experts,
+            demand_experts,
+            cfg,
+            absorb,
+            dsa,
+            expert_index,
+            heat,
+            mtp_pins,
+            ..
+        } = self;
+        let mtp = mtp
+            .as_ref()
+            .ok_or_else(|| Error::Format("mtp_draft without an MTP head".into()))?;
         // One round per draft *call*, not per step: a call is the unit a
         // sequence's speculation window is measured in, and counting steps would
         // make the refresh cadence a function of `g_draft`.
@@ -6956,14 +8915,14 @@ impl Model {
             dsa: *dsa,
             reactors: io_reactors,
             gpu: gpu.as_ref(),
-                gpu_dense: gpu_dense.as_ref(),
+            gpu_dense: gpu_dense.as_ref(),
             workers: *workers,
             cfg,
             stream_experts: *stream_experts,
             demand_experts: *demand_experts,
             ecache: ecache.as_deref(),
             route_log: None, // drafts must not overwrite the main-stream prediction
-            calib: None, // drafts replay accumulated positions — counting them double-weights
+            calib: None,     // drafts replay accumulated positions — counting them double-weights
             route_log_multi: None,
             gate_trace: self.gate_trace.as_ref(),
             direct: *direct,
@@ -6976,8 +8935,8 @@ impl Model {
             // this layer, exists without a GPU tier, and is budgeted separately,
             // so it takes nothing from the main stream to feed it.
             pins: mtp_pins.as_ref(),
-            spill: None, // drafts must not queue uploads for a speculative future
-            timings: None, // drafts must not skew the main-stream lane balance
+            spill: None,    // drafts must not queue uploads for a speculative future
+            timings: None,  // drafts must not skew the main-stream lane balance
             balancer: None, // drafts run under the plain static residency policy
             heat_counts: None,
             layout_schedule: None, // drafts benefit less from disk-order tuning
@@ -7021,9 +8980,20 @@ impl Model {
             cat.extend_from_slice(&hn);
             let mut hx = mtp.eh_proj.apply_vec(&cat, 1);
             // one MTP transformer layer at relative position g (fresh local KV)
-            forward_layer(&mtp.layer, n_layers, LayerState { kv: &mut kv, gdn: None }, &ctx, &mut hx, 1, g)?;
+            forward_layer(
+                &mtp.layer,
+                n_layers,
+                LayerState {
+                    kv: &mut kv,
+                    gdn: None,
+                },
+                &ctx,
+                &mut hx,
+                1,
+                g,
+            )?;
             let row = rmsnorm_rows(&hx, &mtp.mtp_norm, 1, d, eps);
-            let logit = lm_head.apply_vec(&row, 1);
+            let logit = project_logits(lm_head, &row, 1, "mtp_draft")?;
             // The confidence gate (ds4's DSpark idea): a step whose top token
             // holds less than `conf_floor` of the distribution ends the draft
             // *before* `pick` — the low-confidence token itself is excluded,
@@ -7109,9 +9079,31 @@ impl Model {
         let vocab = self.cfg.vocab as usize;
         let n_layers = self.cfg.n_layers as usize;
         let (kvl, qkr) = (self.cfg.kv_row_a() as usize, self.cfg.kv_row_b() as usize);
-        let Model { mtp, st, embed, lm_head, final_norm, io_reactors, workers, ecache, direct, gpu, gpu_dense, stream_experts, demand_experts, cfg, absorb, dsa, expert_index, heat, mtp_pins, .. } =
-            self;
-        let mtp = mtp.as_ref().ok_or_else(|| Error::Format("mtp_draft_batched without an MTP head".into()))?;
+        let Model {
+            mtp,
+            st,
+            embed,
+            lm_head,
+            final_norm,
+            io_reactors,
+            workers,
+            ecache,
+            direct,
+            gpu,
+            gpu_dense,
+            stream_experts,
+            demand_experts,
+            cfg,
+            absorb,
+            dsa,
+            expert_index,
+            heat,
+            mtp_pins,
+            ..
+        } = self;
+        let mtp = mtp
+            .as_ref()
+            .ok_or_else(|| Error::Format("mtp_draft_batched without an MTP head".into()))?;
         let pins_gen = mtp_pins.as_ref().is_some_and(|p| p.note_round());
         // Identical withholding policy to the single-sequence path — see the
         // comments on `mtp_draft_with`'s context. Batching changes which rows
@@ -7151,7 +9143,9 @@ impl Model {
         let mut toks: Vec<i32> = next_tok.to_vec();
         // Ascending and only ever shrinking, which is what lets the cache
         // borrows below be taken by a filtered `iter_mut`.
-        let mut active: Vec<usize> = (0..b).filter(|&i| !hlast[i].is_empty() && g_of[i] > 0).collect();
+        let mut active: Vec<usize> = (0..b)
+            .filter(|&i| !hlast[i].is_empty() && g_of[i] > 0)
+            .collect();
 
         for g in 0..g_draft {
             if active.is_empty() {
@@ -7203,10 +9197,12 @@ impl Model {
                 )?;
             }
             let rows = rmsnorm_rows(&hx, &mtp.mtp_norm, n_act, d, eps);
-            let logits = lm_head.apply_vec(&rows, n_act);
+            let logits = project_logits(lm_head, &rows, n_act, "mtp_draft_batched")?;
             let mut still: Vec<usize> = Vec::with_capacity(n_act);
             for (r, &i) in active.iter().enumerate() {
-                let Some(lg) = logits.get(r * vocab..(r + 1) * vocab) else { continue };
+                let Some(lg) = logits.get(r * vocab..(r + 1) * vocab) else {
+                    continue;
+                };
                 // Same gate, same place: before `pick`, so the low-confidence
                 // token itself is never proposed.
                 if conf_floor > 0.0 && crate::sample::top_prob(lg) < conf_floor {
@@ -7236,11 +9232,27 @@ impl Model {
     /// for any rejects. The emitted sequence is **identical** to plain greedy
     /// [`Self::generate`] (each token is the model's argmax), just with fewer full
     /// forwards. Falls back to greedy when no MTP head is present.
-    pub fn generate_speculative(&mut self, prompt: &[i32], n_new: usize, g_draft: usize) -> Result<Vec<i32>, Error> {
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &[i32],
+        n_new: usize,
+        g_draft: usize,
+    ) -> Result<Vec<i32>, Error> {
         if prompt.is_empty() || n_new == 0 {
             return Ok(Vec::new());
         }
         if self.mtp.is_none() || g_draft == 0 {
+            let mut greedy = Sampler::new(0.0, 0.9, 1);
+            return self.generate(prompt, n_new, &mut greedy);
+        }
+        // A recurrent arch (HybridGdn / Glm5Next) cannot rewind a rejected
+        // draft out of the model-resident states: `truncate_kv` reaches only
+        // the KV rows, and the verify forward has already folded the rejected
+        // positions into every GDN/KDA delta-rule memory. The serve engine
+        // speculates on these arches with the documented SeqKv
+        // snapshot/restore rollback; this model-resident convenience path
+        // falls back to plain greedy instead of silently corrupting state.
+        if !self.spec_reject_is_kv_only() {
             let mut greedy = Sampler::new(0.0, 0.9, 1);
             return self.generate(prompt, n_new, &mut greedy);
         }
@@ -7255,7 +9267,7 @@ impl Model {
         let mut hlast = x[(plen - 1) * d..plen * d].to_vec();
         let logits = {
             let xf = rmsnorm_rows(&x, &self.final_norm, plen, d, eps);
-            self.lm_head.apply_vec(&xf, plen)
+            project_logits(&self.lm_head, &xf, plen, "generate_speculative prefill")?
         };
         let mut next = crate::sample::argmax(&logits[(plen - 1) * vocab..plen * vocab]) as i32;
 
@@ -7268,7 +9280,11 @@ impl Model {
             // No confidence floor here: the serve engine resolves
             // `COLI_SPEC_CONF`; this single-sequence path keeps the historical
             // fixed depth so its output-identity contract stays trivially true.
-            let draft = if g_want > 0 { self.mtp_draft(next, g_want, &hlast, 0.0)? } else { Vec::new() };
+            let draft = if g_want > 0 {
+                self.mtp_draft(next, g_want, &hlast, 0.0)?
+            } else {
+                Vec::new()
+            };
             let g = draft.len();
 
             // verify [next, draft...] in one forward
@@ -7279,7 +9295,7 @@ impl Model {
             let xb = self.forward_hidden(&batch, pos)?;
             let logits_b = {
                 let xbf = rmsnorm_rows(&xb, &self.final_norm, s, d, eps);
-                self.lm_head.apply_vec(&xbf, s)
+                project_logits(&self.lm_head, &xbf, s, "generate_speculative verify")?
             };
 
             // `next` is confirmed (it was the model's argmax); emit it
@@ -7327,7 +9343,7 @@ impl Model {
             while self.rlm.should_recurse(&lb_k, 0.0) {
                 self.forward_hidden_recursive(&mut hlast, 1, pos + k)?;
                 let xf2 = rmsnorm_rows(&hlast, &self.final_norm, 1, d, eps);
-                let lg2 = self.lm_head.apply_vec(&xf2, 1);
+                let lg2 = project_logits(&self.lm_head, &xf2, 1, "generate_speculative recursive")?;
                 lb_k = lg2[..vocab].to_vec();
             }
             next = crate::sample::argmax(&lb_k) as i32;
@@ -7364,7 +9380,7 @@ mod tests {
     use super::*;
     use crate::sample::argmax;
     use crate::testkit::build_tiny_model;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn merge_spills_bumps_by_multiplicity_and_ignores_out_of_range() {
@@ -7391,8 +9407,14 @@ mod tests {
         // These are the two measured arms: 4.29 GB and 12.88 GB against a pass of
         // ~11.8 GB.
         let pass = 11_800_000_000u64;
-        assert!(prefetch_protect_default(4_290_000_000, pass), "below a pass: protect is the only thing off zero");
-        assert!(!prefetch_protect_default(12_880_000_000, pass), "above a pass: protect costs 40% of the hits");
+        assert!(
+            prefetch_protect_default(4_290_000_000, pass),
+            "below a pass: protect is the only thing off zero"
+        );
+        assert!(
+            !prefetch_protect_default(12_880_000_000, pass),
+            "above a pass: protect costs 40% of the hits"
+        );
         // Exactly at the threshold the cache can hold a pass, so recency suffices.
         assert!(!prefetch_protect_default(pass as usize, pass));
         // No working-set figure (resident mode, unindexed container) keeps the
@@ -7418,7 +9440,8 @@ mod tests {
     }
 
     fn tmp_model_dir(tag: &str) -> Result<PathBuf, peregrine_core::Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_model_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_model_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -7431,7 +9454,7 @@ mod tests {
     /// bit-identical last-position logits (through reset), and run a short
     /// greedy generate. The strongest whole-stack self-consistency available
     /// before the real-container parity gate.
-    fn prefill_step_identity_and_generate(dir: &PathBuf) -> Result<(), peregrine_core::Error> {
+    fn prefill_step_identity_and_generate(dir: &Path) -> Result<(), peregrine_core::Error> {
         let mut m = Model::load(dir)?;
         let toks = [1, 5, 9, 2, 7];
         let vocab = m.cfg.vocab as usize;
@@ -7443,13 +9466,20 @@ mod tests {
             last = m.forward_step(&[t], i)?;
         }
         assert!(
-            last_all.iter().zip(&last).all(|(a, b)| a.to_bits() == b.to_bits()),
+            last_all
+                .iter()
+                .zip(&last)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "prefill and stepwise decode must be bit-identical through the whole stack"
         );
         m.reset();
         let mut s = Sampler::new(0.0, 0.95, 1);
         let out = m.generate(&toks, 4, &mut s)?;
-        assert_eq!(out.len(), 4, "greedy generate must emit the requested tokens");
+        assert_eq!(
+            out.len(),
+            4,
+            "greedy generate must emit the requested tokens"
+        );
         Ok(())
     }
 
@@ -7474,7 +9504,8 @@ mod tests {
     /// failure a same-vs-same tolerance check cannot see.
     #[cfg(feature = "cuda")]
     #[test]
-    fn the_device_mlp_is_closer_to_f32_truth_than_the_cpu_path() -> Result<(), peregrine_core::Error> {
+    fn the_device_mlp_is_closer_to_f32_truth_than_the_cpu_path() -> Result<(), peregrine_core::Error>
+    {
         // Shares the one device with every other GPU test in the crate.
         let _g = crate::gpu_test_lock::gpu_guard();
         if peregrine_cuda::init(&[0]) < 1 {
@@ -7484,14 +9515,21 @@ mod tests {
         let (hidden, inter, s_n) = (256usize, 512usize, 2usize);
         let mut seed = 0x51EEDu64;
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         };
         let gf: Vec<f32> = (0..inter * hidden).map(|_| rnd() * 0.1).collect();
         let uf: Vec<f32> = (0..inter * hidden).map(|_| rnd() * 0.1).collect();
         let df: Vec<f32> = (0..hidden * inter).map(|_| rnd() * 0.1).collect();
         let x: Vec<f32> = (0..s_n * hidden).map(|_| rnd()).collect();
-        let mlp = Mlp { gate: qi4(&gf, inter, hidden), up: qi4(&uf, inter, hidden), down: qi4(&df, hidden, inter) };
+        let mlp = Mlp {
+            gate: qi4(&gf, inter, hidden),
+            up: qi4(&uf, inter, hidden),
+            down: qi4(&df, hidden, inter),
+            limit: 0.0,
+        };
 
         // Ground truth: the weights the container actually holds (dequantized
         // exactly), with activations left in f32 — no activation quantization
@@ -7532,13 +9570,25 @@ mod tests {
             // skipped — the accuracy assertions below are what must not be
             // silently passed, and an unavailable device cannot reach them.
             Err(e) => {
-                peregrine_io::note_advisory_err("dense-tier VRAM probe (GPU comparison skipped)", &e);
+                peregrine_io::note_advisory_err(
+                    "dense-tier VRAM probe (GPU comparison skipped)",
+                    &e,
+                );
                 return Ok(());
             }
         }
-        let gpu = tier.mlp(0, &x, s_n, hidden).ok_or_else(|| Error::Format("tier lost layer 0".into()))??;
+        let gpu = tier
+            .mlp(0, &x, s_n, hidden)
+            .ok_or_else(|| Error::Format("tier lost layer 0".into()))??;
 
-        let rms = |v: &[f32]| (v.iter().zip(&truth).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / v.len() as f32).sqrt();
+        let rms = |v: &[f32]| {
+            (v.iter()
+                .zip(&truth)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / v.len() as f32)
+                .sqrt()
+        };
         let (e_cpu, e_gpu) = (rms(&cpu), rms(&gpu));
         println!("mlp rms error vs f32 truth: cpu(w4a8) {e_cpu:.4e}  gpu(w4a16) {e_gpu:.4e}");
         assert!(
@@ -7554,10 +9604,18 @@ mod tests {
         // to f32 truth as the CPU path it replaces.
         let x1 = &x[..hidden];
         let cpu1 = mlp.swiglu(x1, 1);
-        let gemv = tier.mlp(0, x1, 1, hidden).ok_or_else(|| Error::Format("tier lost layer 0".into()))??;
+        let gemv = tier
+            .mlp(0, x1, 1, hidden)
+            .ok_or_else(|| Error::Format("tier lost layer 0".into()))??;
         let truth1 = &truth[..hidden];
-        let rms1 =
-            |v: &[f32]| (v.iter().zip(truth1).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / v.len() as f32).sqrt();
+        let rms1 = |v: &[f32]| {
+            (v.iter()
+                .zip(truth1)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                / v.len() as f32)
+                .sqrt()
+        };
         let (e_cpu1, e_gemv) = (rms1(&cpu1), rms1(&gemv));
         println!("decode (s_n=1) rms vs f32 truth: cpu(w4a8) {e_cpu1:.4e}  gpu(gemv) {e_gemv:.4e}");
         assert!(
@@ -7589,7 +9647,8 @@ mod tests {
     /// exactly as it does without it.
     #[cfg(feature = "cuda")]
     #[test]
-    fn the_expert_tier_on_a_container_with_no_experts_is_harmless() -> Result<(), peregrine_core::Error> {
+    fn the_expert_tier_on_a_container_with_no_experts_is_harmless(
+    ) -> Result<(), peregrine_core::Error> {
         if peregrine_cuda::init(&[0]) < 1 {
             return Ok(());
         }
@@ -7631,7 +9690,9 @@ mod tests {
                 m.forward_step(&[1, 5, 9, 2, 7], 0)?;
                 let got = m.forward_step(&[3], 5)?;
                 assert!(
-                    got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    got.iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
                     "an empty expert tier must not change a single logit"
                 );
             }
@@ -7686,7 +9747,10 @@ mod tests {
                 }
             }
         }
-        assert!(placed > 0, "the test must actually place weights or it proves nothing");
+        assert!(
+            placed > 0,
+            "the test must actually place weights or it proves nothing"
+        );
         gpu.forward_step(&toks, 0)?;
         let got = gpu.forward_step(&[3], toks.len())?;
         // Vacuity check, and it is not paranoia: an upload can succeed while the
@@ -7706,7 +9770,13 @@ mod tests {
                 v[srow * vocab..(srow + 1) * vocab]
                     .iter()
                     .enumerate()
-                    .fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b })
+                    .fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| {
+                        if x > b.1 {
+                            (i, x)
+                        } else {
+                            b
+                        }
+                    })
                     .0
             };
             assert_eq!(
@@ -7748,12 +9818,17 @@ mod tests {
         let mut tier = crate::gpu::GpuDenseTier::new(0);
         let mut resident = 0usize;
         for (li, l) in gpu.layers.iter().enumerate() {
-            let Some(mlp) = l.dense.as_ref() else { continue };
+            let Some(mlp) = l.dense.as_ref() else {
+                continue;
+            };
             if tier.try_add(li, &mlp.gate, &mlp.up, &mlp.down, 1 << 20)? {
                 resident += 1;
             }
         }
-        assert!(resident > 0, "the tier must hold at least one layer or this compares CPU to CPU");
+        assert!(
+            resident > 0,
+            "the tier must hold at least one layer or this compares CPU to CPU"
+        );
         gpu.gpu_dense = Some(tier);
         let got = gpu.forward_step(&toks, 0)?;
 
@@ -7767,7 +9842,10 @@ mod tests {
         // serving actually depends on — that it does not move the token.
         let vocab = gpu.cfg.vocab as usize;
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let worst = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(
             worst / scale < 5e-2,
             "gpu-resident logits must stay inside the int8-vs-fp16 activation band \
@@ -7778,10 +9856,20 @@ mod tests {
                 v[srow * vocab..(srow + 1) * vocab]
                     .iter()
                     .enumerate()
-                    .fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b })
+                    .fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| {
+                        if x > b.1 {
+                            (i, x)
+                        } else {
+                            b
+                        }
+                    })
                     .0
             };
-            assert_eq!(arg(&got), arg(&want), "row {srow}: greedy token must not change with placement");
+            assert_eq!(
+                arg(&got),
+                arg(&want),
+                "row {srow}: greedy token must not change with placement"
+            );
         }
         std::fs::remove_dir_all(&d)?;
         Ok(())
@@ -7803,19 +9891,27 @@ mod tests {
             "no streaming apparatus may be built for a container with nothing to stream"
         );
         let logits = m.forward_step(&[1, 5, 9], 0)?;
-        assert_eq!(logits.len(), 3 * m.cfg.vocab as usize, "resident decode still works");
+        assert_eq!(
+            logits.len(),
+            3 * m.cfg.vocab as usize,
+            "resident decode still works"
+        );
         // ...while a GLM container under the identical call keeps its cache —
         // the override is evidence-gated, not arch-gated.
         let g = tmp_model_dir("noexp_glm_ctrl")?;
         let mg = Model::load_streaming_ecache(&g, true, 8 << 20)?;
-        assert!(mg.ecache_prefetch_reads().is_some(), "a MoE container must still stream");
+        assert!(
+            mg.ecache_prefetch_reads().is_some(),
+            "a MoE container must still stream"
+        );
         std::fs::remove_dir_all(&d)?;
         std::fs::remove_dir_all(&g)?;
         Ok(())
     }
 
     #[test]
-    fn hybrid_external_kv_and_batched_decode_match_the_internal_path() -> Result<(), peregrine_core::Error> {
+    fn hybrid_external_kv_and_batched_decode_match_the_internal_path(
+    ) -> Result<(), peregrine_core::Error> {
         // Phase 2a's contract in one test: (a) prefill through the external-KV
         // path (what serving uses) is bit-identical to the engine's internal
         // path — proving the GDN state threads through SeqKv correctly; (b) a
@@ -7837,22 +9933,24 @@ mod tests {
         let external = m.forward_prefill_seq(prompts[0], &mut seq0, 0)?;
         let last_external = &external[(prompts[0].len() - 1) * vocab..];
         assert!(
-            last_internal.iter().zip(last_external).all(|(a, b)| a.to_bits() == b.to_bits()),
+            last_internal
+                .iter()
+                .zip(last_external)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "external-KV prefill must match the internal path bit for bit"
         );
 
         // (b) batched decode vs solo continuation, both sequences, 3 steps.
         // Solo: continue each sequence with single-token external prefills.
-        let mut solo_logits = vec![Vec::new(), Vec::new()];
+        let mut solo_logits = [Vec::new(), Vec::new()];
         let mut solo_seqs = Vec::new();
         for (i, p) in prompts.iter().enumerate() {
             let mut sk = SeqKv::new(&m.cfg);
             m.forward_prefill_seq(p, &mut sk, 0)?;
-            let mut next = 11i32 + i as i32; // arbitrary in-vocab continuations
-            for step in 0..3 {
+            // Arbitrary in-vocab continuations, three single-token steps each.
+            for (step, next) in (0..3usize).zip(11i32 + i as i32..) {
                 let lg = m.forward_prefill_seq(&[next], &mut sk, p.len() + step)?;
                 solo_logits[i] = lg;
-                next += 1;
             }
             solo_seqs.push(sk);
         }
@@ -7871,11 +9969,16 @@ mod tests {
         for i in 0..2 {
             let got = &batched_last[i * vocab..(i + 1) * vocab];
             assert!(
-                got.iter().zip(&solo_logits[i]).all(|(a, b)| a.to_bits() == b.to_bits()),
+                got.iter()
+                    .zip(&solo_logits[i])
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
                 "batched decode must match sequence {i}'s solo continuation bit for bit"
             );
         }
-        assert!(b0.has_recurrent_state(), "hybrid sequences must carry recurrent state");
+        assert!(
+            b0.has_recurrent_state(),
+            "hybrid sequences must carry recurrent state"
+        );
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }
@@ -7893,6 +9996,203 @@ mod tests {
         prefill_step_identity_and_generate(&d)?;
         std::fs::remove_dir_all(&d)?;
         Ok(())
+    }
+
+    fn tmp_glm53_model_dir(tag: &str) -> Result<PathBuf, peregrine_core::Error> {
+        let d =
+            std::env::temp_dir().join(format!("peregrine_glm53_{}_{}", std::process::id(), tag));
+        if d.exists() {
+            std::fs::remove_dir_all(&d)?;
+        }
+        crate::testkit::build_tiny_glm53_model(&d, 0x53F1A5)?;
+        Ok(d)
+    }
+
+    #[test]
+    fn glm5next_model_loads_decodes_and_is_step_consistent() -> Result<(), peregrine_core::Error> {
+        // Exercises every Glm5Next mechanism through the full stack: three KDA
+        // layers (per-channel forget gates, conv rings), one NoPE MLA layer,
+        // mHC streams at every site, the clamped SwiGLU, the sigmoid router,
+        // and the mean stream collapse — prefill vs stepwise bit-identity is
+        // the strongest single check that the stream state carries correctly.
+        let d = tmp_glm53_model_dir("stack")?;
+        prefill_step_identity_and_generate(&d)?;
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn glm5next_streamed_experts_match_resident() -> Result<(), peregrine_core::Error> {
+        // The streamed path clamps its SwiGLU exactly like the resident one
+        // (`Mlp::limit` travels through `moe_forward_concurrent`'s rebuild), so
+        // the two must stay bit-identical on a clamped-SwiGLU architecture too.
+        let d = tmp_glm53_model_dir("stream")?;
+        let mut resident = Model::load_streaming(&d, false)?;
+        let mut streamed = Model::load_streaming(&d, true)?;
+        assert!(streamed.stream_experts && !resident.stream_experts);
+        let toks = [1, 5, 9, 2, 7];
+        let lr = resident.forward_step(&toks, 0)?;
+        let ls = streamed.forward_step(&toks, 0)?;
+        assert_eq!(lr, ls, "streamed logits must equal resident logits");
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn glm5next_checkpoint_with_an_mtp_head_loads_and_drafts() -> Result<(), peregrine_core::Error>
+    {
+        // The MTP layer is GLM-dialect (model.layers.{n}.eh_proj), loads as a
+        // *DSA* layer despite sitting past the KDA/DSA schedule, and runs a
+        // conventional residual (no hc tensors). The draft head must produce
+        // in-vocab tokens from a collapsed hidden, and the model-resident
+        // speculative entry must stay output-identical to greedy (on this
+        // recurrent arch it does so by falling back — the serve engine owns
+        // the SeqKv snapshot/rollback speculation).
+        let d = tmp_glm53_model_dir("mtp")?;
+        let mut m = Model::load(&d)?;
+        assert!(m.has_mtp(), "the fixture carries a GLM-dialect MTP head");
+        assert!(
+            !m.spec_reject_is_kv_only(),
+            "KDA states need snapshot/restore on reject"
+        );
+        let toks = [1i32, 5, 9];
+        let vocab = m.cfg.vocab;
+        // The draft head itself: hidden from a prefill, then a 2-deep draft.
+        let x = m.forward_hidden(&toks, 0)?;
+        let dh = m.cfg.hidden as usize;
+        let hlast = x[(toks.len() - 1) * dh..toks.len() * dh].to_vec();
+        let draft = m.mtp_draft(3, 2, &hlast, 0.0)?;
+        assert_eq!(draft.len(), 2, "the MTP head drafts through its DSA layer");
+        assert!(
+            draft.iter().all(|&t| t >= 0 && (t as i64) < vocab),
+            "drafts in vocab: {draft:?}"
+        );
+        m.reset();
+        let mut greedy_s = Sampler::new(0.0, 0.95, 1);
+        let greedy = m.generate(&toks, 5, &mut greedy_s)?;
+        m.reset();
+        let spec = m.generate_speculative(&toks, 5, 2)?;
+        assert_eq!(greedy, spec, "speculation must be output-invisible");
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn glm5next_batched_decode_matches_per_sequence() -> Result<(), peregrine_core::Error> {
+        // Three sequences, one batched decode step — row s must match decoding
+        // sequence s alone. Exercises the batched hc-stream form and the
+        // per-owner KDA state routing.
+        let d = tmp_glm53_model_dir("batched")?;
+        let m = Model::load(&d)?;
+        let vocab = m.cfg.vocab as usize;
+        let prompts: [&[i32]; 3] = [&[1, 5, 9], &[2, 7], &[3, 8, 4, 6]];
+        let newtok = [4i32, 6, 2];
+        let mut ref_logits = vec![0f32; 3 * vocab];
+        for (s, p) in prompts.iter().enumerate() {
+            let mut sk = SeqKv::new(&m.cfg);
+            m.forward_prefill_seq(p, &mut sk, 0)?;
+            let mut one: [&mut SeqKv; 1] = [&mut sk];
+            let pos = [p.len()];
+            let lg = m.forward_step_batched(&[newtok[s]], &mut one, &pos, None)?;
+            ref_logits[s * vocab..s * vocab + vocab].copy_from_slice(&lg);
+        }
+        let mut seqs: Vec<SeqKv> = Vec::new();
+        for p in prompts.iter() {
+            let mut sk = SeqKv::new(&m.cfg);
+            m.forward_prefill_seq(p, &mut sk, 0)?;
+            seqs.push(sk);
+        }
+        let mut refs: Vec<&mut SeqKv> = seqs.iter_mut().collect();
+        let pos_of: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
+        let bat = m.forward_step_batched(&newtok, &mut refs, &pos_of, None)?;
+        for z in 0..3 * vocab {
+            assert!(
+                (ref_logits[z] - bat[z]).abs() < 1e-4,
+                "z={z} ref={} bat={}",
+                ref_logits[z],
+                bat[z]
+            );
+        }
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn glm5next_kpool_dsa_selects_a_subset_once_context_exceeds_index_topk(
+    ) -> Result<(), peregrine_core::Error> {
+        // With index_topk 4 (a one-pool budget) over 13 positions the indexer
+        // has 3 complete pools to choose 1 from, plus the always-selected
+        // 1-token tail — a strict subset, so the sparse output must differ
+        // from dense while staying finite. (At 7 positions this is exactly
+        // dense: the single complete pool plus the 3-token tail covers every
+        // key, which is the k-pool analogue of the below-topk shortcut.)
+        let d = std::env::temp_dir().join(format!("peregrine_glm53_kpool_{}", std::process::id()));
+        if d.exists() {
+            std::fs::remove_dir_all(&d)?;
+        }
+        crate::testkit::build_tiny_glm53_model_cfg(
+            &d,
+            0x53F1A5,
+            crate::testkit::tiny_glm53_indexer_cfg_json(4),
+        )?;
+        let mut m = Model::load(&d)?;
+        let toks = [1i32, 5, 9, 2, 6, 3, 8, 4, 7, 11, 13, 2, 9];
+        let mut off = SeqKv::new(&m.cfg);
+        let dense = m.forward_prefill_seq(&toks, &mut off, 0)?;
+        m.dsa = true;
+        let mut on = SeqKv::new(&m.cfg);
+        let sparse = m.forward_prefill_seq(&toks, &mut on, 0)?;
+        assert_eq!(dense.len(), sparse.len());
+        assert!(
+            sparse.iter().all(|v| v.is_finite()),
+            "sparse attention must not produce NaN"
+        );
+        assert!(
+            dense
+                .iter()
+                .zip(&sparse)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
+            "index_topk=4 over 13 positions must attend a strict subset"
+        );
+        // Decode continues on the sparse cache. `SeqKv::len` reads layer 0,
+        // which is a KDA layer holding a point state instead of KV rows — the
+        // position count lives on the DSA layer's cache.
+        let mut one: [&mut SeqKv; 1] = [&mut on];
+        m.forward_step_batched(&[7], &mut one, &[toks.len()], None)?;
+        assert_eq!(
+            on.layers[2].len(),
+            toks.len() + 1,
+            "the DSA layer's cache advanced"
+        );
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn glm5next_swiglu_clamp_actually_clamps() {
+        // A pre-activation far past the limit must saturate: build one Mlp with
+        // and one without the clamp from identical weights and drive them with
+        // a large input — outputs must differ, and the clamped intermediate is
+        // bounded by construction.
+        use crate::weight::test_support::quant_i8;
+        let (o, i) = (4usize, 4usize);
+        let w: Vec<f32> = (0..o * i).map(|z| 8.0 + z as f32).collect();
+        let mk = |limit: f32| Mlp {
+            gate: quant_i8(&w, o, i),
+            up: quant_i8(&w, o, i),
+            down: quant_i8(&w, o, i),
+            limit,
+        };
+        let x = vec![4.0f32; i];
+        let plain = mk(0.0).swiglu(&x, 1);
+        let clamped = mk(10.0).swiglu(&x, 1);
+        assert!(
+            plain
+                .iter()
+                .zip(&clamped)
+                .any(|(a, b)| a.to_bits() != b.to_bits()),
+            "a 100+-magnitude pre-activation must be visibly clamped at 10"
+        );
     }
 
     /// `accept_run_sampled` must emit the request's own distribution.
@@ -7920,8 +10220,16 @@ mod tests {
         let mut reference = Sampler::new(0.9, 1.0, 12345);
         let p_ref: Vec<f32> = reference.distribution(&target).to_vec();
         let q_ref: Vec<f32> = Sampler::new(0.9, 1.0, 1).distribution(&proposal).to_vec();
-        let tv: f64 = p_ref.iter().zip(&q_ref).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / 2.0;
-        assert!(tv > 0.3, "proposal must actually differ from target, TV = {tv:.3}");
+        let tv: f64 = p_ref
+            .iter()
+            .zip(&q_ref)
+            .map(|(a, b)| (*a as f64 - *b as f64).abs())
+            .sum::<f64>()
+            / 2.0;
+        assert!(
+            tv > 0.3,
+            "proposal must actually differ from target, TV = {tv:.3}"
+        );
 
         // `rows` repeats the target: row k judges draft k, and a bonus draw past
         // the accepted run comes from the same distribution, so the emitted
@@ -7955,7 +10263,10 @@ mod tests {
         // A rule that rejected everything would also pass the histogram check
         // (the bonus draw is p-distributed), and would be a speedup of zero.
         // With a mismatched proposal some drafts must still land.
-        assert!(accepted_total > 0, "no draft was ever accepted — speculation bought nothing");
+        assert!(
+            accepted_total > 0,
+            "no draft was ever accepted — speculation bought nothing"
+        );
     }
 
     /// A malformed round must fall back to plain sampling, not to a guess.
@@ -7970,13 +10281,19 @@ mod tests {
         // the run must stop rather than invent a distribution for it.
         let mut s = Sampler::new(1.0, 1.0, 7);
         let (k, _) = accept_run_sampled(&rows, VOCAB, &[0, 0], std::slice::from_ref(&q), &mut s);
-        assert!(k <= 1, "a draft with no recorded q must not be accepted: k = {k}");
+        assert!(
+            k <= 1,
+            "a draft with no recorded q must not be accepted: k = {k}"
+        );
 
         // An out-of-vocabulary draft id cannot index `p`/`q` — reject, never index.
         let mut s = Sampler::new(1.0, 1.0, 7);
         let (k, next) = accept_run_sampled(&rows, VOCAB, &[99], &[q], &mut s);
         assert_eq!(k, 0, "an out-of-vocab draft is not acceptable");
-        assert!((next as usize) < VOCAB, "the replacement token must be in vocabulary");
+        assert!(
+            (next as usize) < VOCAB,
+            "the replacement token must be in vocabulary"
+        );
 
         // No drafts at all is the historical single-token step.
         let mut s = Sampler::new(1.0, 1.0, 7);
@@ -7991,7 +10308,10 @@ mod tests {
         let mut m = Model::load(&dir)?;
         let logits = m.forward_step(&[1, 5, 9, 2], 0)?;
         assert_eq!(logits.len(), 4 * m.cfg.vocab as usize);
-        assert!(logits.iter().all(|v| v.is_finite()), "logits must be finite");
+        assert!(
+            logits.iter().all(|v| v.is_finite()),
+            "logits must be finite"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8006,10 +10326,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("peregrine_artifact_{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
 
-        assert!(read_optional_artifact(&dir, "plan.json").is_none(), "absent -> None");
+        assert!(
+            read_optional_artifact(&dir, "plan.json").is_none(),
+            "absent -> None"
+        );
 
         std::fs::write(dir.join("plan.json"), b"{not json")?;
-        assert!(read_optional_artifact(&dir, "plan.json").is_none(), "malformed -> None, reported");
+        assert!(
+            read_optional_artifact(&dir, "plan.json").is_none(),
+            "malformed -> None, reported"
+        );
 
         std::fs::write(dir.join("plan.json"), br#"{"version": 1}"#)?;
         let v = read_optional_artifact(&dir, "plan.json");
@@ -8039,7 +10365,11 @@ mod tests {
         let baseline = Model::load(&dir)?.forward_step(&[1, 5, 9, 2], 0)?;
         let again = Model::load(&dir)?.forward_step(&[1, 5, 9, 2], 0)?;
         for (a, b) in baseline.iter().zip(&again) {
-            assert_eq!(a.to_bits(), b.to_bits(), "off must be bit-identical run to run");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "off must be bit-identical run to run"
+            );
         }
 
         let mut m = Model::load(&dir)?;
@@ -8047,9 +10377,18 @@ mod tests {
         let absorbed = m.forward_step(&[1, 5, 9, 2], 0)?;
 
         assert_eq!(absorbed.len(), baseline.len());
-        assert!(absorbed.iter().all(|v| v.is_finite()), "absorb path must produce finite logits");
-        let differed = baseline.iter().zip(&absorbed).any(|(a, b)| a.to_bits() != b.to_bits());
-        assert!(differed, "COLI_MLA_ABSORB=1 changed nothing — the knob is not wired");
+        assert!(
+            absorbed.iter().all(|v| v.is_finite()),
+            "absorb path must produce finite logits"
+        );
+        let differed = baseline
+            .iter()
+            .zip(&absorbed)
+            .any(|(a, b)| a.to_bits() != b.to_bits());
+        assert!(
+            differed,
+            "COLI_MLA_ABSORB=1 changed nothing — the knob is not wired"
+        );
 
         // Deliberately NOT asserting a closeness bound here. `absorb_approximates_dense`
         // bounds one attention call at 10% relative; this is logits after a whole
@@ -8078,7 +10417,9 @@ mod tests {
         // Write a reversed-order schedule for every layer.
         let n_experts = 4i32; // tiny model has 4 routed experts
         let n_layers = 2usize; // tiny model has 2 layers total; first is dense
-        let order: Vec<Vec<i32>> = (0..n_layers).map(|_| (0..n_experts).rev().collect()).collect();
+        let order: Vec<Vec<i32>> = (0..n_layers)
+            .map(|_| (0..n_experts).rev().collect())
+            .collect();
         let doc = serde_json::json!({"version": 1, "n_layers": n_layers, "order": order});
         peregrine_core::write_atomic(&dir.join("schedule.json"), &serde_json::to_vec(&doc)?)?;
         // Re-load and re-generate: outputs must match exactly.
@@ -8146,13 +10487,21 @@ mod tests {
         }
         let exe = std::env::current_exe()?;
         let out = std::process::Command::new(exe)
-            .args(["--exact", "model::tests::streaming_runs_with_zero_rings", "--nocapture", "--test-threads=1"])
+            .args([
+                "--exact",
+                "model::tests::streaming_runs_with_zero_rings",
+                "--nocapture",
+                "--test-threads=1",
+            ])
             .env(MARKER, "1")
             .env("COLI_IO_ENGINE", "pread")
             .output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "child failed.\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+        assert!(
+            out.status.success(),
+            "child failed.\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        );
         // Prove it really ran ringless rather than quietly taking the ring path:
         // the boot line is the only evidence that survives into the parent, and
         // a knob whose effect no output can confirm is a knob that silently dies.
@@ -8160,6 +10509,154 @@ mod tests {
             stderr.contains("rings=0 engine=pread"),
             "expected the zero-ring boot line.\n--- stderr ---\n{stderr}"
         );
+        Ok(())
+    }
+
+    fn mmap_child(test: &str, merge: &str) -> Result<(), peregrine_core::Error> {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("COLI_") {
+                cmd.env_remove(key);
+            }
+        }
+        let out = cmd
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env("PEREGRINE_MMAP_CHILD", "1")
+            .env("COLI_IO_ENGINE", "mmap")
+            .env("COLI_DIRECT", "1")
+            .env("COLI_IO_COMPLETION", "1")
+            .env("COLI_IO_RECOVERY", "0")
+            .env("COLI_REGBUF", "1")
+            .env("COLI_EXPERT_MERGE", merge)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "merge={merge}: child failed.\n{stdout}\n{stderr}"
+        );
+        let engine = if cfg!(target_os = "linux") {
+            "mmap"
+        } else {
+            "pread"
+        };
+        assert!(
+            stderr.contains(&format!("rings=0 engine={engine} (no io_uring)")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("selected engine does not support direct reads"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("sqpoll="), "{stderr}");
+        Ok(())
+    }
+
+    #[test]
+    fn mmap_streaming_runs_with_zero_rings() -> Result<(), peregrine_core::Error> {
+        if std::env::var("PEREGRINE_MMAP_CHILD").is_err() {
+            for merge in ["0", "1"] {
+                mmap_child("model::tests::mmap_streaming_runs_with_zero_rings", merge)?;
+            }
+            return Ok(());
+        }
+        let dir = tmp_model_dir("mmap_zeroring")?;
+        let shard = dir.join("model.safetensors");
+        let bytes = std::fs::read(&shard)?;
+        let invalid = || Error::Format("invalid mmap test fixture".into());
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| invalid())?) as usize;
+        let mut header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len])?;
+        let entries = header.as_object_mut().ok_or_else(invalid)?;
+        let mut names: Vec<String> = entries.keys().cloned().collect();
+        names.sort_by_key(|name| (name.ends_with(".qs"), name.clone()));
+        let mut data = Vec::new();
+        for name in names {
+            let entry = entries.get_mut(&name).ok_or_else(invalid)?;
+            let offsets = &entry["data_offsets"];
+            let start = offsets[0].as_u64().ok_or_else(invalid)? as usize;
+            let end = offsets[1].as_u64().ok_or_else(invalid)? as usize;
+            let new_start = data.len();
+            data.extend_from_slice(&bytes[8 + header_len + start..8 + header_len + end]);
+            entry["data_offsets"] = serde_json::json!([new_start, data.len()]);
+        }
+        let header = serde_json::to_vec(&header)?;
+        let mut packed = (header.len() as u64).to_le_bytes().to_vec();
+        packed.extend_from_slice(&header);
+        packed.extend_from_slice(&data);
+        std::fs::write(&shard, packed)?;
+        let mut resident = Model::load_streaming_ecache(&dir, false, 0)?;
+        let mut streamed = Model::load_streaming_ecache(&dir, true, 0)?;
+        assert!(!crate::concurrent::engine_needs_rings());
+        assert!(!crate::concurrent::engine_supports_direct());
+        assert_eq!(
+            crate::concurrent::engine_name(),
+            if cfg!(target_os = "linux") {
+                "mmap"
+            } else {
+                "pread"
+            }
+        );
+        assert!(streamed.io_reactors.is_empty());
+        assert!(!streamed.direct);
+        assert!(streamed.ecache.is_none());
+        assert!(streamed
+            .expert_index
+            .as_ref()
+            .is_some_and(|ix| ix.mergeable() > 0));
+        let toks: Vec<i32> = (0..40).map(|k| (k * 5 + 2) % 32).collect();
+        let want = resident.forward_step(&toks, 0)?;
+        let got = streamed.forward_step(&toks, 0)?;
+        assert_eq!(
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        for (i, tok) in [3, 7, 1, 4].into_iter().enumerate() {
+            let want = resident.forward_step(&[tok], toks.len() + i)?;
+            let got = streamed.forward_step(&[tok], toks.len() + i)?;
+            assert_eq!(
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "decode {i}"
+            );
+        }
+        assert!(streamed.io_reactors.is_empty());
+        let mut cached = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
+        assert!(cached.io_reactors.is_empty());
+        assert!(cached.prefetch.is_none());
+        assert!(!cached.direct);
+        resident.reset();
+        assert_eq!(
+            resident.forward_step(&toks, 0)?,
+            cached.forward_step(&toks, 0)?
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn mmap_streaming_rejects_truncated_region() -> Result<(), peregrine_core::Error> {
+        if std::env::var("PEREGRINE_MMAP_CHILD").is_err() {
+            return mmap_child("model::tests::mmap_streaming_rejects_truncated_region", "1");
+        }
+        let dir = tmp_model_dir("mmap_truncated")?;
+        let mut streamed = Model::load_streaming_ecache(&dir, true, 0)?;
+        assert!(streamed.io_reactors.is_empty());
+        assert!(!crate::concurrent::engine_supports_direct());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("model.safetensors"))?
+            .set_len(0)?;
+        let err = streamed
+            .forward_step(&[3, 7, 1, 4], 0)
+            .err()
+            .ok_or_else(|| Error::Format("truncated mmap region unexpectedly succeeded".into()))?;
+        assert!(!err.to_string().contains("without io_uring"), "{err}");
+        if cfg!(target_os = "linux") {
+            assert!(err.to_string().contains("Invalid argument"), "{err}");
+        } else {
+            assert!(err.to_string().contains("EOF"), "{err}");
+        }
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
@@ -8195,7 +10692,10 @@ mod tests {
             "telemetry carries this forward's lane timings: {:?}",
             t.lane
         );
-        assert!(t.cache_hit_rate.is_some(), "a warm cache exists, so its hit rate is reported");
+        assert!(
+            t.cache_hit_rate.is_some(),
+            "a warm cache exists, so its hit rate is reported"
+        );
         // Routing entropy must reach the telemetry snapshot, not just the model.
         // Before this field existed, `routing_entropy_ewma()` documented itself
         // "for telemetry scrapes" and no telemetry structure carried it, so the
@@ -8225,7 +10725,10 @@ mod tests {
         let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
         // Before any forward — no samples yet.
         let before = m.last_lane_timings();
-        assert_eq!(before.io_us + before.cpu_us + before.gpu_us + before.reduce_us, 0);
+        assert_eq!(
+            before.io_us + before.cpu_us + before.gpu_us + before.reduce_us,
+            0
+        );
         m.forward_step(&[3, 7, 1, 4], 0)?;
         let after = m.last_lane_timings();
         // The reduce phase (deterministic scatter over batch-union) always runs
@@ -8241,7 +10744,10 @@ mod tests {
         // Snapshot-and-reset semantics: a second immediate read observes the
         // sample we just published (via `last_lane`), not fresh accumulator data.
         let again = m.last_lane_timings();
-        assert_eq!(again, after, "`last_lane_timings` is stable between forwards");
+        assert_eq!(
+            again, after,
+            "`last_lane_timings` is stable between forwards"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8261,7 +10767,10 @@ mod tests {
             m.save_route_stats_here()?;
         }
         // route_stats.json is present next to the checkpoint
-        assert!(dir.join("route_stats.json").exists(), "shutdown saved route_stats.json");
+        assert!(
+            dir.join("route_stats.json").exists(),
+            "shutdown saved route_stats.json"
+        );
         // reload: the persisted history is restored (best-effort — only the newest
         // frame per layer needs to be non-empty for the check to be meaningful)
         let m2 = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
@@ -8269,7 +10778,10 @@ mod tests {
             peregrine_core::Error::Format("streaming model must attach route history".into())
         })?;
         let any_frame = (0..m2.cfg.n_layers as usize).any(|l| hist.lock().latest(l).is_some());
-        assert!(any_frame, "reloaded route history must contain at least one frame");
+        assert!(
+            any_frame,
+            "reloaded route history must contain at least one frame"
+        );
         drop(m2);
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -8289,7 +10801,11 @@ mod tests {
         let lr = resident.forward_step(&toks, 0)?;
         let ls = streamed.forward_step(&toks, 0)?;
         assert_eq!(lr, ls, "streamed logits must equal resident logits");
-        assert_eq!(lr, demand.forward_step(&toks, 0)?, "demand logits must equal resident logits");
+        assert_eq!(
+            lr,
+            demand.forward_step(&toks, 0)?,
+            "demand logits must equal resident logits"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8298,23 +10814,46 @@ mod tests {
     fn ssd_layers_match_resident_on_mla_gqa_and_hybrid() -> Result<(), Error> {
         let gqa = tmp_model_dir("ssd_gqa")?;
         crate::testkit::build_tiny_qwen_model(&gqa, 21)?;
-        for dir in [tmp_indexer_model_dir("ssd_mla", 2)?, gqa, tmp_hybrid_mtp_dir("ssd_hybrid", 21)?] {
-            let mut resident = Model::load_with_layer_window(&dir, Some(ExpertMode::Resident), None, None, 0)?;
-            let mut disk = Model::load_with_layer_window(&dir, Some(ExpertMode::Resident), None, Some(true), 2)?;
-            let layer_stream = disk.layer_stream.as_ref().ok_or_else(|| Error::Format("expected SSD layers".into()))?;
+        for dir in [
+            tmp_indexer_model_dir("ssd_mla", 2)?,
+            gqa,
+            tmp_hybrid_mtp_dir("ssd_hybrid", 21)?,
+        ] {
+            let mut resident =
+                Model::load_with_layer_window(&dir, Some(ExpertMode::Resident), None, None, 0)?;
+            let mut disk = Model::load_with_layer_window(
+                &dir,
+                Some(ExpertMode::Resident),
+                None,
+                Some(true),
+                2,
+            )?;
+            let layer_stream = disk
+                .layer_stream
+                .as_ref()
+                .ok_or_else(|| Error::Format("expected SSD layers".into()))?;
             if std::env::var_os("PEREGRINE_TEST_REQUIRE_LAYER_RING").is_some() {
                 assert!(layer_stream.uses_ring());
             }
             assert!(disk.layers.is_empty());
             assert_eq!(disk.has_mtp(), resident.has_mtp());
             let prompt = [1, 5, 9, 2];
-            assert_eq!(disk.forward_step(&prompt, 0)?, resident.forward_step(&prompt, 0)?);
+            assert_eq!(
+                disk.forward_step(&prompt, 0)?,
+                resident.forward_step(&prompt, 0)?
+            );
             assert_eq!(disk.forward_step(&[7], 4)?, resident.forward_step(&[7], 4)?);
 
             let [mut r0, mut r1] = std::array::from_fn(|_| SeqKv::new(&resident.cfg));
             let [mut d0, mut d1] = std::array::from_fn(|_| SeqKv::new(&disk.cfg));
-            assert_eq!(disk.forward_prefill_seq(&prompt, &mut d0, 0)?, resident.forward_prefill_seq(&prompt, &mut r0, 0)?);
-            assert_eq!(disk.forward_prefill_seq(&prompt[..3], &mut d1, 0)?, resident.forward_prefill_seq(&prompt[..3], &mut r1, 0)?);
+            assert_eq!(
+                disk.forward_prefill_seq(&prompt, &mut d0, 0)?,
+                resident.forward_prefill_seq(&prompt, &mut r0, 0)?
+            );
+            assert_eq!(
+                disk.forward_prefill_seq(&prompt[..3], &mut d1, 0)?,
+                resident.forward_prefill_seq(&prompt[..3], &mut r1, 0)?
+            );
             assert_eq!(
                 disk.forward_step_batched(&[7, 2], &mut [&mut d0, &mut d1], &[4, 3], None)?,
                 resident.forward_step_batched(&[7, 2], &mut [&mut r0, &mut r1], &[4, 3], None)?,
@@ -8339,6 +10878,8 @@ mod tests {
                 Dtype::Bf16 => "BF16",
                 Dtype::F16 => "F16",
                 Dtype::F32 => "F32",
+                Dtype::F8E4M3 => "F8_E4M3",
+                Dtype::I64 => "I64",
                 Dtype::U8 => "U8",
             };
             let mut bytes = vec![0; tensor.nbytes as usize];
@@ -8348,11 +10889,13 @@ mod tests {
                 blob = blob.with_kblock_layout(tensor.shape[0] as usize, 1);
                 assert!(blob.layout.is_some());
             }
-            blobs.push(if peregrine_core::safetensors::layer_tensor(&tensor.name).is_some() {
-                blob.with_compression(Compression::Zstd)
-            } else {
-                blob
-            });
+            blobs.push(
+                if peregrine_core::safetensors::layer_tensor(&tensor.name).is_some() {
+                    blob.with_compression(Compression::Zstd)
+                } else {
+                    blob
+                },
+            );
         }
         drop(tensors);
         write_safetensors(&dir, &blobs)?;
@@ -8417,12 +10960,19 @@ mod tests {
         let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
         let toks = [1, 5, 9, 2, 7];
         m.forward_step(&toks, 0)?;
-        let (h1, _, d1) = m.ecache_stats().ok_or_else(|| Error::Format("no ecache".into()))?;
+        let (h1, _, d1) = m
+            .ecache_stats()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
         assert!(d1 > 0, "first pass must stream experts from disk");
         m.reset(); // clear KV so the second forward routes identically; cache persists
         m.forward_step(&toks, 0)?;
-        let (h2, _, d2) = m.ecache_stats().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(h2 > h1, "second pass must register cache hits (got {h1} → {h2})");
+        let (h2, _, d2) = m
+            .ecache_stats()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            h2 > h1,
+            "second pass must register cache hits (got {h1} → {h2})"
+        );
         assert_eq!(d2, d1, "second pass must not re-read any expert from disk");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -8457,15 +11007,30 @@ mod tests {
         m.ecache_clear(); // cold cache + zeroed counters (routing history retained)
         m.prefetch_from_history(); // stream predicted (= pass-1) experts on the background lane
         m.prefetch_barrier(); // wait for it to finish
-        let pf = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let (_, _, d_pref) = m.ecache_stats().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(pf > 0, "prefetch lane must have streamed experts (got {pf})");
-        assert_eq!(d_pref, 0, "prefetch must not count as critical-path disk reads");
+        let pf = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let (_, _, d_pref) = m
+            .ecache_stats()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            pf > 0,
+            "prefetch lane must have streamed experts (got {pf})"
+        );
+        assert_eq!(
+            d_pref, 0,
+            "prefetch must not count as critical-path disk reads"
+        );
         m.reset(); // KV reset (history cleared); the warm cache persists
         m.forward_step(&toks, 0)?; // pass 2: identical routing → served from the warm cache
-        let (h2, _, d2) = m.ecache_stats().ok_or_else(|| Error::Format("no ecache".into()))?;
+        let (h2, _, d2) = m
+            .ecache_stats()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
         assert!(h2 > 0, "pass 2 must hit the warm tier");
-        assert_eq!(d2, 0, "pass 2 must do no critical-path disk reads (prefetch pre-warmed)");
+        assert_eq!(
+            d2, 0,
+            "pass 2 must do no critical-path disk reads (prefetch pre-warmed)"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8485,22 +11050,31 @@ mod tests {
         let n_layers = m.cfg.n_layers as usize;
         m.prefetch_layer_from_history(first_sparse);
         m.prefetch_barrier();
-        let warmed =
-            m.ecache_prefetch_reads_for_layer(first_sparse).ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(warmed > 0, "look-ahead must warm the requested sparse layer (got {warmed})");
+        let warmed = m
+            .ecache_prefetch_reads_for_layer(first_sparse)
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            warmed > 0,
+            "look-ahead must warm the requested sparse layer (got {warmed})"
+        );
         // a different sparse layer was not warmed by this single-layer emission
         let other = first_sparse + 1;
         if other < n_layers {
-            let untouched =
-                m.ecache_prefetch_reads_for_layer(other).ok_or_else(|| Error::Format("no ecache".into()))?;
-            assert_eq!(untouched, 0, "one-layer look-ahead must not warm another layer");
+            let untouched = m
+                .ecache_prefetch_reads_for_layer(other)
+                .ok_or_else(|| Error::Format("no ecache".into()))?;
+            assert_eq!(
+                untouched, 0,
+                "one-layer look-ahead must not warm another layer"
+            );
         }
         // a dense layer (below first_dense) is always a no-op
         if first_sparse > 0 {
             m.prefetch_layer_from_history(first_sparse - 1);
             m.prefetch_barrier();
-            let dense =
-                m.ecache_prefetch_reads_for_layer(first_sparse - 1).ok_or_else(|| Error::Format("no ecache".into()))?;
+            let dense = m
+                .ecache_prefetch_reads_for_layer(first_sparse - 1)
+                .ok_or_else(|| Error::Format("no ecache".into()))?;
             assert_eq!(dense, 0, "dense-layer look-ahead is a no-op");
         }
         std::fs::remove_dir_all(&dir)?;
@@ -8521,11 +11095,23 @@ mod tests {
         let first_sparse = m.cfg.first_dense as usize;
         m.prefetch_layer_from_history(first_sparse);
         m.prefetch_barrier();
-        let hints = m.ecache_fadvise_hints().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let streamed = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let (_, _, disk) = m.ecache_stats().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(hints > 0, "hint tier must issue fadvise hints (got {hints})");
-        assert_eq!(streamed, 0, "warm_paths=0 must stream nothing into the cache");
+        let hints = m
+            .ecache_fadvise_hints()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let streamed = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let (_, _, disk) = m
+            .ecache_stats()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            hints > 0,
+            "hint tier must issue fadvise hints (got {hints})"
+        );
+        assert_eq!(
+            streamed, 0,
+            "warm_paths=0 must stream nothing into the cache"
+        );
         assert_eq!(disk, 0, "hints are off the critical path");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -8536,34 +11122,53 @@ mod tests {
         // An item emitted during step s targets the layer executing at s + 1, so at
         // slack=1 it is fresh through that layer and dead the step after.
         assert!(!warm_item_is_stale(10, 10, 1), "same-step service is fresh");
-        assert!(!warm_item_is_stale(11, 10, 1), "the target layer's own step is fresh");
-        assert!(warm_item_is_stale(12, 10, 1), "one step past the target layer is stale");
+        assert!(
+            !warm_item_is_stale(11, 10, 1),
+            "the target layer's own step is fresh"
+        );
+        assert!(
+            warm_item_is_stale(12, 10, 1),
+            "one step past the target layer is stale"
+        );
         // The two sentinel values disarm the gate from either side: a MAX stamp
         // (deliberate bulk warms) and a MAX slack (gate off) are never stale.
-        assert!(!warm_item_is_stale(u64::MAX, u64::MAX, 0), "bulk warms never go stale");
-        assert!(!warm_item_is_stale(u64::MAX, 0, u64::MAX), "gate off admits any age");
+        assert!(
+            !warm_item_is_stale(u64::MAX, u64::MAX, 0),
+            "bulk warms never go stale"
+        );
+        assert!(
+            !warm_item_is_stale(u64::MAX, 0, u64::MAX),
+            "gate off admits any age"
+        );
         // Default flipped ON 2026-08-16 (confirmed +6.9% at B=16); the escape
         // hatch restores the historical lane. Both sides via the pure resolver,
         // no env mutation.
         assert_eq!(
-            SweepClock::from_env_values(None, None).slack.load(std::sync::atomic::Ordering::Relaxed),
+            SweepClock::from_env_values(None, None)
+                .slack
+                .load(std::sync::atomic::Ordering::Relaxed),
             1,
             "unset means the gate is on at slack 1"
         );
         assert_eq!(
-            SweepClock::from_env_values(Some("0"), None).slack.load(std::sync::atomic::Ordering::Relaxed),
+            SweepClock::from_env_values(Some("0"), None)
+                .slack
+                .load(std::sync::atomic::Ordering::Relaxed),
             u64::MAX,
             "=0 must restore the historical service-everything lane"
         );
         assert_eq!(
-            SweepClock::from_env_values(None, Some("3")).slack.load(std::sync::atomic::Ordering::Relaxed),
+            SweepClock::from_env_values(None, Some("3"))
+                .slack
+                .load(std::sync::atomic::Ordering::Relaxed),
             3,
             "slack stays independently tunable"
         );
     }
 
     #[test]
-    fn a_stale_warm_batch_is_dropped_before_it_costs_a_disk_read() -> Result<(), peregrine_core::Error> {
+    fn a_stale_warm_batch_is_dropped_before_it_costs_a_disk_read(
+    ) -> Result<(), peregrine_core::Error> {
         let dir = tmp_model_dir("stale_drop")?;
         let m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
         // Arm the gate and age the clock *before* anything is enqueued, so the
@@ -8572,28 +11177,68 @@ mod tests {
         m.sweep.slack.store(1, std::sync::atomic::Ordering::Relaxed);
         m.sweep.step.store(10, std::sync::atomic::Ordering::Relaxed);
         let first_sparse = m.cfg.first_dense as usize;
-        let pool = m.prefetch.as_ref().ok_or_else(|| Error::Format("no prefetch pool".into()))?;
+        let pool = m
+            .prefetch
+            .as_ref()
+            .ok_or_else(|| Error::Format("no prefetch pool".into()))?;
         // Stamped at step 0, ten steps ago: the layer window this item was emitted
         // for is long gone, which is exactly the 98.6%-wasted shape of the
         // 2026-08-13 B=16 run.
-        let item = crate::concurrent::prefetch_item(m.expert_index.as_ref(), &m.st, &m.cfg, first_sparse, 0)?;
-        if pool.lane(0).tx.send(PrefetchMsg::Warm(vec![item], 0)).is_err() {
+        let item = crate::concurrent::prefetch_item(
+            m.expert_index.as_ref(),
+            &m.st,
+            &m.cfg,
+            first_sparse,
+            0,
+        )?;
+        if pool
+            .lane(0)
+            .tx
+            .send(PrefetchMsg::Warm(vec![item], 0))
+            .is_err()
+        {
             return Err(Error::Format("prefetch lane is down".into()));
         }
         m.prefetch_barrier();
-        let streamed = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let dropped = m.ecache_prefetch_stale_dropped().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert_eq!(streamed, 0, "a stale item must be dropped before the read, not after");
-        assert_eq!(dropped, 1, "the drop must be counted, or the [prefetch] line can't show the win");
+        let streamed = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let dropped = m
+            .ecache_prefetch_stale_dropped()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert_eq!(
+            streamed, 0,
+            "a stale item must be dropped before the read, not after"
+        );
+        assert_eq!(
+            dropped, 1,
+            "the drop must be counted, or the [prefetch] line can't show the win"
+        );
         // The same item stamped at the current step is inside its window and
         // streams normally — the gate kills lateness, not speculation.
-        let item = crate::concurrent::prefetch_item(m.expert_index.as_ref(), &m.st, &m.cfg, first_sparse, 0)?;
-        if pool.lane(0).tx.send(PrefetchMsg::Warm(vec![item], 10)).is_err() {
+        let item = crate::concurrent::prefetch_item(
+            m.expert_index.as_ref(),
+            &m.st,
+            &m.cfg,
+            first_sparse,
+            0,
+        )?;
+        if pool
+            .lane(0)
+            .tx
+            .send(PrefetchMsg::Warm(vec![item], 10))
+            .is_err()
+        {
             return Err(Error::Format("prefetch lane is down".into()));
         }
         m.prefetch_barrier();
-        let streamed = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert_eq!(streamed, 1, "a fresh item must stream exactly as before the gate existed");
+        let streamed = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert_eq!(
+            streamed, 1,
+            "a fresh item must stream exactly as before the gate existed"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8606,18 +11251,43 @@ mod tests {
         // explicitly rather than via env, which would race parallel tests.
         let dir = tmp_model_dir("stale_gate_off")?;
         let m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
-        m.sweep.slack.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-        m.sweep.step.store(1_000_000, std::sync::atomic::Ordering::Relaxed);
+        m.sweep
+            .slack
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        m.sweep
+            .step
+            .store(1_000_000, std::sync::atomic::Ordering::Relaxed);
         let first_sparse = m.cfg.first_dense as usize;
-        let pool = m.prefetch.as_ref().ok_or_else(|| Error::Format("no prefetch pool".into()))?;
-        let item = crate::concurrent::prefetch_item(m.expert_index.as_ref(), &m.st, &m.cfg, first_sparse, 0)?;
-        if pool.lane(0).tx.send(PrefetchMsg::Warm(vec![item], 0)).is_err() {
+        let pool = m
+            .prefetch
+            .as_ref()
+            .ok_or_else(|| Error::Format("no prefetch pool".into()))?;
+        let item = crate::concurrent::prefetch_item(
+            m.expert_index.as_ref(),
+            &m.st,
+            &m.cfg,
+            first_sparse,
+            0,
+        )?;
+        if pool
+            .lane(0)
+            .tx
+            .send(PrefetchMsg::Warm(vec![item], 0))
+            .is_err()
+        {
             return Err(Error::Format("prefetch lane is down".into()));
         }
         m.prefetch_barrier();
-        let streamed = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let dropped = m.ecache_prefetch_stale_dropped().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert_eq!(streamed, 1, "gate off: even a million-step-old warm still streams");
+        let streamed = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let dropped = m
+            .ecache_prefetch_stale_dropped()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert_eq!(
+            streamed, 1,
+            "gate off: even a million-step-old warm still streams"
+        );
         assert_eq!(dropped, 0, "gate off must count nothing");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -8636,10 +11306,17 @@ mod tests {
         let first_sparse = m.cfg.first_dense as usize;
         m.prefetch_layer_from_history(first_sparse);
         m.prefetch_barrier();
-        let hints = m.ecache_fadvise_hints().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let streamed = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
+        let hints = m
+            .ecache_fadvise_hints()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let streamed = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
         assert_eq!(hints, 0, "warm-all policy issues no hints");
-        assert!(streamed > 0, "warm tier must stream experts (got {streamed})");
+        assert!(
+            streamed > 0,
+            "warm tier must stream experts (got {streamed})"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8651,8 +11328,16 @@ mod tests {
     fn llc_trend_holds_while_seeding_and_inside_the_dead_band() {
         // No trend yet — the first observation records and must not steer, or the
         // counter's whole accumulated history reads as a one-forward spike.
-        assert_eq!(llc_trend(0.0, 1_000_000.0), 0, "seeding observation must not steer");
-        assert_eq!(llc_trend(-1.0, 1_000_000.0), 0, "a negative EWMA is not a trend either");
+        assert_eq!(
+            llc_trend(0.0, 1_000_000.0),
+            0,
+            "seeding observation must not steer"
+        );
+        assert_eq!(
+            llc_trend(-1.0, 1_000_000.0),
+            0,
+            "a negative EWMA is not a trend either"
+        );
         // Inside ±10% is noise on a thread-following counter, not signal.
         assert_eq!(llc_trend(1000.0, 1000.0), 0);
         assert_eq!(llc_trend(1000.0, 1099.0), 0, "just inside the upper band");
@@ -8690,11 +11375,20 @@ mod tests {
         m.reset(); // KV reset; the prefetched slabs persist in the cache
         m.forward_step(&toks, 0)?; // identical routing → hits the prefetched slabs
         m.prefetch_barrier();
-        let (used, _wasted) =
-            m.ecache_prefetch_effectiveness().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(used > 0, "prefetched experts must be used, so the tuner observes activity (got {used})");
-        let dist = m.prefetch_distance().ok_or_else(|| Error::Format("no tuner".into()))?;
-        assert!((1..=6).contains(&dist), "distance {dist} must stay within [1, d_max]");
+        let (used, _wasted) = m
+            .ecache_prefetch_effectiveness()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            used > 0,
+            "prefetched experts must be used, so the tuner observes activity (got {used})"
+        );
+        let dist = m
+            .prefetch_distance()
+            .ok_or_else(|| Error::Format("no tuner".into()))?;
+        assert!(
+            (1..=6).contains(&dist),
+            "distance {dist} must stay within [1, d_max]"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8717,9 +11411,16 @@ mod tests {
         let protected = (0..n_experts)
             .filter(|&e| m.ecache_priority(first_sparse, e).unwrap_or(0) > 0)
             .count();
-        assert!(protected > 0, "at least one predicted, resident expert must be protected");
+        assert!(
+            protected > 0,
+            "at least one predicted, resident expert must be protected"
+        );
         // a non-resident key always reports priority 0 (never protected).
-        assert_eq!(m.ecache_priority(first_sparse, n_experts + 100), Some(0), "non-resident key is unprotected");
+        assert_eq!(
+            m.ecache_priority(first_sparse, n_experts + 100),
+            Some(0),
+            "non-resident key is unprotected"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8743,14 +11444,25 @@ mod tests {
             m.forward_step_batched(&[4, 7], &mut refs, &[3, 3], Some(&hists))?;
         }
         let first_sparse = m.cfg.first_dense as usize;
-        assert!(h0.lock().frames(first_sparse).count() > 0, "seq 0 recorded its own routing");
-        assert!(h1.lock().frames(first_sparse).count() > 0, "seq 1 recorded its own routing");
+        assert!(
+            h0.lock().frames(first_sparse).count() > 0,
+            "seq 0 recorded its own routing"
+        );
+        assert!(
+            h1.lock().frames(first_sparse).count() > 0,
+            "seq 1 recorded its own routing"
+        );
         // Per-sequence prefetch into a cold cache streams that stream's predicted experts.
         m.ecache_clear();
         m.enqueue_seq_prefetch(&h0, 0);
         m.prefetch_barrier();
-        let pf = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(pf > 0, "per-sequence prefetch must warm the stream's experts (got {pf})");
+        let pf = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            pf > 0,
+            "per-sequence prefetch must warm the stream's experts (got {pf})"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8776,10 +11488,16 @@ mod tests {
         }
         // reload: the predictor must now be the automaton, and output unchanged
         let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
-        assert!(m.predictor_is_automaton(), "reload must auto-attach the matching automaton");
+        assert!(
+            m.predictor_is_automaton(),
+            "reload must auto-attach the matching automaton"
+        );
         let mut s = Sampler::new(0.0, 0.9, 1);
         let got = m.generate(&[3, 7, 1, 4], 6, &mut s)?;
-        assert_eq!(got, want, "automaton predictor must not change output (prefetch only)");
+        assert_eq!(
+            got, want,
+            "automaton predictor must not change output (prefetch only)"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8800,17 +11518,29 @@ mod tests {
         m.ecache_clear();
         m.prefetch_from_history(); // real speculative reads → each re-read + compared
         m.prefetch_barrier();
-        let pf = m.ecache_prefetch_reads().ok_or_else(|| Error::Format("no ecache".into()))?;
-        let mm = m.ecache_verify_mismatch().ok_or_else(|| Error::Format("no ecache".into()))?;
-        assert!(pf > 0, "verify path must run on real prefetch reads (got {pf})");
+        let pf = m
+            .ecache_prefetch_reads()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        let mm = m
+            .ecache_verify_mismatch()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
+        assert!(
+            pf > 0,
+            "verify path must run on real prefetch reads (got {pf})"
+        );
         assert_eq!(mm, 0, "deterministic reads → zero verify mismatches");
         // reset() then a matching forward makes the prefetched slabs count as used.
         m.reset();
         m.forward_step(&toks, 0)?;
         m.prefetch_barrier();
-        let (used, _) = m.ecache_prefetch_effectiveness().ok_or_else(|| Error::Format("no ecache".into()))?;
+        let (used, _) = m
+            .ecache_prefetch_effectiveness()
+            .ok_or_else(|| Error::Format("no ecache".into()))?;
         assert!(used > 0, "accuracy counters must populate (used={used})");
-        assert!(m.prefetch_accuracy().unwrap_or(-1.0) >= 0.0, "accuracy is well-defined");
+        assert!(
+            m.prefetch_accuracy().unwrap_or(-1.0) >= 0.0,
+            "accuracy is well-defined"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8818,9 +11548,15 @@ mod tests {
     #[test]
     fn flip_rate_measures_disagreement_and_refuses_to_guess() {
         // Identical runs: the answer a lossless change must produce.
-        assert_eq!(Model::prediction_flip_rate(&[1, 2, 3, 4], &[1, 2, 3, 4]), Some(0.0));
+        assert_eq!(
+            Model::prediction_flip_rate(&[1, 2, 3, 4], &[1, 2, 3, 4]),
+            Some(0.0)
+        );
         // One position in four moved.
-        assert_eq!(Model::prediction_flip_rate(&[1, 2, 3, 4], &[1, 2, 9, 4]), Some(0.25));
+        assert_eq!(
+            Model::prediction_flip_rate(&[1, 2, 3, 4], &[1, 2, 9, 4]),
+            Some(0.25)
+        );
         assert_eq!(Model::prediction_flip_rate(&[1], &[2]), Some(1.0));
         // No data is not the same as no change — both must be `None` rather than
         // a tempting 0.0 that would silently pass a gate.
@@ -8837,7 +11573,224 @@ mod tests {
         let toks: Vec<i32> = (0..12).map(|k| (k * 5 + 1) % 32).collect();
         let a = m.teacher_forcing(&toks)?;
         let b = m.teacher_forcing(&toks)?;
-        assert_eq!(Model::prediction_flip_rate(&a, &b), Some(0.0), "a model must agree with itself");
+        assert_eq!(
+            Model::prediction_flip_rate(&a, &b),
+            Some(0.0),
+            "a model must agree with itself"
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nonfinite_head_scale_fails_forward() -> Result<(), Error> {
+        let dir = tmp_model_dir("nonfinite_head")?;
+        let mut m = Model::load(&dir)?;
+        let (vocab, d) = (m.cfg.vocab as usize, m.cfg.hidden as usize);
+        let mut scales = vec![1.0; vocab];
+        scales[7] = f32::NAN;
+        m.lm_head = QtWeight::new(
+            crate::weight::QuantFmt::Int8,
+            vocab,
+            d,
+            vec![1u8; vocab * d],
+            scales,
+        );
+        let result = m.forward_step(&[3, 7], 0);
+        std::fs::remove_dir_all(&dir)?;
+        let error = result
+            .err()
+            .ok_or_else(|| Error::Format("corrupt head returned logits".into()))?
+            .to_string();
+        assert!(error.contains("forward_step"), "{error}");
+        assert!(
+            error.contains("nonfinite final inference logits at row 0, column 7"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nonfinite_final_norm_input_fails_forward() -> Result<(), Error> {
+        let dir = tmp_model_dir("nonfinite_norm")?;
+        let mut m = Model::load(&dir)?;
+        m.final_norm[7] = f32::NAN;
+        let result = m.forward_step(&[3, 7], 0);
+        std::fs::remove_dir_all(&dir)?;
+        let error = result
+            .err()
+            .ok_or_else(|| Error::Format("NaN head input returned logits".into()))?
+            .to_string();
+        assert!(error.contains("forward_step"), "{error}");
+        assert!(
+            error.contains("nonfinite lm_head input at row 0, column 7"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nonfinite_projection_is_rejected_on_every_output_path() -> Result<(), Error> {
+        let dir = tmp_model_dir("nonfinite_paths")?;
+        let mut m = Model::load(&dir)?;
+        let (vocab, d) = (m.cfg.vocab as usize, m.cfg.hidden as usize);
+        let hidden = m.forward_hidden(&[3], 0)?;
+        for corrupt_input in [false, true] {
+            m.final_norm
+                .fill(if corrupt_input { f32::NAN } else { 1.0 });
+            if let Some(mtp) = m.mtp.as_mut() {
+                mtp.mtp_norm
+                    .fill(if corrupt_input { f32::NAN } else { 1.0 });
+            }
+            m.lm_head = QtWeight::new(
+                crate::weight::QuantFmt::Int8,
+                vocab,
+                d,
+                vec![1u8; vocab * d],
+                vec![if corrupt_input { 1.0 } else { f32::NAN }; vocab],
+            );
+            let mut seq = SeqKv::new(&m.cfg);
+            let prefill = m.forward_prefill_seq(&[3, 7], &mut seq, 0);
+            let mut a = SeqKv::new(&m.cfg);
+            let mut b = SeqKv::new(&m.cfg);
+            let batched = m.forward_step_batched(&[3, 7], &mut [&mut a, &mut b], &[0, 0], None);
+            let mut seq = SeqKv::new(&m.cfg);
+            let rows =
+                m.forward_rows_batched_hidden(&[3, 7], &[0, 0], &mut [&mut seq], &[0, 1], None);
+            let mut seq = SeqKv::new(&m.cfg);
+            let tree = m.forward_tree_rows(
+                &[3, 7],
+                &[0, 0],
+                &mut [&mut seq],
+                &[0, 1],
+                crate::tree::TreeRows {
+                    rope_pos: &[0, 1],
+                    sel: &[Some(vec![0]), Some(vec![0, 1])],
+                },
+            );
+            let mut seq = SeqKv::new(&m.cfg);
+            let verify = m.verify_drafts_batched(&[3], &[vec![7]], &mut [&mut seq], &[0]);
+            let recursive = m.forward_hidden_recursive(&mut hidden.clone(), 1, 0);
+            let seq = SeqKv::new(&m.cfg);
+            let recursive_seq = m.forward_hidden_recursive_seq(&seq, &mut hidden.clone(), 1, 0);
+            let draft = m.mtp_draft(3, 1, &hidden, 0.9);
+            let draft_sampled =
+                m.mtp_draft_sampled(3, 1, &hidden, 0.9, &mut Sampler::new(0.8, 0.9, 42));
+            let draft_batch = m.mtp_draft_batched(&[3, 7], &[&hidden, &hidden], &[1, 1], 0.9);
+            let teacher = m.teacher_forcing(&[3, 7]);
+            let greedy = m.generate(&[3, 7], 2, &mut Sampler::new(0.0, 0.9, 42));
+            let sampled = m.generate(&[3, 7], 2, &mut Sampler::new(0.8, 0.9, 42));
+            let speculative = m.generate_speculative(&[3, 7], 2, 1);
+            for (context, result) in [
+                ("forward_prefill_seq", prefill.map(|_| ())),
+                ("forward_rows_tree_inner", batched.map(|_| ())),
+                ("forward_rows_tree_inner", rows.map(|_| ())),
+                ("forward_rows_tree_inner", tree.map(|_| ())),
+                ("forward_rows_tree_inner", verify.map(|_| ())),
+                ("forward_hidden_recursive", recursive.map(|_| ())),
+                ("forward_hidden_recursive", recursive_seq.map(|_| ())),
+                ("mtp_draft", draft.map(|_| ())),
+                ("mtp_draft", draft_sampled.map(|_| ())),
+                ("mtp_draft_batched", draft_batch.map(|_| ())),
+                ("forward_step", teacher.map(|_| ())),
+                ("generate prefill", greedy.map(|_| ())),
+                ("generate prefill", sampled.map(|_| ())),
+                ("generate_speculative prefill", speculative.map(|_| ())),
+            ] {
+                let error = result
+                    .err()
+                    .ok_or_else(|| Error::Format(format!("{context} accepted nonfinite values")))?
+                    .to_string();
+                assert!(error.contains(context), "{error}");
+                let stage = if corrupt_input {
+                    "lm_head input"
+                } else {
+                    "final inference logits"
+                };
+                assert!(
+                    error.contains(&format!("nonfinite {stage} at row 0, column 0")),
+                    "{error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn projection_rejects_nonfinite_values_in_later_rows() -> Result<(), Error> {
+        let head = QtWeight::new(
+            crate::weight::QuantFmt::Int8,
+            2,
+            16,
+            vec![1u8; 32],
+            vec![1.0; 2],
+        );
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x = vec![1.0; 32];
+            x[23] = value;
+            let error = project_logits(&head, &x, 2, "later row")
+                .err()
+                .ok_or_else(|| Error::Format("accepted nonfinite input".into()))?
+                .to_string();
+            assert!(
+                error.contains("nonfinite lm_head input at row 1, column 7"),
+                "{error}"
+            );
+        }
+        for scale in [f32::MAX, -f32::MAX, f32::INFINITY, f32::NEG_INFINITY] {
+            let head = QtWeight::new(
+                crate::weight::QuantFmt::Int8,
+                2,
+                16,
+                vec![1u8; 32],
+                vec![1.0, scale],
+            );
+            let error = project_logits(&head, &[1.0; 32], 2, "overflow")
+                .err()
+                .ok_or_else(|| Error::Format("accepted nonfinite output".into()))?
+                .to_string();
+            assert!(
+                error.contains("nonfinite final inference logits at row 0, column 1"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checked_projection_preserves_finite_forward_bits() -> Result<(), Error> {
+        let dir = tmp_model_dir("finite_projection")?;
+        let mut m = Model::load(&dir)?;
+        let tokens = [3, 7, 1];
+        let (vocab, d) = (m.cfg.vocab as usize, m.cfg.hidden as usize);
+        let hidden = m.forward_hidden(&tokens, 0)?;
+        let xf = rmsnorm_rows(&hidden, &m.final_norm, tokens.len(), d, m.cfg.eps);
+        let expected = m.lm_head.apply_vec(&xf, tokens.len());
+        let bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        m.reset();
+        let ordinary = m.forward_step(&tokens, 0)?;
+        let mut seq = SeqKv::new(&m.cfg);
+        let external = m.forward_prefill_seq(&tokens, &mut seq, 0)?;
+        let mut seq = SeqKv::new(&m.cfg);
+        let batched =
+            m.forward_rows_batched(&tokens, &[0, 0, 0], &mut [&mut seq], &[0, 1, 2], None)?;
+        for logits in [ordinary, external, batched] {
+            assert_eq!(logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), bits);
+        }
+        let predictions: Vec<i32> = expected
+            .chunks_exact(vocab)
+            .map(|row| argmax(row) as i32)
+            .collect();
+        assert_eq!(m.teacher_forcing(&tokens)?, predictions);
+        for temp in [0.0, 0.8] {
+            let mut reference = Sampler::new(temp, 0.9, 42);
+            let want = reference.pick(&expected[2 * vocab..], -1) as i32;
+            assert_eq!(
+                m.generate(&tokens, 1, &mut Sampler::new(temp, 0.9, 42))?,
+                vec![want]
+            );
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8889,11 +11842,18 @@ mod tests {
         // already 82% of that configuration's ceiling of 3).
         for g in [1usize, 2, 3, 4, 5, 6, 8] {
             let spec = m.generate_speculative(&prompt, 8, g)?;
-            assert_eq!(spec, base, "speculative output must equal greedy at draft depth {g}");
+            assert_eq!(
+                spec, base,
+                "speculative output must equal greedy at draft depth {g}"
+            );
         }
         // Depth 0 means "no drafting" and must degrade to the plain path rather
         // than erroring or spinning: `g_draft == 0` is an explicit early return.
-        assert_eq!(m.generate_speculative(&prompt, 8, 0)?, base, "draft depth 0 is the plain path");
+        assert_eq!(
+            m.generate_speculative(&prompt, 8, 0)?,
+            base,
+            "draft depth 0 is the plain path"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -8917,9 +11877,15 @@ mod tests {
     #[test]
     fn cap_ecache_budget_leaves_ram_headroom() {
         // plenty of RAM → the requested budget is unchanged
-        assert_eq!(cap_ecache_budget(4 << 30, 32 << 30, 2 << 30, 1 << 30), 4 << 30);
+        assert_eq!(
+            cap_ecache_budget(4 << 30, 32 << 30, 2 << 30, 1 << 30),
+            4 << 30
+        );
         // tight RAM → capped to (available - transient reserve - safety)
-        assert_eq!(cap_ecache_budget(10 << 30, 12 << 30, 2 << 30, 1 << 30), 9 << 30);
+        assert_eq!(
+            cap_ecache_budget(10 << 30, 12 << 30, 2 << 30, 1 << 30),
+            9 << 30
+        );
         // no headroom left → 0 disables the cache rather than risking OOM
         assert_eq!(cap_ecache_budget(4 << 30, 2 << 30, 2 << 30, 1 << 30), 0);
     }
@@ -8940,7 +11906,11 @@ mod tests {
         }
         let region = 19 << 20; // ~19 MB, one GLM-5.2 expert slab
         let roomy = 512u64 << 30; // plenty, so the back-off never fires
-        assert_eq!(io_rings_for(5, roomy, region), 5, "five devices want five rings");
+        assert_eq!(
+            io_rings_for(5, roomy, region),
+            5,
+            "five devices want five rings"
+        );
         assert_eq!(io_rings_for(6, roomy, region), 6);
         assert_eq!(
             io_rings_for(1, roomy, region),
@@ -8952,7 +11922,11 @@ mod tests {
             DEFAULT_IO_RINGS,
             "fewer devices than the floor must not REDUCE the ring count"
         );
-        assert_eq!(io_rings_for(64, roomy, region), 16, "capped like io_rings()");
+        assert_eq!(
+            io_rings_for(64, roomy, region),
+            16,
+            "capped like io_rings()"
+        );
     }
 
     /// The back-off is what makes this safe to enable by default. This box has
@@ -8989,12 +11963,18 @@ mod tests {
         let w = default_workers();
         let a = stream_transient_reserve(DEFAULT_IO_RINGS, w, 4 * region);
         let b = stream_transient_reserve(DEFAULT_IO_RINGS + 1, w, 4 * region);
-        assert!(b > a, "an extra ring must cost extra reserve, else the projection is blind to it");
+        assert!(
+            b > a,
+            "an extra ring must cost extra reserve, else the projection is blind to it"
+        );
     }
 
     #[test]
     fn stream_transient_reserve_scales_with_lanes() {
-        assert_eq!(stream_transient_reserve(4, 8, 1000), (4 * experts_per_batch() + 8) * 1000);
+        assert_eq!(
+            stream_transient_reserve(4, 8, 1000),
+            (4 * experts_per_batch() + 8) * 1000
+        );
         assert_eq!(stream_transient_reserve(0, 0, 1000), 0); // no lanes → no reserve
     }
 
@@ -9006,7 +11986,11 @@ mod tests {
             self_cgroup_v2_rel(dump),
             Some("/user.slice/user-1000.slice/run-abc.scope")
         );
-        assert_eq!(self_cgroup_v2_rel("12:pids:/x\n"), None, "no v2 line, no walk");
+        assert_eq!(
+            self_cgroup_v2_rel("12:pids:/x\n"),
+            None,
+            "no v2 line, no walk"
+        );
     }
 
     #[test]
@@ -9024,27 +12008,62 @@ mod tests {
             ]
         );
         // Root-relative spelling degenerates to the root probe alone.
-        assert_eq!(cgroup_walk_dirs("/"), vec![std::path::PathBuf::from("/sys/fs/cgroup")]);
+        assert_eq!(
+            cgroup_walk_dirs("/"),
+            vec![std::path::PathBuf::from("/sys/fs/cgroup")]
+        );
     }
 
     #[test]
     fn ecache_spec_parses_numbers_auto_and_rejects_garbage() {
         const GIB: usize = 1 << 30;
         // The historical numeric spelling is untouched, fractions included.
-        assert_eq!(parse_ecache_spec("8", None), Some(EcacheSpec::Fixed(8 * GIB)));
-        assert_eq!(parse_ecache_spec("0.5", None), Some(EcacheSpec::Fixed(GIB / 2)));
+        assert_eq!(
+            parse_ecache_spec("8", None),
+            Some(EcacheSpec::Fixed(8 * GIB))
+        );
+        assert_eq!(
+            parse_ecache_spec("0.5", None),
+            Some(EcacheSpec::Fixed(GIB / 2))
+        );
         assert_eq!(parse_ecache_spec("0", None), Some(EcacheSpec::Fixed(0)));
-        assert_eq!(parse_ecache_spec("-2", None), Some(EcacheSpec::Fixed(0)), "negative clamps to disabled");
+        assert_eq!(
+            parse_ecache_spec("-2", None),
+            Some(EcacheSpec::Fixed(0)),
+            "negative clamps to disabled"
+        );
         // `auto` takes ds4's 0.80 unless COLI_ECACHE_AUTO_FRAC narrows it.
-        assert_eq!(parse_ecache_spec("auto", None), Some(EcacheSpec::AutoFrac(0.80)));
-        assert_eq!(parse_ecache_spec(" AUTO ", None), Some(EcacheSpec::AutoFrac(0.80)), "case/space insensitive");
-        assert_eq!(parse_ecache_spec("auto", Some("0.5")), Some(EcacheSpec::AutoFrac(0.5)));
+        assert_eq!(
+            parse_ecache_spec("auto", None),
+            Some(EcacheSpec::AutoFrac(0.80))
+        );
+        assert_eq!(
+            parse_ecache_spec(" AUTO ", None),
+            Some(EcacheSpec::AutoFrac(0.80)),
+            "case/space insensitive"
+        );
+        assert_eq!(
+            parse_ecache_spec("auto", Some("0.5")),
+            Some(EcacheSpec::AutoFrac(0.5))
+        );
         // The fraction clamps to 0.95 — 1.0 would hand the cache every free
         // byte — and nonsense fractions fall back to the default rather than 0.
-        assert_eq!(parse_ecache_spec("auto", Some("1.4")), Some(EcacheSpec::AutoFrac(0.95)));
-        assert_eq!(parse_ecache_spec("auto", Some("0")), Some(EcacheSpec::AutoFrac(0.80)));
-        assert_eq!(parse_ecache_spec("auto", Some("nan")), Some(EcacheSpec::AutoFrac(0.80)));
-        assert_eq!(parse_ecache_spec("auto", Some("gibberish")), Some(EcacheSpec::AutoFrac(0.80)));
+        assert_eq!(
+            parse_ecache_spec("auto", Some("1.4")),
+            Some(EcacheSpec::AutoFrac(0.95))
+        );
+        assert_eq!(
+            parse_ecache_spec("auto", Some("0")),
+            Some(EcacheSpec::AutoFrac(0.80))
+        );
+        assert_eq!(
+            parse_ecache_spec("auto", Some("nan")),
+            Some(EcacheSpec::AutoFrac(0.80))
+        );
+        assert_eq!(
+            parse_ecache_spec("auto", Some("gibberish")),
+            Some(EcacheSpec::AutoFrac(0.80))
+        );
         // Garbage spellings surface as None so the caller can disable-with-advisory.
         assert_eq!(parse_ecache_spec("lots", None), None);
         assert_eq!(parse_ecache_spec("", None), None);
@@ -9056,7 +12075,9 @@ mod tests {
         // (d >= 256); use d=512 so the parallel path engages, and assert it stays
         // bit-identical to a plain serial loop (rows are independent).
         let (s_n, d) = (17usize, 512usize);
-        let x: Vec<f32> = (0..s_n * d).map(|k| ((k * 7 + 3) as f32 * 0.01).sin()).collect();
+        let x: Vec<f32> = (0..s_n * d)
+            .map(|k| ((k * 7 + 3) as f32 * 0.01).sin())
+            .collect();
         let w: Vec<f32> = (0..d).map(|j| 0.5 + j as f32 * 0.01).collect();
         let eps = 1e-5;
         let par = rmsnorm_rows(&x, &w, s_n, d, eps);
@@ -9066,8 +12087,64 @@ mod tests {
             rmsnorm(&mut serial[s * d..s * d + d], &src, &w, eps);
         }
         assert!(
-            par.iter().zip(&serial).all(|(a, b)| a.to_bits() == b.to_bits()),
+            par.iter()
+                .zip(&serial)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "rmsnorm_rows must be bit-identical parallel vs serial"
+        );
+    }
+
+    #[test]
+    fn hc_stream_expand_collapse_match_serial() {
+        // hc=4, d=512: both pool paths engage. The oracles are independent
+        // hand-written serial loops; the arbiter is exact bits plus the shared
+        // hash (one u64 for logs/anchors).
+        let (s_n, d, hc) = (17usize, 512usize, 4usize);
+        let x: Vec<f32> = (0..s_n * d)
+            .map(|k| ((k * 7 + 3) as f32 * 0.01).sin())
+            .collect();
+        let par_e = expand_hc_streams(&x, s_n, d, hc);
+        let mut serial_e = vec![0f32; s_n * hc * d];
+        for s in 0..s_n {
+            for h in 0..hc {
+                serial_e[s * hc * d + h * d..s * hc * d + (h + 1) * d]
+                    .copy_from_slice(&x[s * d..(s + 1) * d]);
+            }
+        }
+        assert!(
+            par_e
+                .iter()
+                .zip(&serial_e)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "expand_hc_streams must be bit-identical parallel vs serial"
+        );
+        let par_c = collapse_hc_streams(&par_e, s_n, d, hc);
+        let inv = 1.0 / hc as f32;
+        let mut serial_c = vec![0f32; s_n * d];
+        for s in 0..s_n {
+            for h in 0..hc {
+                for (o, &v) in serial_c[s * d..(s + 1) * d]
+                    .iter_mut()
+                    .zip(&serial_e[s * hc * d + h * d..s * hc * d + (h + 1) * d])
+                {
+                    *o += v;
+                }
+            }
+            for o in &mut serial_c[s * d..(s + 1) * d] {
+                *o *= inv;
+            }
+        }
+        assert!(
+            par_c
+                .iter()
+                .zip(&serial_c)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "collapse_hc_streams must be bit-identical parallel vs serial"
+        );
+        assert_eq!(
+            crate::testkit::hash_f32_bits(&par_c),
+            crate::testkit::hash_f32_bits(&serial_c),
+            "shared hash must agree on identical tensors"
         );
     }
 
@@ -9082,7 +12159,10 @@ mod tests {
         let internal = m.forward_step(&toks, 0)?;
         let mut seq = SeqKv::new(&m.cfg);
         let external = m.forward_prefill_seq(&toks, &mut seq, 0)?;
-        assert_eq!(internal, external, "external-KV prefill must equal internal forward_step");
+        assert_eq!(
+            internal, external,
+            "external-KV prefill must equal internal forward_step"
+        );
         assert_eq!(seq.len(), toks.len());
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -9108,8 +12188,18 @@ mod tests {
 
             let again = restored.export_prefix(restored.len());
             for (a, b) in ex.layers.iter().zip(&again.layers) {
-                assert!(a.lc.iter().zip(&b.lc).all(|(x, y)| x.to_bits() == y.to_bits()), "lc drifted ({dt:?})");
-                assert!(a.rc.iter().zip(&b.rc).all(|(x, y)| x.to_bits() == y.to_bits()), "rc drifted ({dt:?})");
+                assert!(
+                    a.lc.iter()
+                        .zip(&b.lc)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "lc drifted ({dt:?})"
+                );
+                assert!(
+                    a.rc.iter()
+                        .zip(&b.rc)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "rc drifted ({dt:?})"
+                );
                 assert_eq!(a.lc.len(), b.lc.len());
                 assert_eq!(a.rc.len(), b.rc.len());
             }
@@ -9121,7 +12211,10 @@ mod tests {
             let mut one: [&mut SeqKv; 1] = [&mut b];
             let from_restored = m.forward_rows_batched(&[7], &[0], &mut one, &[pos], None)?;
             assert!(
-                from_live.iter().zip(&from_restored).all(|(x, y)| x.to_bits() == y.to_bits()),
+                from_live
+                    .iter()
+                    .zip(&from_restored)
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
                 "a forward from the restored cache must be bit-identical ({dt:?})"
             );
         }
@@ -9130,14 +12223,18 @@ mod tests {
     }
 
     #[test]
-    fn calib_capture_accumulates_moe_inputs_and_writes_the_sidecar() -> Result<(), peregrine_core::Error> {
+    fn calib_capture_accumulates_moe_inputs_and_writes_the_sidecar(
+    ) -> Result<(), peregrine_core::Error> {
         // The ideas-#7 capture hook end to end at model level: teacher-force a
         // corpus with capture enabled, and the sidecar must hold mean-|x|
         // vectors exactly where experts live — dense layer 0 empty, layers 1–2
         // populated at hidden width, the MTP row empty (capture never drafts).
         let dir = tmp_model_dir("calibcap")?;
         let mut m = Model::load(&dir)?;
-        assert!(m.write_calib_sidecar()?.is_none(), "no capture enabled → nothing to write");
+        assert!(
+            m.write_calib_sidecar()?.is_none(),
+            "no capture enabled → nothing to write"
+        );
 
         let out = dir.join("calib_channels.json");
         m.enable_calib_capture(out.clone());
@@ -9156,15 +12253,27 @@ mod tests {
         assert_eq!(v["positions"], toks.len());
         let layers = v["layers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         assert_eq!(layers.len(), 4, "3 layers + the MTP row");
-        assert!(layers[0].as_array().is_some_and(Vec::is_empty), "dense layer 0 has no MoE input");
-        assert!(layers[3].as_array().is_some_and(Vec::is_empty), "the MTP row never accumulates");
+        assert!(
+            layers[0].as_array().is_some_and(Vec::is_empty),
+            "dense layer 0 has no MoE input"
+        );
+        assert!(
+            layers[3].as_array().is_some_and(Vec::is_empty),
+            "the MTP row never accumulates"
+        );
         for l in [1, 2] {
             let row = layers[l].as_array().map(Vec::as_slice).unwrap_or(&[]);
             assert_eq!(row.len(), 16, "layer {l} at hidden width");
             let vals: Vec<f64> = row.iter().filter_map(|x| x.as_f64()).collect();
             assert_eq!(vals.len(), 16);
-            assert!(vals.iter().all(|x| x.is_finite() && *x >= 0.0), "means are |x| averages");
-            assert!(vals.iter().any(|x| *x > 0.0), "a real forward leaves nonzero magnitude");
+            assert!(
+                vals.iter().all(|x| x.is_finite() && *x >= 0.0),
+                "means are |x| averages"
+            );
+            assert!(
+                vals.iter().any(|x| *x > 0.0),
+                "a real forward leaves nonzero magnitude"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -9181,11 +12290,17 @@ mod tests {
         if let Some(l0) = ex.layers.first_mut() {
             l0.lc.pop();
         }
-        assert!(SeqKv::import(&m.cfg, KvDtype::F32, &ex).is_err(), "a short lc stream must be refused");
+        assert!(
+            SeqKv::import(&m.cfg, KvDtype::F32, &ex).is_err(),
+            "a short lc stream must be refused"
+        );
         // Wrong layer count → refused.
         let mut ex = live.export_prefix(live.len());
         ex.layers.pop();
-        assert!(SeqKv::import(&m.cfg, KvDtype::F32, &ex).is_err(), "a missing layer must be refused");
+        assert!(
+            SeqKv::import(&m.cfg, KvDtype::F32, &ex).is_err(),
+            "a missing layer must be refused"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -9199,7 +12314,8 @@ mod tests {
     /// A tiny Qwen3.5-hybrid fixture carrying an MTP head — the recurrent arch
     /// that speculation needs a state rollback for.
     fn tmp_hybrid_mtp_dir(tag: &str, seed: u64) -> Result<PathBuf, peregrine_core::Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_hybmtp_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_hybmtp_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -9235,12 +12351,18 @@ mod tests {
         m.dsa = true;
         let mut on = SeqKv::new(&m.cfg);
         let b = m.forward_prefill_seq(&toks, &mut on, 0)?;
-        assert!(a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()), "no indexer: DSA must be inert");
+        assert!(
+            a.iter().zip(&b).all(|(p, q)| p.to_bits() == q.to_bits()),
+            "no indexer: DSA must be inert"
+        );
         std::fs::remove_dir_all(&dir)?;
 
         let dir = tmp_indexer_model_dir("below", 64)?;
         let mut m = Model::load(&dir)?;
-        assert!(m.layers.iter().any(|l| l.indexer.is_some()), "the fixture must carry indexer tensors");
+        assert!(
+            m.layers.iter().any(|l| l.indexer.is_some()),
+            "the fixture must carry indexer tensors"
+        );
         let mut off = SeqKv::new(&m.cfg);
         let a = m.forward_prefill_seq(&toks, &mut off, 0)?;
         m.dsa = true;
@@ -9252,7 +12374,11 @@ mod tests {
         );
         // …and the key cache is built anyway, because a later selection needs
         // keys for every earlier position.
-        assert_eq!(on.index_len(), toks.len(), "indexer keys must be cached from position 0");
+        assert_eq!(
+            on.index_len(),
+            toks.len(),
+            "indexer keys must be cached from position 0"
+        );
         assert_eq!(off.index_len(), 0, "…but only when DSA is on");
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -9273,9 +12399,15 @@ mod tests {
         let mut on = SeqKv::new(&m.cfg);
         let sparse = m.forward_prefill_seq(&toks, &mut on, 0)?;
         assert_eq!(dense.len(), sparse.len());
-        assert!(sparse.iter().all(|v| v.is_finite()), "sparse attention must not produce NaN");
         assert!(
-            dense.iter().zip(&sparse).any(|(p, q)| p.to_bits() != q.to_bits()),
+            sparse.iter().all(|v| v.is_finite()),
+            "sparse attention must not produce NaN"
+        );
+        assert!(
+            dense
+                .iter()
+                .zip(&sparse)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
             "index_topk=2 over 6 positions must attend a strict subset"
         );
         // Decode continues on the sparse cache, and both streams stay aligned.
@@ -9287,7 +12419,8 @@ mod tests {
     }
 
     #[test]
-    fn drafting_feeds_the_mtp_pin_table_and_pins_what_it_routed() -> Result<(), peregrine_core::Error> {
+    fn drafting_feeds_the_mtp_pin_table_and_pins_what_it_routed(
+    ) -> Result<(), peregrine_core::Error> {
         // The pin set is only as good as the counter under it, and that counter
         // is fed from the shared MoE bump site — the same place `heat` is bumped.
         // Two properties have to hold there, and neither is visible from the
@@ -9303,7 +12436,9 @@ mod tests {
         let m = Model::load_streaming_ecache(&dir, true, 1 << 20)?;
         let Some(pins) = m.mtp_pins.as_ref() else {
             std::fs::remove_dir_all(&dir)?;
-            return Err(peregrine_core::Error::Format("tiny model has no MTP head".into()));
+            return Err(peregrine_core::Error::Format(
+                "tiny model has no MTP head".into(),
+            ));
         };
         let layer = m.cfg.n_layers as usize;
         assert_eq!(pins.layer(), layer, "the pin table describes the MTP layer");
@@ -9317,7 +12452,8 @@ mod tests {
         let owner = vec![0usize; prompt.len()];
         let pos: Vec<usize> = (0..prompt.len()).collect();
         let mut refs: Vec<&mut SeqKv> = vec![&mut seq];
-        let (_lg, hidden) = m.forward_rows_batched_hidden(&prompt, &owner, &mut refs, &pos, None)?;
+        let (_lg, hidden) =
+            m.forward_rows_batched_hidden(&prompt, &owner, &mut refs, &pos, None)?;
         assert_eq!(
             pins.snapshot().iter().sum::<u32>(),
             0,
@@ -9332,37 +12468,56 @@ mod tests {
         let counts = pins.snapshot();
         assert_eq!(counts.len(), m.cfg.n_experts as usize);
         let routed: Vec<usize> = (0..counts.len()).filter(|&e| counts[e] > 0).collect();
-        assert!(!routed.is_empty(), "drafting must accumulate MTP routing frequency");
+        assert!(
+            !routed.is_empty(),
+            "drafting must accumulate MTP routing frequency"
+        );
 
         // The plan off those counts is confined to the experts that were routed
         // — the property that makes a cold pin set empty rather than arbitrary.
         let mut plan = crate::mtp::plan_pins(&counts, usize::MAX, |_| 1);
         plan.sort_unstable();
-        assert_eq!(plan, routed, "the plan is exactly the experts drafting routed");
-        assert!(crate::mtp::plan_pins(&counts, 0, |_| 1).is_empty(), "a zero budget spends nothing");
+        assert_eq!(
+            plan, routed,
+            "the plan is exactly the experts drafting routed"
+        );
+        assert!(
+            crate::mtp::plan_pins(&counts, 0, |_| 1).is_empty(),
+            "a zero budget spends nothing"
+        );
 
         // And the application turns that plan into protection the evictor reads.
         m.apply_mtp_pins_with(1 << 20);
         let Some(cache) = m.ecache.as_ref() else {
             std::fs::remove_dir_all(&dir)?;
-            return Err(peregrine_core::Error::Format("forced ecache budget produced no cache".into()));
+            return Err(peregrine_core::Error::Format(
+                "forced ecache budget produced no cache".into(),
+            ));
         };
         {
             let c = cache.lock();
             for &e in &routed {
                 let key = (layer as u32, e as u32);
-                assert!(c.contains(key), "layer {layer} expert {e} streamed, so it is resident");
+                assert!(
+                    c.contains(key),
+                    "layer {layer} expert {e} streamed, so it is resident"
+                );
                 assert_eq!(c.priority(key), peregrine_io::PIN_PRIORITY, "and pinned");
             }
             // Main-stack experts are untouched by the pin pass.
-            assert_eq!(c.priority((1, 0)), 0, "pinning must not reach another layer");
+            assert_eq!(
+                c.priority((1, 0)),
+                0,
+                "pinning must not reach another layer"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn batched_drafting_proposes_exactly_what_per_sequence_drafting_does() -> Result<(), peregrine_core::Error> {
+    fn batched_drafting_proposes_exactly_what_per_sequence_drafting_does(
+    ) -> Result<(), peregrine_core::Error> {
         // The payoff is bytes, not tokens: `B` sequences drafting step `g`
         // together share one routed-expert union where the per-sequence loop
         // streamed `B` disjoint ones. That is only a saving if the drafts come
@@ -9397,7 +12552,10 @@ mod tests {
                 .collect::<Result<_, _>>()?;
             let views: Vec<&[f32]> = hids.iter().map(|h| h.as_slice()).collect();
             let got = m.mtp_draft_batched(&nexts, &views, &[4, 4, 4], floor)?;
-            assert_eq!(got, want, "floor {floor}: batched drafting proposed a different chain");
+            assert_eq!(
+                got, want,
+                "floor {floor}: batched drafting proposed a different chain"
+            );
         }
 
         // A sequence with no hidden drafts nothing and must not disturb the
@@ -9406,18 +12564,36 @@ mod tests {
         let empty: Vec<f32> = Vec::new();
         let mixed: Vec<&[f32]> = vec![hids[0].as_slice(), &empty, hids[2].as_slice()];
         let got = m.mtp_draft_batched(&nexts, &mixed, &[4, 4, 4], 0.0)?;
-        assert!(got[1].is_empty(), "a sequence with no hidden must draft nothing");
-        assert_eq!(got[0], m.mtp_draft(nexts[0], 4, &hids[0], 0.0)?, "row 0 moved when a neighbour dropped out");
-        assert_eq!(got[2], m.mtp_draft(nexts[2], 4, &hids[2], 0.0)?, "row 2 moved when a neighbour dropped out");
+        assert!(
+            got[1].is_empty(),
+            "a sequence with no hidden must draft nothing"
+        );
+        assert_eq!(
+            got[0],
+            m.mtp_draft(nexts[0], 4, &hids[0], 0.0)?,
+            "row 0 moved when a neighbour dropped out"
+        );
+        assert_eq!(
+            got[2],
+            m.mtp_draft(nexts[2], 4, &hids[2], 0.0)?,
+            "row 2 moved when a neighbour dropped out"
+        );
 
         // Ragged depths: each row must stop at its own, and stopping early must
         // not shorten or lengthen anyone else's chain.
         let views: Vec<&[f32]> = hids.iter().map(|h| h.as_slice()).collect();
         let ragged = m.mtp_draft_batched(&nexts, &views, &[1, 3, 4], 0.0)?;
-        assert_eq!(ragged.iter().map(Vec::len).collect::<Vec<_>>(), vec![1, 3, 4], "each row keeps its own depth");
+        assert_eq!(
+            ragged.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![1, 3, 4],
+            "each row keeps its own depth"
+        );
         for (i, want_g) in [1usize, 3, 4].into_iter().enumerate() {
             let alone = m.mtp_draft(nexts[i], want_g, &hids[i], 0.0)?;
-            assert_eq!(ragged[i], alone, "row {i} at depth {want_g} differs from drafting it alone");
+            assert_eq!(
+                ragged[i], alone,
+                "row {i} at depth {want_g} differs from drafting it alone"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -9451,11 +12627,25 @@ mod tests {
         let (rope, sel) = (chain.rope_positions(n), tree_sel(chain.key_sets(n)));
         let got = {
             let mut refs: Vec<&mut SeqKv> = vec![&mut b];
-            m.forward_tree_rows(&block, &owner, &mut refs, &pos, crate::tree::TreeRows { rope_pos: &rope, sel: &sel })?.0
+            m.forward_tree_rows(
+                &block,
+                &owner,
+                &mut refs,
+                &pos,
+                crate::tree::TreeRows {
+                    rope_pos: &rope,
+                    sel: &sel,
+                },
+            )?
+            .0
         };
         assert_eq!(want.len(), got.len());
         for (k, (p, q)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {k}: a one-branch tree is not the chain");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {k}: a one-branch tree is not the chain"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -9490,18 +12680,44 @@ mod tests {
         let mut tseq = SeqKv::new(&m.cfg);
         m.forward_prefill_seq(&prompt, &mut tseq, 0)?;
         let (rope, sel) = (tree.rope_positions(n), tree_sel(tree.key_sets(n)));
-        assert_eq!(rope, vec![n, n + 1, n + 1], "siblings must share a logical position");
+        assert_eq!(
+            rope,
+            vec![n, n + 1, n + 1],
+            "siblings must share a logical position"
+        );
         let got = {
             let mut refs: Vec<&mut SeqKv> = vec![&mut tseq];
-            m.forward_tree_rows(tree.tokens(), &[0, 0, 0], &mut refs, &[n, n + 1, n + 2], crate::tree::TreeRows { rope_pos: &rope, sel: &sel })?.0
+            m.forward_tree_rows(
+                tree.tokens(),
+                &[0, 0, 0],
+                &mut refs,
+                &[n, n + 1, n + 2],
+                crate::tree::TreeRows {
+                    rope_pos: &rope,
+                    sel: &sel,
+                },
+            )?
+            .0
         };
 
         // Row 0 is A in both; row 2 is C in the tree and row 1 in the reference.
         for (k, (p, q)) in want[..vocab].iter().zip(&got[..vocab]).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "root logit {k} moved when a second branch joined");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "root logit {k} moved when a second branch joined"
+            );
         }
-        for (k, (p, q)) in want[vocab..2 * vocab].iter().zip(&got[2 * vocab..3 * vocab]).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {k}: branch C saw its sibling B");
+        for (k, (p, q)) in want[vocab..2 * vocab]
+            .iter()
+            .zip(&got[2 * vocab..3 * vocab])
+            .enumerate()
+        {
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {k}: branch C saw its sibling B"
+            );
         }
 
         // And the masking is doing real work: without it — B and C as an
@@ -9511,7 +12727,13 @@ mod tests {
         m.forward_prefill_seq(&prompt, &mut linear, 0)?;
         let unmasked = {
             let mut refs: Vec<&mut SeqKv> = vec![&mut linear];
-            m.forward_rows_batched(tree.tokens(), &[0, 0, 0], &mut refs, &[n, n + 1, n + 2], None)?
+            m.forward_rows_batched(
+                tree.tokens(),
+                &[0, 0, 0],
+                &mut refs,
+                &[n, n + 1, n + 2],
+                None,
+            )?
         };
         assert!(
             want[vocab..2 * vocab]
@@ -9525,7 +12747,8 @@ mod tests {
     }
 
     #[test]
-    fn committing_a_tree_path_leaves_the_cache_a_plain_chain() -> Result<(), peregrine_core::Error> {
+    fn committing_a_tree_path_leaves_the_cache_a_plain_chain() -> Result<(), peregrine_core::Error>
+    {
         // The claim `LayerKv::retain_tail` rests on, end to end: a path accepted
         // out of a tree can be *gathered* into place rather than recomputed,
         // because each row was roped at its tree **depth**, which is exactly the
@@ -9566,7 +12789,10 @@ mod tests {
                 &[0, 0, 0],
                 &mut r,
                 &[n, n + 1, n + 2],
-                crate::tree::TreeRows { rope_pos: &rope, sel: &sel },
+                crate::tree::TreeRows {
+                    rope_pos: &rope,
+                    sel: &sel,
+                },
             )?;
         }
         // Accept the path root → C: nodes 0 and 2, i.e. slots n and n+2. The
@@ -9579,7 +12805,11 @@ mod tests {
         };
         assert_eq!(want.len(), got.len());
         for (k, (p, q)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {k}: a committed tree path is not a plain chain");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {k}: a committed tree path is not a plain chain"
+            );
         }
 
         // The rejected sibling must be gone, not merely unreachable: keeping it
@@ -9593,7 +12823,10 @@ mod tests {
                 &[0, 0, 0],
                 &mut r,
                 &[n, n + 1, n + 2],
-                crate::tree::TreeRows { rope_pos: &rope, sel: &sel },
+                crate::tree::TreeRows {
+                    rope_pos: &rope,
+                    sel: &sel,
+                },
             )?;
         }
         bad.truncate(n + 2); // the suffix rewind a chain would use: keeps A and *B*
@@ -9602,7 +12835,9 @@ mod tests {
             m.forward_rows_batched(&[after], &[0], &mut r, &[n + 2], None)?
         };
         assert!(
-            want.iter().zip(&wrong).any(|(p, q)| p.to_bits() != q.to_bits()),
+            want.iter()
+                .zip(&wrong)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
             "if a plain truncate matched too, this test would pass with the gather never running"
         );
         std::fs::remove_dir_all(&dir)?;
@@ -9620,16 +12855,29 @@ mod tests {
         m.forward_prefill_seq(&[1i32, 5, 9, 2, 6], &mut seq, 0)?;
         let shared = seq.clone_prefix(3); // freezes rows 0..3 as a shared prefix
         let mut viewer = shared;
-        assert!(viewer.retain_tail(1, &[1, 2]).is_err(), "must refuse to compact inside a shared prefix");
-        assert!(seq.retain_tail(3, &[4, 3]).is_err(), "descending keep is a bug, not a sort request");
-        assert!(seq.retain_tail(3, &[3, 99]).is_err(), "a keep past the cache length is a bug");
-        assert!(seq.retain_tail(99, &[]).is_err(), "a `from` past the cache length is a bug");
+        assert!(
+            viewer.retain_tail(1, &[1, 2]).is_err(),
+            "must refuse to compact inside a shared prefix"
+        );
+        assert!(
+            seq.retain_tail(3, &[4, 3]).is_err(),
+            "descending keep is a bug, not a sort request"
+        );
+        assert!(
+            seq.retain_tail(3, &[3, 99]).is_err(),
+            "a keep past the cache length is a bug"
+        );
+        assert!(
+            seq.retain_tail(99, &[]).is_err(),
+            "a `from` past the cache length is a bug"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn a_tree_is_refused_on_an_architecture_that_cannot_branch() -> Result<(), peregrine_core::Error> {
+    fn a_tree_is_refused_on_an_architecture_that_cannot_branch() -> Result<(), peregrine_core::Error>
+    {
         // A hybrid's recurrent layers would linearize the siblings and a GQA
         // batched row takes no key set, so both would answer plausibly and
         // wrongly. Refusing is the only safe reading.
@@ -9640,8 +12888,20 @@ mod tests {
         let tree = crate::tree::CandidateTree::new(vec![6i32, 3, 7], vec![0, 0, 0])?;
         let (rope, sel) = (tree.rope_positions(2), tree_sel(tree.key_sets(2)));
         let mut refs: Vec<&mut SeqKv> = vec![&mut seq];
-        let e = m.forward_tree_rows(tree.tokens(), &[0, 0, 0], &mut refs, &[2, 3, 4], crate::tree::TreeRows { rope_pos: &rope, sel: &sel });
-        assert!(e.is_err(), "a hybrid must refuse a token tree rather than silently linearize it");
+        let e = m.forward_tree_rows(
+            tree.tokens(),
+            &[0, 0, 0],
+            &mut refs,
+            &[2, 3, 4],
+            crate::tree::TreeRows {
+                rope_pos: &rope,
+                sel: &sel,
+            },
+        );
+        assert!(
+            e.is_err(),
+            "a hybrid must refuse a token tree rather than silently linearize it"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -9668,7 +12928,12 @@ mod tests {
         let n = prompt.len();
 
         // Advance one sequence by `toks` at `pos..`, discarding the logits.
-        fn step(m: &Model, seq: &mut SeqKv, toks: &[i32], pos: usize) -> Result<Vec<f32>, peregrine_core::Error> {
+        fn step(
+            m: &Model,
+            seq: &mut SeqKv,
+            toks: &[i32],
+            pos: usize,
+        ) -> Result<Vec<f32>, peregrine_core::Error> {
             let owner = vec![0usize; toks.len()];
             let at: Vec<usize> = (pos..pos + toks.len()).collect();
             let mut refs: Vec<&mut SeqKv> = vec![seq];
@@ -9691,16 +12956,20 @@ mod tests {
         s_seq.gdn_restore(&snap)?; // state half of the rewind — before the KV half
         s_seq.truncate(n);
         step(&m, &mut s_seq, &[fed], n)?; // re-advance over what was committed
-        // The KV half is checked by the next call rather than by `len()`:
-        // `SeqKv::len()` reads layer 0, which on this hybrid is a *linear*
-        // layer holding no rows at all, so it reads 0 whatever the cache does.
-        // What does catch a misaligned rewind is `LayerKv::append`, which
-        // refuses a position that is not the cache's current length — so a
-        // successful step at `n + 1` is the assertion.
+                                          // The KV half is checked by the next call rather than by `len()`:
+                                          // `SeqKv::len()` reads layer 0, which on this hybrid is a *linear*
+                                          // layer holding no rows at all, so it reads 0 whatever the cache does.
+                                          // What does catch a misaligned rewind is `LayerKv::append`, which
+                                          // refuses a position that is not the cache's current length — so a
+                                          // successful step at `n + 1` is the assertion.
         let got = step(&m, &mut s_seq, &[next], n + 1)?;
         assert_eq!(got.len(), want.len());
         for (k, (p, q)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {k} differs: a rejected draft reached the recurrent state");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {k} differs: a rejected draft reached the recurrent state"
+            );
         }
 
         // BROKEN: the KV half alone, which is what `truncate` gives you.
@@ -9718,7 +12987,8 @@ mod tests {
     }
 
     #[test]
-    fn a_partially_accepted_draft_re_advances_exactly_the_committed_rows() -> Result<(), peregrine_core::Error> {
+    fn a_partially_accepted_draft_re_advances_exactly_the_committed_rows(
+    ) -> Result<(), peregrine_core::Error> {
         // `a_rejected_draft_leaves_no_recurrent_trace` covers k = 0, where the
         // rollback rewinds everything the drafts touched. The other half of the
         // protocol is k > 0: the state must come back to the snapshot and then
@@ -9734,7 +13004,12 @@ mod tests {
         let fed = 6i32;
         let n = prompt.len();
 
-        fn step(m: &Model, seq: &mut SeqKv, toks: &[i32], pos: usize) -> Result<Vec<f32>, peregrine_core::Error> {
+        fn step(
+            m: &Model,
+            seq: &mut SeqKv,
+            toks: &[i32],
+            pos: usize,
+        ) -> Result<Vec<f32>, peregrine_core::Error> {
             let owner = vec![0usize; toks.len()];
             let at: Vec<usize> = (pos..pos + toks.len()).collect();
             let mut refs: Vec<&mut SeqKv> = vec![seq];
@@ -9760,14 +13035,21 @@ mod tests {
         })?;
         let rows = step(&m, &mut s_seq, &[fed, c1, wrong], n)?;
         let (k, _next) = accept_run(&rows, vocab, &[c1, wrong]);
-        assert_eq!(k, 1, "the fixture must accept exactly the first draft for this test to mean anything");
+        assert_eq!(
+            k, 1,
+            "the fixture must accept exactly the first draft for this test to mean anything"
+        );
 
         s_seq.gdn_restore(&snap)?;
         s_seq.truncate(n);
         step(&m, &mut s_seq, &[fed, c1], n)?; // re-advance the 1 + k committed rows
         let got = step(&m, &mut s_seq, &[c2], n + 2)?;
         for (j, (p, q)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {j} differs after a partially accepted draft");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {j} differs after a partially accepted draft"
+            );
         }
 
         // And re-advancing the *wrong* number of rows must not silently agree —
@@ -9783,7 +13065,9 @@ mod tests {
         step(&m, &mut b_seq, &[fed], n)?; // one row short: the accepted draft dropped
         let short = step(&m, &mut b_seq, &[c2], n + 1)?;
         assert!(
-            want.iter().zip(&short).any(|(p, q)| p.to_bits() != q.to_bits()),
+            want.iter()
+                .zip(&short)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
             "replaying too few rows must change the next token's context"
         );
         std::fs::remove_dir_all(&d)?;
@@ -9791,7 +13075,8 @@ mod tests {
     }
 
     #[test]
-    fn a_hybrid_checkpoint_with_an_mtp_head_loads_and_drafts() -> Result<(), peregrine_core::Error> {
+    fn a_hybrid_checkpoint_with_an_mtp_head_loads_and_drafts() -> Result<(), peregrine_core::Error>
+    {
         // The fixture half of recurrent speculation: a hybrid container that
         // actually carries the Qwen-dialect head, loaded by the production
         // path. Without this every engine test below would silently measure
@@ -9799,7 +13084,10 @@ mod tests {
         let d = tmp_hybrid_mtp_dir("load", 0x11B)?;
         let m = Model::load(&d)?;
         assert!(m.has_mtp(), "the fixture must carry an MTP head");
-        assert!(!m.spec_reject_is_kv_only(), "a hybrid rejects by state rollback, not truncation");
+        assert!(
+            !m.spec_reject_is_kv_only(),
+            "a hybrid rejects by state rollback, not truncation"
+        );
         // And it drafts: `mtp_draft` needs a pre-final-norm hidden, which one
         // prefill produces.
         let toks = [1i32, 5, 9];
@@ -9811,14 +13099,24 @@ mod tests {
         let dh = m.cfg.hidden as usize;
         let hlast = &hidden[(toks.len() - 1) * dh..toks.len() * dh];
         let drafted = m.mtp_draft(9, 3, hlast, 0.0)?;
-        assert_eq!(drafted.len(), 3, "no confidence floor, so the head drafts its full depth");
-        assert!(drafted.iter().all(|&t| t >= 0 && (t as usize) < m.cfg.vocab as usize), "drafts must be real ids");
+        assert_eq!(
+            drafted.len(),
+            3,
+            "no confidence floor, so the head drafts its full depth"
+        );
+        assert!(
+            drafted
+                .iter()
+                .all(|&t| t >= 0 && (t as usize) < m.cfg.vocab as usize),
+            "drafts must be real ids"
+        );
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }
 
     #[test]
-    fn batched_dsa_rows_get_what_each_sequence_would_get_alone() -> Result<(), peregrine_core::Error> {
+    fn batched_dsa_rows_get_what_each_sequence_would_get_alone() -> Result<(), peregrine_core::Error>
+    {
         // The batched row path grew a DSA arm, and with it a per-owner memo of
         // materialized indexer keys. That memo is exactly where a cross-sequence
         // bug would live: score sequence B's query against sequence A's keys and
@@ -9851,7 +13149,10 @@ mod tests {
         let want_a = rows_alone(&m, &pa)?;
         let want_b = rows_alone(&m, &pb)?;
         assert!(
-            dense_a.iter().zip(&want_a).any(|(p, q)| p.to_bits() != q.to_bits()),
+            dense_a
+                .iter()
+                .zip(&want_a)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
             "index_topk=2 over {n} positions must attend a strict subset in the batched core too"
         );
 
@@ -9859,25 +13160,40 @@ mod tests {
         let mut fa = SeqKv::new(&m.cfg);
         let mut fb = SeqKv::new(&m.cfg);
         let tokens: Vec<i32> = pa.iter().chain(pb.iter()).copied().collect();
-        let owner: Vec<usize> = std::iter::repeat_n(0, n).chain(std::iter::repeat_n(1, n)).collect();
+        let owner: Vec<usize> = std::iter::repeat_n(0, n)
+            .chain(std::iter::repeat_n(1, n))
+            .collect();
         let pos_of: Vec<usize> = (0..n).chain(0..n).collect();
         let mut refs: Vec<&mut SeqKv> = vec![&mut fa, &mut fb];
         let got = m.forward_rows_batched(&tokens, &owner, &mut refs, &pos_of, None)?;
 
         assert_eq!(got.len(), 2 * n * vocab);
         for (k, (p, q)) in want_a.iter().zip(&got[..n * vocab]).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "sequence A logit {k} moved when batched beside another DSA sequence");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "sequence A logit {k} moved when batched beside another DSA sequence"
+            );
         }
         for (k, (p, q)) in want_b.iter().zip(&got[n * vocab..]).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "sequence B logit {k} moved when batched beside another DSA sequence");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "sequence B logit {k} moved when batched beside another DSA sequence"
+            );
         }
-        assert_eq!((fa.index_len(), fb.index_len()), (n, n), "each cache kept only its own indexer keys");
+        assert_eq!(
+            (fa.index_len(), fb.index_len()),
+            (n, n),
+            "each cache kept only its own indexer keys"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn indexer_keys_ride_the_kv_cache_through_sharing_and_rewind() -> Result<(), peregrine_core::Error> {
+    fn indexer_keys_ride_the_kv_cache_through_sharing_and_rewind(
+    ) -> Result<(), peregrine_core::Error> {
         // The indexer key cache is a third stream in `LayerKv` precisely so it
         // inherits the two lifecycle properties the latents already have. If it
         // did not, a shared prefix would serve keys for the wrong positions and
@@ -9892,10 +13208,18 @@ mod tests {
         assert_eq!(seq.index_len(), toks.len());
 
         let entry = seq.clone_prefix(4);
-        assert_eq!(entry.index_len(), 4, "a shared prefix carries its indexer keys");
+        assert_eq!(
+            entry.index_len(),
+            4,
+            "a shared prefix carries its indexer keys"
+        );
         assert_eq!(entry.len(), 4);
         let seeded = entry.clone_prefix(4);
-        assert_eq!(seeded.index_len(), 4, "…and a refcounted view of it still sees them");
+        assert_eq!(
+            seeded.index_len(),
+            4,
+            "…and a refcounted view of it still sees them"
+        );
 
         // Seeding from the shared prefix and prefilling the rest must be
         // bit-identical to a cold run of the whole prompt — under DSA too,
@@ -9907,24 +13231,37 @@ mod tests {
         let mut cold = SeqKv::new(&m.cfg);
         let cold_logits = m.forward_prefill_seq(&toks, &mut cold, 0)?;
         assert_eq!(warm.len(), toks.len());
-        assert_eq!(warm.index_len(), toks.len(), "the tail's keys append after the shared ones");
+        assert_eq!(
+            warm.index_len(),
+            toks.len(),
+            "the tail's keys append after the shared ones"
+        );
         let vocab = m.cfg.vocab as usize;
         let tail = &cold_logits[4 * vocab..];
         assert_eq!(warm_logits.len(), tail.len());
         for (k, (p, q)) in warm_logits.iter().zip(tail).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {k}: seeding from a shared prefix moved a bit");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {k}: seeding from a shared prefix moved a bit"
+            );
         }
 
         // A rewind takes both streams back together.
         let mut r = seq;
         r.truncate(2);
-        assert_eq!((r.len(), r.index_len()), (2, 2), "latents and indexer keys rewind together");
+        assert_eq!(
+            (r.len(), r.index_len()),
+            (2, 2),
+            "latents and indexer keys rewind together"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn f16_kv_survives_the_whole_path_and_halves_the_sequence_bytes() -> Result<(), peregrine_core::Error> {
+    fn f16_kv_survives_the_whole_path_and_halves_the_sequence_bytes(
+    ) -> Result<(), peregrine_core::Error> {
         // `COLI_KV_DTYPE=f16` has to hold up across prefill, batched decode and
         // the byte accounting admission reads — not just inside the attention
         // core where it is unit-tested. The saving is exact, so assert it as an
@@ -9937,7 +13274,11 @@ mod tests {
         let lw = m.forward_prefill_seq(&prompt, &mut wide, 0)?;
         let ln = m.forward_prefill_seq(&prompt, &mut narrow, 0)?;
         assert_eq!(narrow.len(), wide.len());
-        assert_eq!(narrow.bytes() * 2, wide.bytes(), "f16 must be exactly half the resident bytes");
+        assert_eq!(
+            narrow.bytes() * 2,
+            wide.bytes(),
+            "f16 must be exactly half the resident bytes"
+        );
         assert_eq!(narrow.owned_bytes() * 2, wide.owned_bytes());
         assert_eq!(lw.len(), ln.len());
 
@@ -9949,7 +13290,11 @@ mod tests {
         let mut b: [&mut SeqKv; 1] = [&mut narrow];
         let dn = m.forward_step_batched(&[7], &mut b, &[prompt.len()], None)?;
         assert_eq!(narrow.len(), wide.len(), "both advanced by one position");
-        assert_eq!(narrow.bytes() * 2, wide.bytes(), "…and the halving holds after decode");
+        assert_eq!(
+            narrow.bytes() * 2,
+            wide.bytes(),
+            "…and the halving holds after decode"
+        );
         let span = dw.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
         for (k, (p, q)) in dw.iter().zip(&dn).enumerate() {
             assert!((p - q).abs() < 5e-2 * span, "logit {k}: {p} vs {q}");
@@ -9959,13 +13304,18 @@ mod tests {
         // frozen once and viewed by refcount.
         let entry = narrow.clone_prefix(4);
         let seeded = entry.clone_prefix(4);
-        assert_eq!(entry.shared_prefix(), seeded.shared_prefix(), "narrowing must not defeat sharing");
+        assert_eq!(
+            entry.shared_prefix(),
+            seeded.shared_prefix(),
+            "narrowing must not defeat sharing"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn sharing_a_prefix_charges_one_allocation_not_one_per_sequence() -> Result<(), peregrine_core::Error> {
+    fn sharing_a_prefix_charges_one_allocation_not_one_per_sequence(
+    ) -> Result<(), peregrine_core::Error> {
         // What the serving engine's byte budget has to see: two admissions
         // seeded from one cached prompt hold *one* allocation between them, not
         // two. Reporting logical `bytes()` twice would refuse admissions over
@@ -9976,7 +13326,11 @@ mod tests {
         m.forward_prefill_seq(&[1, 5, 9, 2, 6, 3], &mut src, 0)?;
         assert!(src.owned_bytes() > 0, "a prefilled sequence holds KV");
         assert_eq!(src.shared_prefix(), None, "…and owns all of it privately");
-        assert_eq!(src.bytes(), src.owned_bytes(), "logical == private when nothing is shared");
+        assert_eq!(
+            src.bytes(),
+            src.owned_bytes(),
+            "logical == private when nothing is shared"
+        );
 
         let entry = src.clone_prefix(4); // what the prefix cache stores
         let a = entry.clone_prefix(4); // two admissions matching it, to different depths
@@ -9985,29 +13339,54 @@ mod tests {
         let (id_a, bytes_a) = a.shared_prefix().ok_or_else(missing)?;
         let (id_b, bytes_b) = b.shared_prefix().ok_or_else(missing)?;
         assert_eq!(id_a, id_b, "both admissions view the same allocation");
-        assert_eq!(bytes_a, bytes_b, "…so both report its full size, not their view of it");
-        assert_eq!(bytes_a, entry.bytes(), "which is what the snapshot itself costs");
-        assert_eq!((a.owned_bytes(), b.owned_bytes()), (0, 0), "neither owns a row yet");
-        assert!(b.bytes() < a.bytes(), "the shallower view is still logically smaller");
+        assert_eq!(
+            bytes_a, bytes_b,
+            "…so both report its full size, not their view of it"
+        );
+        assert_eq!(
+            bytes_a,
+            entry.bytes(),
+            "which is what the snapshot itself costs"
+        );
+        assert_eq!(
+            (a.owned_bytes(), b.owned_bytes()),
+            (0, 0),
+            "neither owns a row yet"
+        );
+        assert!(
+            b.bytes() < a.bytes(),
+            "the shallower view is still logically smaller"
+        );
 
         // The accounting identity the engine's `resident_kv` relies on: the pair
         // costs one prefix, where summing `bytes()` would have charged two.
         let deduped = a.owned_bytes() + b.owned_bytes() + bytes_a;
         assert_eq!(deduped, entry.bytes());
-        assert!(deduped < a.bytes() + b.bytes(), "sharing must show up as a saving, not a wash");
+        assert!(
+            deduped < a.bytes() + b.bytes(),
+            "sharing must show up as a saving, not a wash"
+        );
 
         // Decoding on top adds private bytes only, leaving the shared charge fixed.
         let mut a = a;
         let mut one: [&mut SeqKv; 1] = [&mut a];
         m.forward_step_batched(&[7], &mut one, &[4], None)?;
-        assert!(a.owned_bytes() > 0, "the new position went into the private tail");
-        assert_eq!(a.shared_prefix().ok_or_else(missing)?.1, bytes_a, "the shared charge is unchanged");
+        assert!(
+            a.owned_bytes() > 0,
+            "the new position went into the private tail"
+        );
+        assert_eq!(
+            a.shared_prefix().ok_or_else(missing)?.1,
+            bytes_a,
+            "the shared charge is unchanged"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn batched_decode_honours_the_absorb_knob_and_defaults_to_dense() -> Result<(), peregrine_core::Error> {
+    fn batched_decode_honours_the_absorb_knob_and_defaults_to_dense(
+    ) -> Result<(), peregrine_core::Error> {
         // **The knob used to stop at the batched path.** `forward_layer_batched`
         // called an absorb-only core unconditionally, so over HTTP a request ran
         // its prefill on the dense core and every decode token on absorption —
@@ -10041,10 +13420,17 @@ mod tests {
 
         assert_eq!(dense.len(), batched_off.len());
         for (k, (p, q)) in dense.iter().zip(&batched_off).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "logit {k}: batched decode at the default must be the dense core");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "logit {k}: batched decode at the default must be the dense core"
+            );
         }
         assert!(
-            batched_off.iter().zip(&batched_on).any(|(p, q)| p.to_bits() != q.to_bits()),
+            batched_off
+                .iter()
+                .zip(&batched_on)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
             "…and setting COLI_MLA_ABSORB must actually reach it"
         );
         std::fs::remove_dir_all(&dir)?;
@@ -10052,7 +13438,8 @@ mod tests {
     }
 
     #[test]
-    fn the_batched_forward_hands_back_the_hidden_a_draft_needs() -> Result<(), peregrine_core::Error> {
+    fn the_batched_forward_hands_back_the_hidden_a_draft_needs() -> Result<(), peregrine_core::Error>
+    {
         // A batched speculative loop needs two things from one forward: the
         // logits to verify against, and the **pre-final-norm** hidden the MTP
         // head drafts from. Without the second it would have to re-run the
@@ -10081,9 +13468,16 @@ mod tests {
         let plain = m.forward_rows_batched(&[tok], &[0], &mut one, &[pos], None)?;
         let mut b = sk.clone_prefix(pos);
         let mut one: [&mut SeqKv; 1] = [&mut b];
-        let (with_h, hidden) = m.forward_rows_batched_hidden(&[tok], &[0], &mut one, &[pos], None)?;
+        let (with_h, hidden) =
+            m.forward_rows_batched_hidden(&[tok], &[0], &mut one, &[pos], None)?;
         assert_eq!(plain.len(), vocab);
-        assert!(plain.iter().zip(&with_h).all(|(p, q)| p.to_bits() == q.to_bits()), "the two forms must agree");
+        assert!(
+            plain
+                .iter()
+                .zip(&with_h)
+                .all(|(p, q)| p.to_bits() == q.to_bits()),
+            "the two forms must agree"
+        );
         assert_eq!(hidden.len(), d, "one row of hidden per row of input");
         assert!(hidden.iter().all(|v| v.is_finite()));
 
@@ -10092,7 +13486,10 @@ mod tests {
         // norm would be invisible.
         let normed = rmsnorm_rows(&hidden, &m.final_norm, 1, d, m.cfg.eps);
         assert!(
-            hidden.iter().zip(&normed).any(|(p, q)| p.to_bits() != q.to_bits()),
+            hidden
+                .iter()
+                .zip(&normed)
+                .any(|(p, q)| p.to_bits() != q.to_bits()),
             "the hidden must be pre-final-norm, or mtp_draft will norm it twice"
         );
 
@@ -10101,14 +13498,20 @@ mod tests {
         if m.has_mtp() {
             let draft = m.mtp_draft(tok, 2, &hidden, 0.0)?;
             assert_eq!(draft.len(), 2, "the head drafts to the requested depth");
-            assert!(draft.iter().all(|&t| t >= 0 && (t as usize) < vocab), "drafts must be real token ids");
+            assert!(
+                draft.iter().all(|&t| t >= 0 && (t as usize) < vocab),
+                "drafts must be real token ids"
+            );
             // An impossible floor stops the draft at depth 0; the tokens a
             // permissive floor keeps are a prefix of the unfloored draft —
             // the gate may only shorten, never redirect.
             let none = m.mtp_draft(tok, 2, &hidden, 1.1)?;
             assert!(none.is_empty(), "a floor above 1.0 must draft nothing");
             let floored = m.mtp_draft(tok, 2, &hidden, 1e-9)?;
-            assert_eq!(floored, draft, "an always-passing floor must not change the draft");
+            assert_eq!(
+                floored, draft,
+                "an always-passing floor must not change the draft"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -10168,8 +13571,15 @@ mod tests {
                     vec![(vocab as i32) - 1, 0]
                 };
                 let mut one: [&mut SeqKv; 1] = [&mut sk];
-                let (v, _h) = m.verify_drafts_batched(&[next], std::slice::from_ref(&draft), &mut one, &[pos])?;
-                let r = v.first().ok_or_else(|| Error::Format("no verification result".into()))?;
+                let (v, _h) = m.verify_drafts_batched(
+                    &[next],
+                    std::slice::from_ref(&draft),
+                    &mut one,
+                    &[pos],
+                )?;
+                let r = v
+                    .first()
+                    .ok_or_else(|| Error::Format("no verification result".into()))?;
                 any_accepted |= r.accepted > 0;
                 any_rejected |= r.accepted < draft.len();
                 got.extend_from_slice(&r.tokens);
@@ -10178,7 +13588,10 @@ mod tests {
                 round += 1;
             }
             got.truncate(n_new);
-            assert!(any_accepted, "the accept path was never taken — the test proves nothing about it");
+            assert!(
+                any_accepted,
+                "the accept path was never taken — the test proves nothing about it"
+            );
             assert!(any_rejected, "…nor was the reject path");
         }
         assert_eq!(got, want, "speculation changed the token stream");
@@ -10203,16 +13616,27 @@ mod tests {
         let draft = vec![(vocab as i32) - 1, (vocab as i32) - 2, 0, 1];
         let mut one: [&mut SeqKv; 1] = [&mut sk];
         let (v, _h) = m.verify_drafts_batched(&[next], &[draft], &mut one, &[prompt.len()])?;
-        let r = v.first().ok_or_else(|| Error::Format("no verification result".into()))?;
+        let r = v
+            .first()
+            .ok_or_else(|| Error::Format("no verification result".into()))?;
         assert_eq!(r.accepted, 0, "a wrong draft must not be accepted");
-        assert_eq!(r.tokens, vec![next], "only the already-confirmed token is emitted");
-        assert_eq!(sk.len(), prompt.len() + 1, "the cache holds the prompt plus one committed token");
+        assert_eq!(
+            r.tokens,
+            vec![next],
+            "only the already-confirmed token is emitted"
+        );
+        assert_eq!(
+            sk.len(),
+            prompt.len() + 1,
+            "the cache holds the prompt plus one committed token"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn sequences_speculate_to_different_depths_in_one_forward() -> Result<(), peregrine_core::Error> {
+    fn sequences_speculate_to_different_depths_in_one_forward() -> Result<(), peregrine_core::Error>
+    {
         // The shape that makes speculation pay on a disk-bound engine: B
         // sequences × (1+γ) rows in *one* forward, sharing one routed-expert
         // union. Depths differ per sequence, because a draft that hits a stop
@@ -10232,7 +13656,11 @@ mod tests {
             let draft: Vec<i32> = (0..i).map(|j| ((j + i) % vocab) as i32).collect();
             let mut one: [&mut SeqKv; 1] = [&mut sk];
             let (v, _h) = m.verify_drafts_batched(&[next], &[draft], &mut one, &[p.len()])?;
-            want.push(v.into_iter().next().ok_or_else(|| Error::Format("no result".into()))?);
+            want.push(
+                v.into_iter()
+                    .next()
+                    .ok_or_else(|| Error::Format("no result".into()))?,
+            );
         }
 
         // Batched: all three, depths 0, 1 and 2, in one call.
@@ -10243,7 +13671,11 @@ mod tests {
             let mut sk = SeqKv::new(&m.cfg);
             let lg = m.forward_prefill_seq(p, &mut sk, 0)?;
             next_of.push(argmax(&lg[(p.len() - 1) * vocab..]) as i32);
-            drafts.push((0..i).map(|j| ((j + i) % vocab) as i32).collect::<Vec<i32>>());
+            drafts.push(
+                (0..i)
+                    .map(|j| ((j + i) % vocab) as i32)
+                    .collect::<Vec<i32>>(),
+            );
             seqs.push(sk);
         }
         let pos_of: Vec<usize> = prompts.iter().map(|p| p.len()).collect();
@@ -10257,17 +13689,25 @@ mod tests {
         assert_eq!(hlast.len(), 3 * d, "a hidden row per sequence");
         assert!(hlast.iter().all(|v| v.is_finite()));
         for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-            assert_eq!(a, b, "sequence {i}: batched verification differs from verifying it alone");
+            assert_eq!(
+                a, b,
+                "sequence {i}: batched verification differs from verifying it alone"
+            );
         }
         for (i, (sk, p)) in seqs.iter().zip(prompts.iter()).enumerate() {
-            assert_eq!(sk.len(), p.len() + 1 + got[i].accepted, "sequence {i} cache length");
+            assert_eq!(
+                sk.len(),
+                p.len() + 1 + got[i].accepted,
+                "sequence {i} cache length"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn a_fused_chunk_is_indistinguishable_from_two_separate_forwards() -> Result<(), peregrine_core::Error> {
+    fn a_fused_chunk_is_indistinguishable_from_two_separate_forwards(
+    ) -> Result<(), peregrine_core::Error> {
         // What the prefill/decode fusion buys, and the property it has to keep.
         //
         // On a tick with both, the engine runs `forward_prefill_seq` *and*
@@ -10291,7 +13731,8 @@ mod tests {
         let mut ref_b = SeqKv::new(&m.cfg);
         m.forward_prefill_seq(&decode_prompt, &mut ref_b, 0)?;
         let mut one: [&mut SeqKv; 1] = [&mut ref_b];
-        let want_b = m.forward_step_batched(&[decode_tok], &mut one, &[decode_prompt.len()], None)?;
+        let want_b =
+            m.forward_step_batched(&[decode_tok], &mut one, &[decode_prompt.len()], None)?;
 
         // Fused: A's three prefill rows and B's one decode row, one forward.
         let mut fa = SeqKv::new(&m.cfg);
@@ -10305,18 +13746,31 @@ mod tests {
 
         assert_eq!(got.len(), 4 * vocab);
         for (k, (p, q)) in want_a.iter().zip(&got[..3 * vocab]).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "prefill logit {k} moved when fused with a decode row");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "prefill logit {k} moved when fused with a decode row"
+            );
         }
         for (k, (p, q)) in want_b.iter().zip(&got[3 * vocab..]).enumerate() {
-            assert_eq!(p.to_bits(), q.to_bits(), "decode logit {k} moved when fused with a prefill chunk");
+            assert_eq!(
+                p.to_bits(),
+                q.to_bits(),
+                "decode logit {k} moved when fused with a prefill chunk"
+            );
         }
-        assert_eq!((fa.len(), fb.len()), (3, decode_prompt.len() + 1), "each cache advanced by its own rows");
+        assert_eq!(
+            (fa.len(), fb.len()),
+            (3, decode_prompt.len() + 1),
+            "each cache advanced by its own rows"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn forward_rows_batched_reports_a_bad_owner_rather_than_indexing_past_it() -> Result<(), peregrine_core::Error> {
+    fn forward_rows_batched_reports_a_bad_owner_rather_than_indexing_past_it(
+    ) -> Result<(), peregrine_core::Error> {
         // The fusion builds `owner` from scheduler state, so a scheduler bug
         // must fail the request, not index out of bounds — the release profile
         // aborts on panic and would take every concurrent sequence with it.
@@ -10324,10 +13778,20 @@ mod tests {
         let m = Model::load(&dir)?;
         let mut sk = SeqKv::new(&m.cfg);
         let mut refs: Vec<&mut SeqKv> = vec![&mut sk];
-        assert!(m.forward_rows_batched(&[1], &[3], &mut refs, &[0], None).is_err(), "owner past the end");
-        assert!(m.forward_rows_batched(&[1, 2], &[0], &mut refs, &[0, 1], None).is_err(), "owner count mismatch");
+        assert!(
+            m.forward_rows_batched(&[1], &[3], &mut refs, &[0], None)
+                .is_err(),
+            "owner past the end"
+        );
+        assert!(
+            m.forward_rows_batched(&[1, 2], &[0], &mut refs, &[0, 1], None)
+                .is_err(),
+            "owner count mismatch"
+        );
         // …and the engine is still usable afterwards.
-        assert!(m.forward_rows_batched(&[1], &[0], &mut refs, &[0], None).is_ok());
+        assert!(m
+            .forward_rows_batched(&[1], &[0], &mut refs, &[0], None)
+            .is_ok());
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -10368,7 +13832,12 @@ mod tests {
         let bat = m.forward_step_batched(&toks, &mut refs, &pos_of, None)?;
 
         for z in 0..3 * vocab {
-            assert!((ref_logits[z] - bat[z]).abs() < 1e-4, "z={z} ref={} bat={}", ref_logits[z], bat[z]);
+            assert!(
+                (ref_logits[z] - bat[z]).abs() < 1e-4,
+                "z={z} ref={} bat={}",
+                ref_logits[z],
+                bat[z]
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -10385,18 +13854,31 @@ mod tests {
         let dir = tmp_model_dir("lookahead_exact")?;
         let mut streamed = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
         let mut resident = Model::load_streaming(&dir, false)?;
-        assert!(streamed.lookahead_ctx().is_some(), "the streamed model must have a look-ahead to test");
-        assert!(resident.lookahead_ctx().is_none(), "the resident model is the control: no lane, no look-ahead");
+        assert!(
+            streamed.lookahead_ctx().is_some(),
+            "the streamed model must have a look-ahead to test"
+        );
+        assert!(
+            resident.lookahead_ctx().is_none(),
+            "the resident model is the control: no lane, no look-ahead"
+        );
 
         let issued_before = lookahead_issued();
         let prompt = [3i32, 7, 1, 4];
-        assert_eq!(streamed.forward_step(&prompt, 0)?, resident.forward_step(&prompt, 0)?, "prefill diverged");
+        assert_eq!(
+            streamed.forward_step(&prompt, 0)?,
+            resident.forward_step(&prompt, 0)?,
+            "prefill diverged"
+        );
         // Decode steps are what exercise it: the look-ahead is `s_n == 1` only.
         for (i, tok) in [5i32, 2, 9, 6].iter().enumerate() {
             let pos = prompt.len() + i;
             let a = streamed.forward_step(&[*tok], pos)?;
             let b = resident.forward_step(&[*tok], pos)?;
-            assert_eq!(a, b, "decode step {i} diverged — the look-ahead moved a token");
+            assert_eq!(
+                a, b,
+                "decode step {i} diverged — the look-ahead moved a token"
+            );
         }
         // Smoke signal that the emit path ran at all, so the identity above is not
         // vacuously true of a look-ahead that never fired. The counter is
@@ -10421,7 +13903,10 @@ mod tests {
         let m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
         let d = m.cfg.hidden as usize;
         let next = m.cfg.first_dense as usize; // the first sparse layer
-        assert!(m.layers[next].sparse, "fixture must have a sparse layer to rank");
+        assert!(
+            m.layers[next].sparse,
+            "fixture must have a sparse layer to rank"
+        );
         let x: Vec<f32> = (0..d).map(|i| ((i * 13 + 5) as f32 * 0.07).sin()).collect();
 
         let ranks = router_ranks_for(&m.layers[next], &m.cfg, &x, m.cfg.topk as usize);
@@ -10441,7 +13926,10 @@ mod tests {
                 min_share: 0.0,
             },
         );
-        assert_eq!(ranks, routed.idx, "look-ahead must rank exactly as that layer's router does");
+        assert_eq!(
+            ranks, routed.idx,
+            "look-ahead must rank exactly as that layer's router does"
+        );
         // A short hidden state is refused rather than read out of bounds — the
         // look-ahead is advisory and must degrade, never panic.
         assert!(router_ranks_for(&m.layers[next], &m.cfg, &x[..2], 4).is_empty());
@@ -10450,30 +13938,106 @@ mod tests {
     }
 
     #[test]
-    fn router_lookahead_spends_its_window_on_experts_that_need_a_read() -> Result<(), peregrine_core::Error> {
+    fn lookahead_horizon_widths_decay_halve_and_terminate() {
+        // Horizon 1 is today's behaviour, slot-for-slot: any drift here would
+        // silently retune every existing deployment that relies on it.
+        assert_eq!(lookahead_horizon_widths(6, 1), vec![6]);
+        // Geometric halving, integer, no floor: 6 -> 3 -> 1 -> 0. The zero is
+        // the point — the sequence terminates on its own instead of sticking
+        // at one-slot guesses forever, which would let a large k keep paying
+        // reads after the recall is gone.
+        assert_eq!(lookahead_horizon_widths(6, 4), vec![6, 3, 1, 0]);
+        assert_eq!(lookahead_horizon_widths(8, 3), vec![8, 4, 2]);
+        // Monotone non-increasing: a deeper horizon never outranks a nearer
+        // one for slots, because near guesses have strictly better recall.
+        let w = lookahead_horizon_widths(7, 6);
+        for pair in w.windows(2) {
+            assert!(
+                pair[0] >= pair[1],
+                "widths must not grow with distance: {w:?}"
+            );
+        }
+        // A zero window stays zero however far it reaches.
+        assert_eq!(lookahead_horizon_widths(0, 4), vec![0, 0, 0, 0]);
+        // k == 0 reaches nowhere.
+        assert!(lookahead_horizon_widths(6, 0).is_empty());
+    }
+
+    #[test]
+    fn multi_layer_lookahead_is_bit_identical_to_the_single_layer_horizon() -> Result<(), Error> {
+        // The whole safety argument for the look-ahead, restated for the
+        // horizon: warms are advisory — the authoritative router still decides
+        // at each layer — so reaching two layers further may only change which
+        // speculative reads are issued, never a token. Both arms in ONE test:
+        // `COLI_ROUTER_LOOKAHEAD_K` is read per forward precisely so this A/B
+        // can flip it in-process without racing a latch.
+        let dir = tmp_model_dir("lookahead_horizon_bits")?;
+        let prompt = [3i32, 7, 1, 4];
+        std::env::set_var("COLI_ROUTER_LOOKAHEAD_K", "1");
+        let want = {
+            let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
+            m.generate(&prompt, 6, &mut Sampler::new(0.0, 0.9, 1))?
+        };
+        std::env::set_var("COLI_ROUTER_LOOKAHEAD_K", "3");
+        let got = {
+            let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
+            m.generate(&prompt, 6, &mut Sampler::new(0.0, 0.9, 1))?
+        };
+        std::env::remove_var("COLI_ROUTER_LOOKAHEAD_K");
+        assert_eq!(
+            got, want,
+            "a deeper advisory horizon must not change tokens"
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn router_lookahead_spends_its_window_on_experts_that_need_a_read(
+    ) -> Result<(), peregrine_core::Error> {
         // Filtering happens *after* ranking, and the window slides rather than
         // shrinks: a candidate that is right but already warm costs no read, so it
         // must not consume one of the `width` slots. Get that backwards and a warm
         // cache silently narrows the look-ahead to nothing exactly when it is working.
         let dir = tmp_model_dir("lookahead_window")?;
         let m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
-        let la = m.lookahead_ctx().ok_or_else(|| Error::Format("streamed model has a look-ahead".into()))?;
-        let cache = m.ecache.as_ref().ok_or_else(|| Error::Format("streamed model has a warm cache".into()))?;
+        let la = m
+            .lookahead_ctx()
+            .ok_or_else(|| Error::Format("streamed model has a look-ahead".into()))?;
+        let cache = m
+            .ecache
+            .as_ref()
+            .ok_or_else(|| Error::Format("streamed model has a warm cache".into()))?;
         let d = m.cfg.hidden as usize;
         let next = m.cfg.first_dense as usize;
         let x: Vec<f32> = (0..d).map(|i| ((i * 13 + 5) as f32 * 0.07).sin()).collect();
         let ranked = router_ranks_for(&m.layers[next], &m.cfg, &x, m.cfg.n_experts as usize);
-        assert_eq!(la.rank(&m.layers[next], next, &x, 1), vec![ranked[0]], "a cold cache takes the top rank");
+        assert_eq!(
+            la.rank(&m.layers[next], next, &x, 1),
+            vec![ranked[0]],
+            "a cold cache takes the top rank"
+        );
 
         let warm = |e: i32| {
-            let region = || (peregrine_io::Bytes::from(vec![0u8; 8]), peregrine_io::Bytes::from(vec![0u8; 4]));
-            cache.lock().insert((next as u32, e as u32), [region(), region(), region()]);
+            let region = || {
+                (
+                    peregrine_io::Bytes::from(vec![0u8; 8]),
+                    peregrine_io::Bytes::from(vec![0u8; 4]),
+                )
+            };
+            cache
+                .lock()
+                .insert((next as u32, e as u32), [region(), region(), region()]);
         };
         // Warm the top-ranked candidate: the one slot must slide to rank 2, not go
         // unused. The scan reaches `max(width, topk)` ranks, so the slide stays
         // inside the width of a real routing decision.
         warm(ranked[0]);
-        assert_eq!(la.rank(&m.layers[next], next, &x, 1), vec![ranked[1]], "the freed slot slides down the ranking");
+        assert_eq!(
+            la.rank(&m.layers[next], next, &x, 1),
+            vec![ranked[1]],
+            "the freed slot slides down the ranking"
+        );
 
         // Warm the whole scanned prefix and the look-ahead has nothing left to do.
         // It must issue *nothing* rather than reach past the routing width for a
@@ -10482,13 +14046,17 @@ mod tests {
         for &e in ranked.iter().take(m.cfg.topk as usize) {
             warm(e);
         }
-        assert!(la.rank(&m.layers[next], next, &x, 1).is_empty(), "a fully warm prefix issues no read");
+        assert!(
+            la.rank(&m.layers[next], next, &x, 1).is_empty(),
+            "a fully warm prefix issues no read"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn the_router_lookahead_does_not_depend_on_routing_history() -> Result<(), peregrine_core::Error> {
+    fn the_router_lookahead_does_not_depend_on_routing_history() -> Result<(), peregrine_core::Error>
+    {
         // The structural claim in `LookaheadCtx`'s doc: it reads the next layer's
         // routing off that layer's own weights, so unlike every predictor in
         // `predict.rs` it needs no history and is useful on the first token of a cold
@@ -10497,11 +14065,16 @@ mod tests {
         let dir = tmp_model_dir("lookahead_no_history")?;
         let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
         m.route_hist = None;
-        let la = m.lookahead_ctx().ok_or_else(|| Error::Format("look-ahead without history".into()))?;
+        let la = m
+            .lookahead_ctx()
+            .ok_or_else(|| Error::Format("look-ahead without history".into()))?;
         let d = m.cfg.hidden as usize;
         let next = m.cfg.first_dense as usize;
         let x: Vec<f32> = (0..d).map(|i| ((i * 3 + 1) as f32 * 0.11).cos()).collect();
-        assert!(!la.rank(&m.layers[next], next, &x, 2).is_empty(), "a cold process still gets a ranking");
+        assert!(
+            !la.rank(&m.layers[next], next, &x, 2).is_empty(),
+            "a cold process still gets a ranking"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -10513,9 +14086,15 @@ mod tests {
         // test suite shares one.
         let dir = tmp_model_dir("predict_eval")?;
         let mut m = Model::load_streaming_ecache(&dir, true, 8 << 20)?;
-        m.predict_eval = Some(Mutex::new(crate::predeval::PredictEval::new(2, &PREDICT_EVAL_ARMS)));
+        m.predict_eval = Some(Mutex::new(crate::predeval::PredictEval::new(
+            2,
+            &PREDICT_EVAL_ARMS,
+        )));
         m.forward_step(&[3, 7, 1, 4], 0)?;
-        assert!(m.predict_eval_report().is_none(), "prefill is not scored — its actual set is a union");
+        assert!(
+            m.predict_eval_report().is_none(),
+            "prefill is not scored — its actual set is a union"
+        );
         for (i, tok) in [5i32, 2, 9].iter().enumerate() {
             m.forward_step(&[*tok], 4 + i)?;
         }
@@ -10526,14 +14105,29 @@ mod tests {
         assert!(layers > 0, "at least one transition scored");
         for (a, name) in arms.iter().zip(PREDICT_EVAL_ARMS) {
             assert_eq!(a.name, name, "arm order must match the stash order");
-            assert!((0.0..=1.0).contains(&a.recall), "{name} recall out of range: {}", a.recall);
-            assert!((0.0..=1.0).contains(&a.precision), "{name} precision out of range: {}", a.precision);
-            assert_eq!(a.precision_at.len(), 2, "one precision figure per scored rank");
+            assert!(
+                (0.0..=1.0).contains(&a.recall),
+                "{name} recall out of range: {}",
+                a.recall
+            );
+            assert!(
+                (0.0..=1.0).contains(&a.precision),
+                "{name} precision out of range: {}",
+                a.precision
+            );
+            assert_eq!(
+                a.precision_at.len(),
+                2,
+                "one precision figure per scored rank"
+            );
         }
         // The look-ahead needs no routing history, so it is never silent — that is
         // the structural advantage over both history-based arms, and it shows up on
         // the very first decode step of a cold process.
-        assert_eq!(arms[0].silent, 0, "the router look-ahead always has an answer");
+        assert_eq!(
+            arms[0].silent, 0,
+            "the router look-ahead always has an answer"
+        );
         // The control arm reaches the real forward path, not just the unit
         // tests in `predeval`. A control that only exists in the module that
         // defines it proves nothing about the scoreboard the engine runs.
@@ -10541,13 +14135,22 @@ mod tests {
             .iter()
             .find(|a| a.name == crate::predeval::CONTROL_ARM)
             .ok_or_else(|| Error::Format("the control arm must be scored end to end".into()))?;
-        assert_eq!(ctrl.silent, 0, "uniform noise always has an answer — silence would mean it is not wired");
-        assert!(ctrl.asked > 0, "the control must be asked on every scored layer");
+        assert_eq!(
+            ctrl.silent, 0,
+            "uniform noise always has an answer — silence would mean it is not wired"
+        );
+        assert!(
+            ctrl.asked > 0,
+            "the control must be asked on every scored layer"
+        );
         // And the scoreboard can state its own verdict from a real decode.
         let sep = m
             .predict_eval_separation()
             .ok_or_else(|| Error::Format("separation needs the control arm".into()))?;
-        assert!(sep.best_name != crate::predeval::CONTROL_ARM, "the control cannot be its own baseline");
+        assert!(
+            sep.best_name != crate::predeval::CONTROL_ARM,
+            "the control cannot be its own baseline"
+        );
         assert!(sep.control >= 0.0 && sep.best_real >= 0.0);
         assert!(!sep.verdict().is_empty());
         std::fs::remove_dir_all(&dir)?;

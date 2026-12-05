@@ -63,7 +63,11 @@ fn dtype_name(d: peregrine_core::Dtype) -> String {
 pub fn config_context(cfg: &Value) -> Option<u64> {
     cfg.get("max_position_embeddings")
         .and_then(Value::as_u64)
-        .or_else(|| cfg.get("text_config").and_then(|t| t.get("max_position_embeddings")).and_then(Value::as_u64))
+        .or_else(|| {
+            cfg.get("text_config")
+                .and_then(|t| t.get("max_position_embeddings"))
+                .and_then(Value::as_u64)
+        })
 }
 
 fn aggregate(lines: impl Iterator<Item = String>) -> String {
@@ -108,25 +112,41 @@ impl ModelIdentity {
         }
         let mut shards = Vec::new();
         for (path, file) in st.shards() {
-            let bytes = file.metadata().ctx(|| format!("stat {}", path.display()))?.len();
+            let bytes = file
+                .metadata()
+                .ctx(|| format!("stat {}", path.display()))?
+                .len();
             let name = shard_name(dir, path);
             let sha256 = if hash_weights {
                 let (hex, n) = sha256_file_hex(path).ctx(|| format!("hash {}", path.display()))?;
                 if n != bytes {
-                    return Err(Error::Format(format!("{} changed size while being hashed", path.display())));
+                    return Err(Error::Format(format!(
+                        "{} changed size while being hashed",
+                        path.display()
+                    )));
                 }
                 Some(hex)
             } else {
                 None
             };
-            shards.push(ShardIdentity { file: name, bytes, sha256 });
+            shards.push(ShardIdentity {
+                file: name,
+                bytes,
+                sha256,
+            });
         }
         shards.sort_by(|a, b| a.file.cmp(&b.file));
-        let weights_stat_sha256 = aggregate(shards.iter().map(|s| format!("{}\0{}", s.file, s.bytes)));
+        let weights_stat_sha256 =
+            aggregate(shards.iter().map(|s| format!("{}\0{}", s.file, s.bytes)));
         let weights_sha256 = if !shards.is_empty() && shards.iter().all(|s| s.sha256.is_some()) {
-            Some(aggregate(
-                shards.iter().map(|s| format!("{}\0{}\0{}", s.file, s.bytes, s.sha256.as_deref().unwrap_or(""))),
-            ))
+            Some(aggregate(shards.iter().map(|s| {
+                format!(
+                    "{}\0{}\0{}",
+                    s.file,
+                    s.bytes,
+                    s.sha256.as_deref().unwrap_or("")
+                )
+            })))
         } else {
             None
         };
@@ -140,7 +160,11 @@ impl ModelIdentity {
             n_tensors: st.tensors().len(),
             context: config_context(&cfg_json),
             arch: format!("{:?}", cfg.arch),
-            prompt_format: if matches!(cfg.arch, peregrine_core::Arch::GlmMla) { "glm" } else { "chatml" },
+            prompt_format: if matches!(cfg.arch, peregrine_core::Arch::GlmMla) {
+                "glm"
+            } else {
+                "chatml"
+            },
         })
     }
 
@@ -180,10 +204,15 @@ impl ModelIdentity {
     /// A complete manifest pinning this identity (weights must be hashed).
     pub fn to_manifest(&self, model_id: &str, served: &Served) -> Result<Value, Error> {
         if self.weights_sha256.is_none() {
-            return Err(Error::Format("a serving manifest needs hashed weights".into()));
+            return Err(Error::Format(
+                "a serving manifest needs hashed weights".into(),
+            ));
         }
-        let weights: Vec<Value> =
-            self.shards.iter().map(|s| json!({"file": s.file, "bytes": s.bytes, "sha256": s.sha256})).collect();
+        let weights: Vec<Value> = self
+            .shards
+            .iter()
+            .map(|s| json!({"file": s.file, "bytes": s.bytes, "sha256": s.sha256}))
+            .collect();
         Ok(json!({
             "schema": MANIFEST_SCHEMA,
             "model_id": model_id,
@@ -221,10 +250,14 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn load(path: &Path) -> Result<Manifest, Error> {
-        let bytes = std::fs::read(path).ctx(|| format!("read serving manifest {}", path.display()))?;
+        let bytes =
+            std::fs::read(path).ctx(|| format!("read serving manifest {}", path.display()))?;
         let value: Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Format(format!("serving manifest {}: {e}", path.display())))?;
-        let m = Manifest { value, sha256: sha256_hex(&bytes) };
+        let m = Manifest {
+            value,
+            sha256: sha256_hex(&bytes),
+        };
         let problems = m.shape_problems();
         if !problems.is_empty() {
             return Err(Error::Format(format!(
@@ -256,7 +289,9 @@ impl Manifest {
                         p.push(format!("`weights[{i}].file` must be a string"));
                     }
                     if w.get("sha256").is_none() && w.get("bytes").is_none() {
-                        p.push(format!("`weights[{i}]` must pin `sha256` or at least `bytes`"));
+                        p.push(format!(
+                            "`weights[{i}]` must pin `sha256` or at least `bytes`"
+                        ));
                     }
                 }
             }
@@ -273,12 +308,17 @@ impl Manifest {
 
     /// Whether verification needs full weight digests.
     pub fn needs_weight_hashes(&self) -> bool {
-        self.value.get("weights_sha256").is_some_and(Value::is_string)
+        self.value
+            .get("weights_sha256")
+            .is_some_and(Value::is_string)
             || self
                 .value
                 .get("weights")
                 .and_then(Value::as_array)
-                .is_some_and(|ws| ws.iter().any(|w| w.get("sha256").is_some_and(Value::is_string)))
+                .is_some_and(|ws| {
+                    ws.iter()
+                        .any(|w| w.get("sha256").is_some_and(Value::is_string))
+                })
     }
 
     /// Every difference between the manifest and what is being served. Empty
@@ -289,37 +329,56 @@ impl Manifest {
         let str_field = |key: &str| v.get(key).and_then(Value::as_str);
         if let Some(want) = str_field("model_id") {
             if want != served.model_id {
-                out.push(format!("model id is \"{}\", manifest pins \"{want}\"", served.model_id));
+                out.push(format!(
+                    "model id is \"{}\", manifest pins \"{want}\"",
+                    served.model_id
+                ));
             }
         }
         if let Some(want) = str_field("config_sha256") {
             if want != id.config_sha256 {
-                out.push(format!("config.json sha256 is {}, manifest pins {want}", id.config_sha256));
+                out.push(format!(
+                    "config.json sha256 is {}, manifest pins {want}",
+                    id.config_sha256
+                ));
             }
         }
         if let Some(want) = str_field("tokenizer_sha256") {
             match &id.tokenizer_sha256 {
                 Some(have) if have == want => {}
-                Some(have) => out.push(format!("tokenizer.json sha256 is {have}, manifest pins {want}")),
+                Some(have) => out.push(format!(
+                    "tokenizer.json sha256 is {have}, manifest pins {want}"
+                )),
                 None => out.push(format!("tokenizer.json is missing, manifest pins {want}")),
             }
         }
         if let Some(ws) = v.get("weights").and_then(Value::as_array) {
-            let pinned: BTreeMap<&str, &Value> =
-                ws.iter().filter_map(|w| Some((w.get("file")?.as_str()?, w))).collect();
+            let pinned: BTreeMap<&str, &Value> = ws
+                .iter()
+                .filter_map(|w| Some((w.get("file")?.as_str()?, w)))
+                .collect();
             for s in &id.shards {
                 match pinned.get(s.file.as_str()) {
-                    None => out.push(format!("weight shard {} is loaded but not in the manifest", s.file)),
+                    None => out.push(format!(
+                        "weight shard {} is loaded but not in the manifest",
+                        s.file
+                    )),
                     Some(w) => {
                         if let Some(b) = w.get("bytes").and_then(Value::as_u64) {
                             if b != s.bytes {
-                                out.push(format!("weight shard {} is {} bytes, manifest pins {b}", s.file, s.bytes));
+                                out.push(format!(
+                                    "weight shard {} is {} bytes, manifest pins {b}",
+                                    s.file, s.bytes
+                                ));
                             }
                         }
                         if let Some(want) = w.get("sha256").and_then(Value::as_str) {
                             match &s.sha256 {
                                 Some(have) if have == want => {}
-                                Some(have) => out.push(format!("weight shard {} sha256 is {have}, manifest pins {want}", s.file)),
+                                Some(have) => out.push(format!(
+                                    "weight shard {} sha256 is {have}, manifest pins {want}",
+                                    s.file
+                                )),
                                 None => out.push(format!("weight shard {} was not hashed", s.file)),
                             }
                         }
@@ -328,20 +387,26 @@ impl Manifest {
             }
             for f in pinned.keys() {
                 if !id.shards.iter().any(|s| s.file == *f) {
-                    out.push(format!("manifest pins weight shard {f}, which the loader did not resolve"));
+                    out.push(format!(
+                        "manifest pins weight shard {f}, which the loader did not resolve"
+                    ));
                 }
             }
         }
         if let Some(want) = str_field("weights_sha256") {
             match &id.weights_sha256 {
                 Some(have) if have == want => {}
-                Some(have) => out.push(format!("aggregate weights sha256 is {have}, manifest pins {want}")),
+                Some(have) => out.push(format!(
+                    "aggregate weights sha256 is {have}, manifest pins {want}"
+                )),
                 None => out.push("aggregate weights sha256 was not computed".into()),
             }
         }
         if let Some(want) = v.get("dtypes").and_then(Value::as_object) {
-            let want: BTreeMap<String, u64> =
-                want.iter().map(|(k, n)| (k.to_ascii_uppercase(), n.as_u64().unwrap_or(u64::MAX))).collect();
+            let want: BTreeMap<String, u64> = want
+                .iter()
+                .map(|(k, n)| (k.to_ascii_uppercase(), n.as_u64().unwrap_or(u64::MAX)))
+                .collect();
             if want != id.dtypes {
                 out.push(format!(
                     "dtype/quantization signature is {}, manifest pins {}",
@@ -353,7 +418,10 @@ impl Manifest {
         if let Some(want) = v.get("context") {
             // `null` pins "the model declares no context"; a number pins it.
             if want.as_u64() != id.context {
-                out.push(format!("model context is {}, manifest pins {want}", json!(id.context)));
+                out.push(format!(
+                    "model context is {}, manifest pins {want}",
+                    json!(id.context)
+                ));
             }
         }
         if let Some(want) = str_field("arch") {
@@ -363,24 +431,36 @@ impl Manifest {
         }
         if let Some(want) = str_field("prompt_format") {
             if want != id.prompt_format {
-                out.push(format!("prompt format is {}, manifest pins {want}", id.prompt_format));
+                out.push(format!(
+                    "prompt format is {}, manifest pins {want}",
+                    id.prompt_format
+                ));
             }
         }
         if let Some(s) = v.get("serving") {
             let num = |k: &str| s.get(k).and_then(Value::as_u64);
             if let Some(want) = num("max_prompt_tokens") {
                 if want != served.max_prompt_tokens as u64 {
-                    out.push(format!("--max-prompt-tokens is {}, manifest pins {want}", served.max_prompt_tokens));
+                    out.push(format!(
+                        "--max-prompt-tokens is {}, manifest pins {want}",
+                        served.max_prompt_tokens
+                    ));
                 }
             }
             if let Some(want) = num("max_tokens") {
                 if want != served.max_tokens as u64 {
-                    out.push(format!("--max-tokens is {}, manifest pins {want}", served.max_tokens));
+                    out.push(format!(
+                        "--max-tokens is {}, manifest pins {want}",
+                        served.max_tokens
+                    ));
                 }
             }
             if let Some(want) = s.get("kv_dtype").and_then(Value::as_str) {
                 if !want.eq_ignore_ascii_case(&served.kv_dtype) {
-                    out.push(format!("KV dtype (COLI_KV_DTYPE) is {}, manifest pins {want}", served.kv_dtype));
+                    out.push(format!(
+                        "KV dtype (COLI_KV_DTYPE) is {}, manifest pins {want}",
+                        served.kv_dtype
+                    ));
                 }
             }
         }
@@ -404,7 +484,8 @@ mod tests {
     use super::*;
 
     fn tiny(tag: &str) -> Result<std::path::PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_identity_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_identity_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -415,13 +496,21 @@ mod tests {
     }
 
     fn served() -> Served {
-        Served { model_id: "tiny".into(), max_prompt_tokens: 8192, max_tokens: 1024, kv_dtype: "f32".into() }
+        Served {
+            model_id: "tiny".into(),
+            max_prompt_tokens: 8192,
+            max_tokens: 1024,
+            kv_dtype: "f32".into(),
+        }
     }
 
     fn manifest_for(dir: &Path) -> Result<Manifest, Error> {
         let id = ModelIdentity::compute(dir, true)?;
         let value = id.to_manifest("tiny", &served())?;
-        Ok(Manifest { sha256: sha256_hex(value.to_string().as_bytes()), value })
+        Ok(Manifest {
+            sha256: sha256_hex(value.to_string().as_bytes()),
+            value,
+        })
     }
 
     #[test]
@@ -436,9 +525,16 @@ mod tests {
         let cfg = std::fs::read(d.join("config.json"))?;
         assert_eq!(id.config_sha256, sha256_hex(&cfg));
         let w = std::fs::read(d.join("model.safetensors"))?;
-        assert_eq!(id.shards[0].sha256.as_deref(), Some(sha256_hex(&w).as_str()));
+        assert_eq!(
+            id.shards[0].sha256.as_deref(),
+            Some(sha256_hex(&w).as_str())
+        );
         assert_eq!(id.shards[0].file, "model.safetensors");
-        assert!(id.dtypes.contains_key("U8") && id.dtypes.contains_key("F32"), "{:?}", id.dtypes);
+        assert!(
+            id.dtypes.contains_key("U8") && id.dtypes.contains_key("F32"),
+            "{:?}",
+            id.dtypes
+        );
         assert_eq!(id.prompt_format, "glm");
         std::fs::remove_dir_all(&d)?;
         Ok(())
@@ -449,14 +545,18 @@ mod tests {
         let d = tiny("mismatch")?;
         let m = manifest_for(&d)?;
         // A different checkpoint: same shapes, different weights (same size).
-        let other = std::env::temp_dir().join(format!("peregrine_identity_{}_other", std::process::id()));
+        let other =
+            std::env::temp_dir().join(format!("peregrine_identity_{}_other", std::process::id()));
         if other.exists() {
             std::fs::remove_dir_all(&other)?;
         }
         peregrine_model::testkit::build_tiny_model_seeded(&other, 0xBAD)?;
         std::fs::copy(other.join("model.safetensors"), d.join("model.safetensors"))?;
         // A different tokenizer and a different declared context.
-        std::fs::write(d.join("tokenizer.json"), br#"{"model":{"type":"WordPiece"}}"#)?;
+        std::fs::write(
+            d.join("tokenizer.json"),
+            br#"{"model":{"type":"WordPiece"}}"#,
+        )?;
         let mut cfg: Value = serde_json::from_slice(&std::fs::read(d.join("config.json"))?)?;
         cfg["max_position_embeddings"] = json!(4096);
         std::fs::write(d.join("config.json"), serde_json::to_vec(&cfg)?)?;
@@ -509,15 +609,22 @@ mod tests {
             sha256: String::new(),
         };
         let p = m.verify(&id, &served()).join("\n");
-        assert!(p.contains("model.safetensors is loaded but not in the manifest"), "{p}");
-        assert!(p.contains("pins weight shard model-00002-of-00002.safetensors"), "{p}");
+        assert!(
+            p.contains("model.safetensors is loaded but not in the manifest"),
+            "{p}"
+        );
+        assert!(
+            p.contains("pins weight shard model-00002-of-00002.safetensors"),
+            "{p}"
+        );
         std::fs::remove_dir_all(&d)?;
         Ok(())
     }
 
     #[test]
     fn a_manifest_that_pins_nothing_is_rejected_up_front() -> Result<(), Error> {
-        let dir = std::env::temp_dir().join(format!("peregrine_identity_{}_shape", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_identity_{}_shape", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("m.json");
         std::fs::write(&path, br#"{"schema":"peregrine.serving-manifest/v1"}"#)?;
@@ -525,7 +632,13 @@ mod tests {
             Err(e) => e.to_string(),
             Ok(_) => String::from("accepted"),
         };
-        for needle in ["config_sha256", "tokenizer_sha256", "weights", "dtypes", "context"] {
+        for needle in [
+            "config_sha256",
+            "tokenizer_sha256",
+            "weights",
+            "dtypes",
+            "context",
+        ] {
             assert!(err.contains(needle), "{needle} not flagged: {err}");
         }
         std::fs::write(&path, b"not json")?;
@@ -537,6 +650,11 @@ mod tests {
     #[test]
     fn the_refusal_names_the_manifest_and_counts_differences() {
         let e = mismatch_error(Path::new("/m.json"), &["a".into(), "b".into()]).to_string();
-        assert!(e.contains("/m.json") && e.contains("refusing to start") && e.contains("2 difference(s)"), "{e}");
+        assert!(
+            e.contains("/m.json")
+                && e.contains("refusing to start")
+                && e.contains("2 difference(s)"),
+            "{e}"
+        );
     }
 }

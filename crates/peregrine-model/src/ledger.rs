@@ -25,15 +25,15 @@
 //! quality figure beside it is not a result.** [`Ledger::verdict`] refuses to
 //! present a saving without naming the flip-rate gate that has to qualify it.
 //!
-//! # What it does not have
+//! # The re-read column
 //!
-//! One column is **not** derivable from any counter this engine currently
-//! keeps: bytes re-read because an eviction was wrong. Distinguishing a re-read
-//! from a first read needs per-slab eviction history the warm cache does not
-//! retain. That absence is reported rather than folded silently into
-//! `from_disk`, because a missing column that looks present is worse than one
-//! that is named — see the 0.6 % figure this project has already had to publish
-//! a correction about.
+//! `WarmCache::rereads_after_eviction` has counted re-reads (a disk read of a
+//! slab the cache once held and evicted) since the eviction-history ring
+//! landed, but the ledger printed "NOT MEASURED" long after — the counter and
+//! the report were never wired together (the `[R]` defect class:
+//! written, tested, and unreachable). [`LedgerInput::rereads`] closes that:
+//! the column prints as a measured share of disk traffic, still labelled as
+//! *inside* `from_disk` rather than beside it.
 
 /// One accounting of where a run's expert bytes went.
 ///
@@ -54,6 +54,9 @@ pub struct Ledger {
     pub from_disk: u64,
     /// Speculatively read and never hit before eviction.
     pub prefetch_waste: u64,
+    /// Disk reads of slabs the cache had held and evicted — the eviction
+    /// policy's direct cost, a subset of `from_disk` (not an extra column).
+    pub reread_after_eviction: u64,
     /// Bytes per routed expert, the conversion factor for every column above.
     pub bytes_per_expert: u64,
     /// Whether every routed expert really is that size. `false` on a tiered
@@ -117,6 +120,14 @@ impl Ledger {
     /// this engine cannot source is printed as absent rather than omitted: an
     /// omitted column reads as an oversight and a fabricated one reads as a
     /// measurement, and neither is true.
+    ///
+    /// A ledger that fails [`Self::coherent`] is printed with a WARNING rather
+    /// than rendered anyway: the one thing worse than no decomposition is a
+    /// decomposition that looks exact while its columns were sampled from
+    /// different windows. [`Self::coherent`] was written as the invariant check
+    /// for exactly this and lived reachable only from tests; the report is the
+    /// one place a reader trusts the numbers, so it is the place the check
+    /// speaks.
     pub fn report(&self, tokens: u64) -> String {
         let gb = |b: u64| b as f64 / 1e9;
         let mut s = format!(
@@ -127,13 +138,21 @@ impl Ledger {
              [ledger] {:<18} {:>12.3} GB {:>10.3} GB/token\n\
              [ledger] {:<18} {:>12.3} GB {:>21}({:.1}% of disk traffic)\n",
             self.bytes_per_expert,
-            if self.uniform_expert_size { "" } else { " (ESTIMATE — tiered container, experts differ in size)" },
+            if self.uniform_expert_size {
+                ""
+            } else {
+                " (ESTIMATE — tiered container, experts differ in size)"
+            },
             "requested",
             gb(self.requested),
             self.requested_per_token(tokens) / 1e9,
             "unique (union)",
             gb(self.unique),
-            if tokens > 0 { self.unique as f64 / tokens as f64 / 1e9 } else { 0.0 },
+            if tokens > 0 {
+                self.unique as f64 / tokens as f64 / 1e9
+            } else {
+                0.0
+            },
             100.0 * self.union_saving(),
             "cache-served",
             gb(self.cache_served),
@@ -147,10 +166,29 @@ impl Ledger {
             "",
             100.0 * self.waste_share(),
         );
-        s.push_str(
-            "[ledger] re-read after eviction: NOT MEASURED — no counter distinguishes a re-read \n\
-             [ledger]   from a first read. Those bytes are inside `from disk` above, unlabelled.\n",
-        );
+        s.push_str(&format!(
+            "[ledger] {:<18} {:>12.3} GB {:>21}({:.1}% of disk traffic, inside `from disk`)\n",
+            "re-read (evicted)",
+            gb(self.reread_after_eviction),
+            "",
+            if self.from_disk > 0 {
+                100.0 * self.reread_after_eviction as f64 / self.from_disk as f64
+            } else {
+                0.0
+            },
+        ));
+        // The coherence invariant, surfaced where the numbers are consumed. The
+        // builders clamp what they can (`distinct_guard`, the re-read clamp), so
+        // a violation here means the raw counters themselves crossed windows —
+        // the state the module doc calls "looks precise and is not".
+        if !self.coherent() {
+            s.push_str(
+                "[ledger] WARNING: columns are mutually inconsistent — at least one\n\
+                 [ledger]   subset exceeds its superset, which means neighbouring\n\
+                 [ledger]   counters were sampled from different windows. Treat every\n\
+                 [ledger]   figure above as unreliable until the run is re-measured.\n",
+            );
+        }
         // The standing rule, enforced here rather than left to the reader.
         s.push_str(
             "[ledger] NOTE: every saving above is a BYTE figure with no quality figure beside it. \n\
@@ -165,11 +203,14 @@ impl Ledger {
     /// `unique` cannot exceed `requested` and `cache_served + from_disk` should
     /// account for `unique`. A violation means a counter was read from a
     /// different window than its neighbours — which produces a ledger that
-    /// looks precise and is not.
+    /// looks precise and is not. [`Ledger::report`] prints a WARNING when this
+    /// returns `false`, so the violation reaches the reader instead of only the
+    /// tests.
     pub fn coherent(&self) -> bool {
         self.unique <= self.requested
             && self.cache_served <= self.unique
             && self.prefetch_waste <= self.from_disk
+            && self.reread_after_eviction <= self.from_disk
     }
 }
 
@@ -188,6 +229,9 @@ pub struct LedgerInput {
     pub cache_misses: u64,
     /// Prefetched slabs evicted before ever being hit.
     pub prefetch_wasted: u64,
+    /// Disk reads of slabs the cache had already held once and evicted
+    /// (`WarmCache::rereads_after_eviction`).
+    pub rereads: u64,
     pub bytes_per_expert: u64,
     pub uniform_expert_size: bool,
 }
@@ -204,6 +248,9 @@ impl LedgerInput {
             cache_served: self.cache_hits.saturating_mul(b),
             from_disk: self.cache_misses.saturating_mul(b),
             prefetch_waste: self.prefetch_wasted.saturating_mul(b),
+            // A subset of `from_disk` by construction; the clamp keeps a
+            // cross-window sample from printing an over-100% share.
+            reread_after_eviction: self.rereads.min(self.cache_misses).saturating_mul(b),
             bytes_per_expert: b,
             uniform_expert_size: self.uniform_expert_size,
         }
@@ -228,6 +275,7 @@ mod tests {
             cache_hits: 50,
             cache_misses: 200,
             prefetch_wasted: 120,
+            rereads: 40,
             bytes_per_expert: 18_900_000,
             uniform_expert_size: true,
         }
@@ -239,7 +287,11 @@ mod tests {
         // that identity is what the 4.4x aggregate throughput figure rests on.
         // It had never been published as bytes, only as a throughput ratio.
         let l = input().build();
-        assert!((l.union_saving() - 0.75).abs() < 1e-9, "{}", l.union_saving());
+        assert!(
+            (l.union_saving() - 0.75).abs() < 1e-9,
+            "{}",
+            l.union_saving()
+        );
         assert!(l.coherent());
     }
 
@@ -251,7 +303,10 @@ mod tests {
         let l = input().build();
         assert!((l.waste_share() - 0.6).abs() < 1e-9, "{}", l.waste_share());
         let against_requested = l.prefetch_waste as f64 / l.requested as f64;
-        assert!(against_requested < l.waste_share(), "the wrong denominator flatters");
+        assert!(
+            against_requested < l.waste_share(),
+            "the wrong denominator flatters"
+        );
     }
 
     #[test]
@@ -260,16 +315,24 @@ mod tests {
         // byte saving with no quality figure beside it is not a result.
         let r = input().build().report(64);
         assert!(r.contains("flip-rate"), "{r}");
-        assert!(r.contains("27.9%"), "the priced-out precedent must travel with it: {r}");
+        assert!(
+            r.contains("27.9%"),
+            "the priced-out precedent must travel with it: {r}"
+        );
     }
 
     #[test]
-    fn the_column_this_engine_cannot_source_is_named_not_omitted() {
-        // An omitted column reads as an oversight; a fabricated one reads as a
-        // measurement. Neither is true, so it is printed as absent.
-        let r = input().build().report(64);
-        assert!(r.contains("NOT MEASURED"), "{r}");
-        assert!(r.contains("re-read after eviction"), "{r}");
+    fn the_reread_column_is_measured_and_labelled_as_inside_from_disk() {
+        // 40 re-read slabs against 200 misses is a 20% share, printed as a
+        // share of disk traffic and explicitly labelled as inside `from disk`
+        // rather than beside it (the bytes would otherwise double-count).
+        let l = input().build();
+        assert_eq!(l.reread_after_eviction, 40 * 18_900_000);
+        assert!(l.coherent());
+        let r = l.report(64);
+        assert!(r.contains("re-read (evicted)"), "{r}");
+        assert!(r.contains("20.0% of disk traffic"), "{r}");
+        assert!(!r.contains("NOT MEASURED"), "the counter is wired now: {r}");
     }
 
     #[test]
@@ -313,7 +376,45 @@ mod tests {
         // reason this module exists.
         let l = input().build();
         let (arith, real) = (l.requested_per_token(10), l.disk_per_token(10));
-        assert!(real < arith, "disk traffic must be below the arithmetic figure");
-        assert!((arith / real - 5.0).abs() < 1e-9, "1000 selections vs 200 disk reads");
+        assert!(
+            real < arith,
+            "disk traffic must be below the arithmetic figure"
+        );
+        assert!(
+            (arith / real - 5.0).abs() < 1e-9,
+            "1000 selections vs 200 disk reads"
+        );
+    }
+
+    #[test]
+    fn an_incoherent_ledger_warns_in_its_own_report() {
+        // The coherence check must reach the reader of the report, not only the
+        // tests: the fields are public, so a hand-assembled ledger (or a future
+        // builder that forgets a clamp) can violate the invariant, and the
+        // printed figures would otherwise look exact while describing
+        // different windows. `LedgerInput::build` clamps what it can, so the
+        // violation has to be constructed directly.
+        let mut l = input().build();
+        assert!(
+            !l.report(64).contains("WARNING"),
+            "a coherent ledger must not warn"
+        );
+        l.cache_served = l.unique + 1; // cache hit bytes beyond the unique set
+        assert!(
+            !l.coherent(),
+            "the fixture must actually violate the invariant"
+        );
+        let r = l.report(64);
+        assert!(r.contains("WARNING"), "{r}");
+        assert!(r.contains("different windows"), "{r}");
+        // The warning precedes the gate NOTE, so an operator reads
+        // "do not trust these" before the advice that presumes they are.
+        let warn = r.find("WARNING");
+        let note = r.find("flip-rate");
+        assert!(
+            warn.is_some() && note.is_some(),
+            "both lines must be present: {r}"
+        );
+        assert!(warn < note, "the warning must precede the gate NOTE: {r}");
     }
 }

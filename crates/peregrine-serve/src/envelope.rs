@@ -92,7 +92,11 @@ impl Drop for Ticket {
     fn drop(&mut self) {
         let mut cur = self.env.in_flight.load(Relaxed);
         while cur > 0 {
-            match self.env.in_flight.compare_exchange_weak(cur, cur - 1, Relaxed, Relaxed) {
+            match self
+                .env
+                .in_flight
+                .compare_exchange_weak(cur, cur - 1, Relaxed, Relaxed)
+            {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
@@ -103,7 +107,11 @@ impl Drop for Ticket {
 impl Envelope {
     /// `max_concurrent` / `memory_budget_mb` of `None` (or `0`) disable that
     /// budget; with both off every request is admitted exactly as before.
-    pub fn new(max_concurrent: Option<usize>, memory_budget_mb: Option<u64>, wait_ms: u64) -> Envelope {
+    pub fn new(
+        max_concurrent: Option<usize>,
+        memory_budget_mb: Option<u64>,
+        wait_ms: u64,
+    ) -> Envelope {
         Self::with_probe(max_concurrent, memory_budget_mb, wait_ms, proc_rss)
     }
 
@@ -118,7 +126,9 @@ impl Envelope {
             slots: max_concurrent.map(|n| Arc::new(Semaphore::new(n))),
             max_concurrent,
             wait: Duration::from_millis(wait_ms),
-            memory_budget: memory_budget_mb.filter(|&m| m > 0).map(|m| m.saturating_mul(1 << 20)),
+            memory_budget: memory_budget_mb
+                .filter(|&m| m > 0)
+                .map(|m| m.saturating_mul(1 << 20)),
             rss,
             in_flight: AtomicUsize::new(0),
             peak_in_flight: AtomicUsize::new(0),
@@ -164,7 +174,10 @@ impl Envelope {
                 // the envelope owns it): refuse now.
                 Err(TryAcquireError::NoPermits | TryAcquireError::Closed) => {
                     self.refused_concurrency.fetch_add(1, Relaxed);
-                    return Err(Refusal::Concurrency { limit, waited_ms: 0 });
+                    return Err(Refusal::Concurrency {
+                        limit,
+                        waited_ms: 0,
+                    });
                 }
             },
         };
@@ -182,7 +195,10 @@ impl Envelope {
         let now = self.in_flight.fetch_add(1, Relaxed) + 1;
         self.peak_in_flight.fetch_max(now, Relaxed);
         self.admitted.fetch_add(1, Relaxed);
-        Ok(Ticket { _permit: permit, env: Arc::clone(self) })
+        Ok(Ticket {
+            _permit: permit,
+            env: Arc::clone(self),
+        })
     }
 
     /// Admission counters and budgets.
@@ -232,7 +248,9 @@ mod tests {
     use super::*;
 
     fn rt() -> Result<tokio::runtime::Runtime, std::io::Error> {
-        tokio::runtime::Builder::new_current_thread().enable_time().build()
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
     }
 
     #[test]
@@ -242,12 +260,20 @@ mod tests {
         rt()?.block_on(async {
             let mut held = Vec::new();
             for _ in 0..100 {
-                held.push(env.admit().await.map_err(|r| std::io::Error::other(r.message()))?);
+                held.push(
+                    env.admit()
+                        .await
+                        .map_err(|r| std::io::Error::other(r.message()))?,
+                );
             }
             assert_eq!(env.admission_json()["in_flight"], json!(100));
             Ok::<_, std::io::Error>(())
         })?;
-        assert_eq!(env.admission_json()["in_flight"], json!(0), "tickets release on drop");
+        assert_eq!(
+            env.admission_json()["in_flight"],
+            json!(0),
+            "tickets release on drop"
+        );
         assert_eq!(env.admission_json()["peak_in_flight"], json!(100));
         Ok(())
     }
@@ -260,7 +286,17 @@ mod tests {
             let b = env.admit().await;
             assert!(a.is_ok() && b.is_ok());
             let c = env.admit().await;
-            assert!(matches!(c, Err(Refusal::Concurrency { limit: 2, waited_ms: 0 })), "{c:?}", c = c.as_ref().err());
+            assert!(
+                matches!(
+                    c,
+                    Err(Refusal::Concurrency {
+                        limit: 2,
+                        waited_ms: 0
+                    })
+                ),
+                "{c:?}",
+                c = c.as_ref().err()
+            );
             drop(a);
             assert!(env.admit().await.is_ok(), "a released slot admits again");
         });
@@ -274,7 +310,10 @@ mod tests {
     fn a_bounded_wait_queues_then_admits_or_refuses() -> Result<(), std::io::Error> {
         let env = Arc::new(Envelope::with_probe(Some(1), None, 200, || None));
         rt()?.block_on(async {
-            let first = env.admit().await.map_err(|r| std::io::Error::other(r.message()))?;
+            let first = env
+                .admit()
+                .await
+                .map_err(|r| std::io::Error::other(r.message()))?;
             // Released while the second waits: it is queued, then admitted.
             let releaser = async move {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -284,7 +323,10 @@ mod tests {
             assert!(second.is_ok(), "queued request admitted once a slot frees");
             // Held for the whole wait: refused after waiting.
             let third = env.admit().await;
-            assert!(matches!(third, Err(Refusal::Concurrency { waited_ms: 200, .. })));
+            assert!(matches!(
+                third,
+                Err(Refusal::Concurrency { waited_ms: 200, .. })
+            ));
             Ok::<_, std::io::Error>(())
         })?;
         assert_eq!(env.admission_json()["waited_for_slot"], json!(2));
@@ -292,7 +334,8 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_budget_refuses_with_a_clear_status_instead_of_oom() -> Result<(), std::io::Error> {
+    fn the_memory_budget_refuses_with_a_clear_status_instead_of_oom() -> Result<(), std::io::Error>
+    {
         // RSS 3 GiB against a 2 GiB budget.
         let env = Arc::new(Envelope::with_probe(None, Some(2048), 0, || Some(3 << 30)));
         rt()?.block_on(async {
@@ -301,11 +344,24 @@ mod tests {
             assert!(first.is_ok());
             let second = env.admit().await;
             let Err(refusal) = second else {
-                return Err(std::io::Error::other("over budget with work in flight must refuse"));
+                return Err(std::io::Error::other(
+                    "over budget with work in flight must refuse",
+                ));
             };
-            assert_eq!(refusal, Refusal::Memory { rss: 3 << 30, budget: 2 << 30 });
+            assert_eq!(
+                refusal,
+                Refusal::Memory {
+                    rss: 3 << 30,
+                    budget: 2 << 30
+                }
+            );
             let msg = refusal.message();
-            assert!(msg.contains("3.00 GiB") && msg.contains("2.00 GiB") && msg.contains("--memory-budget-mb 2048"), "{msg}");
+            assert!(
+                msg.contains("3.00 GiB")
+                    && msg.contains("2.00 GiB")
+                    && msg.contains("--memory-budget-mb 2048"),
+                "{msg}"
+            );
             Ok(())
         })?;
         let j = env.admission_json();

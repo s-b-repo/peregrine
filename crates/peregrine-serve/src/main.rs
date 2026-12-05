@@ -24,6 +24,7 @@ mod memo;
 mod nina_modules;
 mod omni;
 mod parity;
+mod sptc;
 mod status;
 mod tok;
 mod tools;
@@ -48,7 +49,10 @@ use tokio_stream::wrappers::ReceiverStream;
 
 /// CLI configuration.
 #[derive(Parser, Clone)]
-#[command(name = "peregrine-serve", about = "OpenAI-compatible server for peregrine")]
+#[command(
+    name = "peregrine-serve",
+    about = "OpenAI-compatible server for peregrine"
+)]
 struct Args {
     /// Model directory (config.json + *.safetensors + tokenizer.json). Falls back to $COLI_MODEL.
     #[arg(long, conflicts_with = "omni_suite")]
@@ -112,6 +116,12 @@ struct Args {
     /// `<model>/tokenizer.json`; no model weights are loaded.
     #[arg(long, value_name = "TEXT_FILE", conflicts_with = "omni_suite")]
     bench_tokenizer: Option<PathBuf>,
+    /// Server-hosted tools (`--host-tool tokenize`, repeatable): tools the
+    /// server executes itself when the model calls them, with sPTC running
+    /// pure ones speculatively while the call is still streaming (see
+    /// [`sptc`]). An unknown name is a boot error.
+    #[arg(long, value_name = "NAME")]
+    host_tool: Vec<String>,
     /// Refuse to start unless the model matches this serving manifest
     /// (weights, config, tokenizer, dtype signature, context; see
     /// docs/serving.md). Without it, startup is unchanged.
@@ -142,7 +152,7 @@ struct Args {
     #[arg(long, value_name = "SECS", default_value_t = 10)]
     status_interval_secs: u64,
     /// Print the derived lifecycle state of a status file as JSON and exit.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "parity_canary")]
     read_status: Option<PathBuf>,
     /// Print this binary's build provenance as JSON and exit.
     #[arg(long)]
@@ -182,6 +192,10 @@ struct Inner {
     envelope: Arc<envelope::Envelope>,
     /// Identity, build and profile facts for `/info` and attribution.
     info: ServerInfo,
+    /// The sPTC shadow executor when tools are hosted, `None` — with zero
+    /// footprint — otherwise. Hosted tools execute when the model's call
+    /// closes; pure ones have already run speculatively while it streamed.
+    sptc: Option<Arc<sptc::ShadowRepl>>,
 }
 
 /// What this server is: reported on `/info`, in `--attribution` fields and in
@@ -216,11 +230,6 @@ impl ServerInfo {
             .await
             .clone()
     }
-}
-
-/// This binary's build provenance.
-fn build_info() -> peregrine_core::provenance::BuildInfo {
-    peregrine_core::build_info!()
 }
 
 // ---- OpenAI request/response shapes ----
@@ -262,7 +271,9 @@ struct ChatRequest {
 impl ChatRequest {
     fn token_limit(&self) -> Result<Option<usize>, ApiError> {
         match self.max_completion_tokens.or(self.max_tokens) {
-            Some(0) => Err(ApiError::bad_request("the completion token limit must be positive")),
+            Some(0) => Err(ApiError::bad_request(
+                "the completion token limit must be positive",
+            )),
             limit => Ok(limit),
         }
     }
@@ -308,9 +319,11 @@ impl ChatMessage {
         match &self.content {
             None => String::new(),
             Some(MessageContent::Text(s)) => s.clone(),
-            Some(MessageContent::Parts(ps)) => {
-                ps.iter().filter_map(|p| p.text.as_deref()).collect::<Vec<_>>().join("")
-            }
+            Some(MessageContent::Parts(ps)) => ps
+                .iter()
+                .filter_map(|p| p.text.as_deref())
+                .collect::<Vec<_>>()
+                .join(""),
         }
     }
 }
@@ -338,11 +351,23 @@ struct ApiError {
 }
 impl ApiError {
     fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> ApiError {
-        ApiError { status, kind, message: message.into(), retry_after: None }
+        ApiError {
+            status,
+            kind,
+            message: message.into(),
+            retry_after: None,
+        }
     }
     /// A resource-envelope refusal: 503 with `Retry-After`.
     fn refused(r: &envelope::Refusal) -> ApiError {
-        ApiError { retry_after: Some(1), ..ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", r.message()) }
+        ApiError {
+            retry_after: Some(1),
+            ..ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                r.message(),
+            )
+        }
     }
     fn bad_request(m: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::BAD_REQUEST, "invalid_request_error", m)
@@ -358,9 +383,12 @@ impl IntoResponse for ApiError {
         });
         match self.retry_after {
             None => (self.status, Json(body)).into_response(),
-            Some(secs) => {
-                (self.status, [(axum::http::header::RETRY_AFTER, secs.to_string())], Json(body)).into_response()
-            }
+            Some(secs) => (
+                self.status,
+                [(axum::http::header::RETRY_AFTER, secs.to_string())],
+                Json(body),
+            )
+                .into_response(),
         }
     }
 }
@@ -388,7 +416,11 @@ fn build_prompt(messages: &[ChatMessage], tools: &[tools::ToolDef], chatml: bool
         return build_prompt_chatml(messages, tools);
     }
     let mut s = String::from("[gMASK]<sop>");
-    let preamble = if tools.is_empty() { String::new() } else { tools::render_preamble(tools) };
+    let preamble = if tools.is_empty() {
+        String::new()
+    } else {
+        tools::render_preamble(tools)
+    };
     let mut preamble_placed = preamble.is_empty();
     if !preamble_placed && !messages.iter().any(|m| m.role == "system") {
         s.push_str("<|system|>\n");
@@ -436,7 +468,11 @@ fn build_prompt(messages: &[ChatMessage], tools: &[tools::ToolDef], chatml: bool
 /// stray control tokens and degenerates the output, which is the bug this fixes.
 fn build_prompt_chatml(messages: &[ChatMessage], tools: &[tools::ToolDef]) -> String {
     let mut s = String::new();
-    let preamble = if tools.is_empty() { String::new() } else { tools::render_preamble(tools) };
+    let preamble = if tools.is_empty() {
+        String::new()
+    } else {
+        tools::render_preamble(tools)
+    };
     let mut preamble_placed = preamble.is_empty();
     // A tools block with no system turn gets its own, so the model does not read
     // it as the user quoting schemas (same rule as the GLM path).
@@ -492,7 +528,10 @@ fn build_prompt_chatml(messages: &[ChatMessage], tools: &[tools::ToolDef]) -> St
     // `COLI_QWEN_THINK=1` restores reasoning for callers who want it and will
     // budget for it: with the filter dropping the block, a small max_tokens
     // spends the whole budget on text nobody sees.
-    if !matches!(std::env::var("COLI_QWEN_THINK").as_deref(), Ok("1") | Ok("true")) {
+    if !matches!(
+        std::env::var("COLI_QWEN_THINK").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
         s.push_str("<think>\n\n</think>\n\n");
     }
     s
@@ -510,7 +549,10 @@ fn active_tools(req: &ChatRequest) -> &[tools::ToolDef] {
 /// A monotonically-unique-ish seed for the sampler without extra deps.
 fn seed() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0x9E3779B9)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E3779B9)
 }
 
 /// One request's sampling configuration, resolved and clamped.
@@ -545,20 +587,39 @@ fn submit_request(
     // still paces the client.
     let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
     let prompt: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
-    let sampler = Sampler::new(sampling.temperature, sampling.top_p, seed()).with_top_k(sampling.top_k);
+    let sampler =
+        Sampler::new(sampling.temperature, sampling.top_p, seed()).with_top_k(sampling.top_k);
     state
         .inner
         .engine
-        .submit(EngineRequest { prompt, max_new, sampler, out: tx, priority, class, attribution })
+        .submit(EngineRequest {
+            prompt,
+            max_new,
+            sampler,
+            out: tx,
+            priority,
+            class,
+            attribution,
+        })
         .map_err(|r| match r {
             // Backpressure, not failure: the backlog is at COLI_QUEUE_DEPTH and
             // the honest answer is "retry", not a queue that grows until the
             // client times out anyway.
             batch::SubmitRefused::Full => {
-                state.inner.envelope.refused_engine_queue.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "engine queue is full; retry later")
+                state
+                    .inner
+                    .envelope
+                    .refused_engine_queue
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded_error",
+                    "engine queue is full; retry later",
+                )
             }
-            batch::SubmitRefused::Down(m) => ApiError::internal(format!("batch engine is not running: {m}")),
+            batch::SubmitRefused::Down(m) => {
+                ApiError::internal(format!("batch engine is not running: {m}"))
+            }
         })?;
     Ok(rx)
 }
@@ -596,12 +657,19 @@ fn priority_from_header(v: Option<&str>) -> Priority {
 }
 
 /// Resolve + validate common generation params against the server caps.
-async fn resolve_params(state: &AppState, req: &ChatRequest) -> Result<(Vec<u32>, usize, Sampling), ApiError> {
+async fn resolve_params(
+    state: &AppState,
+    req: &ChatRequest,
+) -> Result<(Vec<u32>, usize, Sampling), ApiError> {
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("messages must not be empty"));
     }
-    let max_new = req.token_limit()?.unwrap_or(256).min(state.inner.args.max_tokens);
+    let max_new = req
+        .token_limit()?
+        .unwrap_or(256)
+        .min(state.inner.args.max_tokens);
     let (_, ids) = encode_prompt(state, req).await?;
+
     let temperature = req.temperature.unwrap_or(0.0).clamp(0.0, 2.0);
     let top_p = req.top_p.unwrap_or(0.95).clamp(0.0, 1.0);
     // `0` is "no rank cutoff", which is both the historical behaviour and what
@@ -609,15 +677,36 @@ async fn resolve_params(state: &AppState, req: &ChatRequest) -> Result<(Vec<u32>
     // the field is unsigned — so the only clamp needed is the vocabulary's own,
     // and `Sampler` applies that itself.
     let top_k = req.top_k.unwrap_or(0) as usize;
-    Ok((ids, max_new, Sampling { temperature, top_p, top_k }))
+    Ok((
+        ids,
+        max_new,
+        Sampling {
+            temperature,
+            top_p,
+            top_k,
+        },
+    ))
 }
 
-async fn encode_prompt(state: &AppState, req: &ChatRequest) -> Result<(String, Vec<u32>), ApiError> {
-    let permit = Arc::clone(&state.inner.encode_slots).try_acquire_owned().map_err(|error| {
-        peregrine_io::note_advisory_err("tokenizer admission", &error);
-        state.inner.envelope.refused_tokenizer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "overloaded_error", "tokenizer is busy")
-    })?;
+async fn encode_prompt(
+    state: &AppState,
+    req: &ChatRequest,
+) -> Result<(String, Vec<u32>), ApiError> {
+    let permit = Arc::clone(&state.inner.encode_slots)
+        .try_acquire_owned()
+        .map_err(|error| {
+            peregrine_io::note_advisory_err("tokenizer admission", &error);
+            state
+                .inner
+                .envelope
+                .refused_tokenizer
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "tokenizer is busy",
+            )
+        })?;
     let prompt = build_prompt(&req.messages, active_tools(req), state.inner.chatml_prompt);
     let tokenizer = Arc::clone(&state.inner.tokenizer);
     // Retain admission until the blocking task completes, including after a disconnect.
@@ -671,6 +760,11 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(v)
 }
 
+/// This binary's build provenance.
+fn build_info() -> peregrine_core::provenance::BuildInfo {
+    peregrine_core::build_info!()
+}
+
 /// `GET /info` — what is being served and with what: model identity (config,
 /// tokenizer and weight digests, dtype signature, context), manifest
 /// verification, build provenance, the server-wide inference profile and the
@@ -697,7 +791,11 @@ async fn info(State(state): State<AppState>) -> Json<serde_json::Value> {
 /// Whether this request asked for attribution (`X-Peregrine-Attribution`).
 fn wants_attribution(headers: &HeaderMap) -> bool {
     matches!(
-        headers.get("x-peregrine-attribution").and_then(header_utf8).map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        headers
+            .get("x-peregrine-attribution")
+            .and_then(header_utf8)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref(),
         Some("1") | Some("true") | Some("yes")
     )
 }
@@ -714,7 +812,11 @@ struct AttributionCtx {
 }
 
 impl AttributionCtx {
-    fn render(&self, served_from: &str, sink: Option<&batch::RequestAttribution>) -> serde_json::Value {
+    fn render(
+        &self,
+        served_from: &str,
+        sink: Option<&batch::RequestAttribution>,
+    ) -> serde_json::Value {
         let (admitted, prefix, kvstore) = sink.map_or((false, 0, 0), |s| s.snapshot());
         let greedy = self.sampling.temperature == 0.0;
         let memo_hit = served_from == "memo";
@@ -817,12 +919,14 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
         // Admission latency: the span between submit and becoming a Prefilling.
         // Every other latency instrument here starts counting once a request is
         // already being served, so queue time was indistinguishable from slow
-        // decode. mean_us = wait_us / admits.
+        // decode. mean_us = wait_us / admits; `checked_div` keeps that quotient
+        // and reads 0 when nothing has been admitted yet — there is no mean
+        // over zero admissions, and 0 is the metric's no-data answer.
         "queue": {
             "wait_us": t.queue_wait_us,
             "admits": t.queue_admits,
             "max_us": t.queue_wait_max_us,
-            "mean_us": if t.queue_admits > 0 { t.queue_wait_us / t.queue_admits } else { 0 },
+            "mean_us": t.queue_wait_us.checked_div(t.queue_admits).unwrap_or(0),
         },
         // CPU-package energy, or null when the host will not give up the RAPL
         // counter (root-only on most current kernels — the PLATYPUS
@@ -869,6 +973,26 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
                 t.ngram_accepted as f64 / t.ngram_proposed as f64
             } else { 0.0 },
         },
+        // sPTC (null when no tools are hosted): speculation's hit rate is the
+        // number to read. `speculated` counts enqueued guesses, `verified_hits`
+        // the ones the model's actual close confirmed — hits close to
+        // speculations with `sync_runs` low means the shadow is saving a
+        // client-visible wait per hosted call; the reverse says the pool is
+        // only burning CPU on guesses that never verify.
+        "sptc": state.inner.sptc.as_ref().map(|s| {
+            let st = s.stats();
+            serde_json::json!({
+                "tools": st.tools,
+                "speculation_enabled": st.speculation_enabled,
+                "speculated": st.speculated,
+                "verified_hits": st.verified_hits,
+                "sync_runs": st.sync_runs,
+                "hosted_calls": st.hosted_calls,
+                "rejected_input": st.rejected_input,
+                "rejected_busy": st.rejected_busy,
+                "table": { "entries": st.table_entries, "bytes": st.table_bytes, "evictions": st.table_evictions },
+            })
+        }),
         // RLM recursive refinement (COLI_RLM): passes emitted and tokens that
         // triggered at least one.
         "rlm": { "passes": t.rlm.0, "tokens_recursed": t.rlm.1 },
@@ -908,7 +1032,11 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
 async fn list_models(State(state): State<AppState>) -> Result<Json<ModelList>, ApiError> {
     Ok(Json(ModelList {
         object: "list",
-        data: vec![ModelCard { id: state.inner.model_id.clone(), object: "model", owned_by: "peregrine" }],
+        data: vec![ModelCard {
+            id: state.inner.model_id.clone(),
+            object: "model",
+            owned_by: "peregrine",
+        }],
     }))
 }
 
@@ -964,7 +1092,8 @@ async fn chat_completions(
             let stream = req.stream;
             let tool_defs = active_tools(&req).to_vec();
             let replay_tok = tokenizer.clone();
-            let frame = CompletionFrame {
+            let replay_sptc = state.inner.sptc.clone();
+            let frame = ReplayFrame {
                 completion_id: completion_id.clone(),
                 model_id: model_id.clone(),
                 created,
@@ -972,8 +1101,21 @@ async fn chat_completions(
             };
             let attr = attribution.as_ref().map(|a| a.render("memo", None));
             return tokio::task::spawn_blocking(move || {
-                let reason = if out_ids.len() == max_new { FinishReason::Length } else { FinishReason::Stop };
-                memo_response(stream, &tool_defs, &replay_tok, &out_ids, &frame, reason, attr)
+                let reason = if out_ids.len() == max_new {
+                    FinishReason::Length
+                } else {
+                    FinishReason::Stop
+                };
+                memo_response(
+                    stream,
+                    &tool_defs,
+                    &replay_tok,
+                    replay_sptc,
+                    &out_ids,
+                    &frame,
+                    reason,
+                    attr,
+                )
             })
             .await
             .map_err(|e| ApiError::internal(format!("memo replay task: {e}")))?;
@@ -983,9 +1125,24 @@ async fn chat_completions(
     // The resource envelope: a concurrency slot and memory headroom, or a
     // clear 503 now rather than an OOM later. Admits everything when no
     // budget is configured. Held until the response is complete.
-    let ticket = state.inner.envelope.admit().await.map_err(|r| ApiError::refused(&r))?;
-    let sink = attribution.as_ref().map(|_| Arc::new(batch::RequestAttribution::default()));
-    let mut rx = submit_request(&state, &ids, max_new, sampling, priority, class, sink.clone())?;
+    let ticket = state
+        .inner
+        .envelope
+        .admit()
+        .await
+        .map_err(|r| ApiError::refused(&r))?;
+    let sink = attribution
+        .as_ref()
+        .map(|_| Arc::new(batch::RequestAttribution::default()));
+    let mut rx = submit_request(
+        &state,
+        &ids,
+        max_new,
+        sampling,
+        priority,
+        class,
+        sink.clone(),
+    )?;
 
     if req.stream {
         // SSE: an async task decodes engine token ids into text deltas and pushes
@@ -997,6 +1154,7 @@ async fn chat_completions(
         // The schemas outlive the request body here: the filter types arguments
         // from them, and the spawned task owns everything it touches.
         let stream_tools: Vec<tools::ToolDef> = active_tools(&req).to_vec();
+        let sptc = state.inner.sptc.clone();
         tokio::spawn(async move {
             let mut dec = tokenizer.stream();
             let mut out_ids: Vec<u32> = Vec::new();
@@ -1004,9 +1162,25 @@ async fn chat_completions(
             // through the filter before any of it becomes a delta: a client must
             // never see half a `<tool_call>`.
             let mut filter = tools::OutputFilter::with_tools(&stream_tools);
+            // sPTC: while a hosted tool's call is still streaming, its complete
+            // argument pairs are speculated in the background. `None` (no tools
+            // hosted) makes both call sites no-ops on a code path that is
+            // otherwise untouched.
+            let mut spec = sptc::Speculator::new();
             let mut emitted_calls = 0usize;
             // OpenAI clients expect the role in the first chunk.
-            if sse_tx.send(Ok(chunk_event(&cid, &mid, created, None, Some("assistant"), None))).await.is_err() {
+            if sse_tx
+                .send(Ok(chunk_event(
+                    &cid,
+                    &mid,
+                    created,
+                    None,
+                    Some("assistant"),
+                    None,
+                )))
+                .await
+                .is_err()
+            {
                 return; // client disconnected before the first frame
             }
             let reason = loop {
@@ -1023,10 +1197,22 @@ async fn chat_completions(
                             continue; // token only extended an unfinished character
                         }
                         let delta = filter.push(&decoded);
+                        if let Some(shadow) = &sptc {
+                            spec.observe(shadow, &filter);
+                        }
                         for c in filter.take_calls() {
                             let call = c.to_openai(emitted_calls, &call_id(&cid, emitted_calls));
+                            let call = if let Some(shadow) = &sptc {
+                                shadow.attach_result(call, &c)
+                            } else {
+                                call
+                            };
                             emitted_calls += 1;
-                            if sse_tx.send(Ok(tool_call_chunk_event(&cid, &mid, created, call))).await.is_err() {
+                            if sse_tx
+                                .send(Ok(tool_call_chunk_event(&cid, &mid, created, call)))
+                                .await
+                                .is_err()
+                            {
                                 return; // client disconnected
                             }
                         }
@@ -1041,7 +1227,10 @@ async fn chat_completions(
                     EngineOut::Finished(reason) => break reason,
                     EngineOut::Error(m) => {
                         if sse_tx.send(Ok(sse_error(&m))).await.is_err() {
-                            peregrine_core::note_advisory_err("SSE error event", &"client already disconnected");
+                            peregrine_core::note_advisory_err(
+                                "SSE error event",
+                                &"client already disconnected",
+                            );
                         }
                         return;
                     }
@@ -1050,7 +1239,11 @@ async fn chat_completions(
             let decoded_tail = match dec.finish(&tokenizer, &out_ids) {
                 Ok(text) => text,
                 Err(error) => {
-                    if sse_tx.send(Ok(sse_error(&error.to_string()))).await.is_err() {
+                    if sse_tx
+                        .send(Ok(sse_error(&error.to_string())))
+                        .await
+                        .is_err()
+                    {
                         peregrine_core::note_advisory_err("SSE decode error", &error);
                     }
                     return;
@@ -1077,52 +1270,86 @@ async fn chat_completions(
             // A call closed only by end-of-generation still reaches the client.
             for c in filter.take_calls() {
                 let call = c.to_openai(emitted_calls, &call_id(&cid, emitted_calls));
+                let call = if let Some(shadow) = &sptc {
+                    shadow.attach_result(call, &c)
+                } else {
+                    call
+                };
                 emitted_calls += 1;
-                hung_up = hung_up || sse_tx.send(Ok(tool_call_chunk_event(&cid, &mid, created, call))).await.is_err();
+                hung_up = hung_up
+                    || sse_tx
+                        .send(Ok(tool_call_chunk_event(&cid, &mid, created, call)))
+                        .await
+                        .is_err();
             }
-            let finish = if emitted_calls > 0 { "tool_calls" } else { reason.as_str() };
-            let attr = attribution.as_ref().map(|a| a.render("engine", sink.as_deref()));
+            let finish = if emitted_calls > 0 {
+                "tool_calls"
+            } else {
+                reason.as_str()
+            };
+            let attr = attribution
+                .as_ref()
+                .map(|a| a.render("engine", sink.as_deref()));
             if hung_up
-                || sse_tx.send(Ok(finish_event(&cid, &mid, created, finish, attr))).await.is_err()
-                || sse_tx.send(Ok(Event::default().data("[DONE]"))).await.is_err()
+                || sse_tx
+                    .send(Ok(finish_event(&cid, &mid, created, finish, attr)))
+                    .await
+                    .is_err()
+                || sse_tx
+                    .send(Ok(Event::default().data("[DONE]")))
+                    .await
+                    .is_err()
             {
-                peregrine_core::note_advisory_err("SSE stream tail", &"client disconnected before [DONE]");
+                peregrine_core::note_advisory_err(
+                    "SSE stream tail",
+                    &"client disconnected before [DONE]",
+                );
             }
             // The envelope slot lives exactly as long as the generation (an
             // early return above releases it the same way, by drop).
             drop(ticket);
         });
         let stream = ReceiverStream::new(sse_rx);
-        Ok(Sse::new(stream).keep_alive(KeepAlive::default()).into_response())
+        Ok(Sse::new(stream)
+            .keep_alive(KeepAlive::default())
+            .into_response())
     } else {
-        // Non-streaming: collect the whole token stream, decode once, one JSON body.
+        // Non-streaming: collect the whole token stream, decode once, one JSON
+        // body. The loop exits on `Finished` (the reason) and propagates an
+        // engine error; a dropped channel is an "ended early" error.
         let mut out_ids: Vec<u32> = Vec::new();
         let reason = loop {
-            let msg = rx.recv().await.ok_or_else(|| ApiError::internal("inference ended before completion"))?;
+            let msg = rx
+                .recv()
+                .await
+                .ok_or_else(|| ApiError::internal("inference ended before completion"))?;
             match msg {
                 EngineOut::Token(t) => out_ids.push(t),
                 EngineOut::Finished(reason) => break reason,
                 EngineOut::Error(m) => return Err(ApiError::internal(m)),
             }
         };
-        let (text, out_ids) = tokio::task::spawn_blocking(move || {
-            tokenizer.decode(&out_ids).map(|text| (text, out_ids))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("decode task: {e}")))?
-        .map_err(ApiError::from)?;
-        drop(ticket);
-        let (text, calls) = split_output(&text, active_tools(&req));
-        let n_out = out_ids.len();
+        // The stream closed without an error, so this completion is whole and
+        // may be memoized. The error arm above returns instead, so a failed
+        // generation is never stored.
         if let Some(key) = memo_key {
-            state.inner.memo.lock().insert(key, out_ids);
+            state.inner.memo.lock().insert(key, out_ids.clone());
         }
-        let frame = CompletionFrame { completion_id, model_id, created, prompt_tokens };
-        let mut body = json_completion(&text, &calls, &frame, n_out, reason);
+        let n_out = out_ids.len();
+        // Decode is CPU-bound like encode (and takes a shard lock like it), so
+        // it belongs on the blocking pool for the same reason as encode.
+        let decoded = tokio::task::spawn_blocking(move || tokenizer.decode(&out_ids))
+            .await
+            .map_err(|e| ApiError::internal(format!("decode task: {e}")))?;
+        let (text, calls) = split_output(&tk(decoded)?, active_tools(&req));
+        let frame = ReplayFrame { completion_id, model_id, created, prompt_tokens };
+        let mut body =
+            json_completion(&text, &calls, state.inner.sptc.as_deref(), &frame, n_out, reason);
         if let Some(a) = &attribution {
             body["peregrine"] = a.render("engine", sink.as_deref());
         }
-        Ok(Json(body).into_response())
+        drop(ticket);
+        return Ok(Json(body).into_response());
     }
 }
 
@@ -1160,47 +1387,83 @@ async fn debug_tokenize(
 }
 
 /// The OpenAI `chat.completion` body. Shared by the generated and memoized paths so
-/// a replayed response cannot drift in shape from a fresh one.
+/// a replayed response cannot drift in shape from a fresh one. `sptc` resolves
+/// hosted tools' results into the calls (identically on both paths — a pure
+/// tool answers the same from a speculation, a synchronous run, or a replay).
+/// The wire identity rides in one [`ReplayFrame`] rather than as four positional
+/// fields — the same shape a caller silently transposes.
 fn json_completion(
     text: &str,
     calls: &[tools::ParsedCall],
-    frame: &CompletionFrame,
+    sptc: Option<&sptc::ShadowRepl>,
+    frame: &ReplayFrame,
     completion_tokens: usize,
     reason: FinishReason,
 ) -> serde_json::Value {
-    let CompletionFrame { completion_id, model_id, created, prompt_tokens } = frame;
+    // Fields are read through `frame` below (the body also formats each one
+    // into wire positions), so the destructure binds nothing it does not use.
+    let _ = frame;
     let mut message = serde_json::Map::new();
     message.insert("role".into(), serde_json::json!("assistant"));
     // `content` stays present-but-null when the turn was only tool calls: a
     // client that reads `content` unconditionally gets null, not the markup.
     message.insert(
         "content".into(),
-        if text.trim().is_empty() && !calls.is_empty() { serde_json::Value::Null } else { serde_json::json!(text) },
+        if text.trim().is_empty() && !calls.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(text)
+        },
     );
     if !calls.is_empty() {
-        let arr: Vec<serde_json::Value> =
-            calls.iter().enumerate().map(|(i, c)| c.to_openai(i, &call_id(completion_id, i))).collect();
+        let arr: Vec<serde_json::Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let openai = c.to_openai(i, &call_id(&frame.completion_id, i));
+                match sptc {
+                    Some(shadow) => shadow.attach_result(openai, c),
+                    None => openai,
+                }
+            })
+            .collect();
         message.insert("tool_calls".into(), serde_json::Value::Array(arr));
     }
     // A turn with calls finishes as `tool_calls`; agent clients branch on this
     // rather than on the presence of the array.
-    let finish = if calls.is_empty() { reason.as_str() } else { "tool_calls" };
+    let finish = if calls.is_empty() {
+        reason.as_str()
+    } else {
+        "tool_calls"
+    };
     serde_json::json!({
-        "id": completion_id,
+        "id": &frame.completion_id,
         "object": "chat.completion",
-        "created": created,
-        "model": model_id,
+        "created": frame.created,
+        "model": &frame.model_id,
         "choices": [{
             "index": 0,
             "message": serde_json::Value::Object(message),
             "finish_reason": finish
         }],
         "usage": {
-            "prompt_tokens": prompt_tokens,
+            "prompt_tokens": frame.prompt_tokens,
             "completion_tokens": completion_tokens,
-            "total_tokens": *prompt_tokens + completion_tokens
+            "total_tokens": frame.prompt_tokens + completion_tokens
         }
     })
+}
+
+/// The wire identity one response is framed with: the completion id, model id,
+/// timestamp, and prompt-token count that go into the OpenAI body and every
+/// tool-call id. Built fresh for a generated response and rebuilt for a memo
+/// replay — always *this* request's identifiers and timestamp, never the
+/// original's (see [`memo_response`]).
+struct ReplayFrame {
+    completion_id: String,
+    model_id: String,
+    created: u64,
+    prompt_tokens: usize,
 }
 
 /// Serve a memoized completion in whichever wire format this request asked for.
@@ -1213,22 +1476,16 @@ fn json_completion(
 ///
 /// The SSE path re-chunks through the same [`tok::IncrementalDecoder`] as a live
 /// stream, so a multi-byte character is split across deltas identically. It is sent
-/// as one ready-made stream with no engine behind it.
-/// The framing a memo replay rebuilds — always *this* request's identifiers and
-/// timestamp, never the original's (see [`memo_response`]).
-struct CompletionFrame {
-    completion_id: String,
-    model_id: String,
-    created: u64,
-    prompt_tokens: usize,
-}
-
+/// as one ready-made stream with no engine behind it. Hosted tools resolve their
+/// results on this path too, exactly as the live streaming task does — a replay
+/// must not drift in shape from a fresh stream.
 fn memo_response(
     stream: bool,
     tool_defs: &[tools::ToolDef],
     tokenizer: &TokenBackend,
+    sptc: Option<Arc<sptc::ShadowRepl>>,
     out_ids: &[u32],
-    frame: &CompletionFrame,
+    frame: &ReplayFrame,
     reason: FinishReason,
     attribution: Option<serde_json::Value>,
 ) -> Result<Response, ApiError> {
@@ -1236,14 +1493,21 @@ fn memo_response(
     let created = frame.created;
     if !stream {
         let (text, calls) = split_output(&tk(tokenizer.decode(out_ids))?, tool_defs);
-        let mut body = json_completion(&text, &calls, frame, out_ids.len(), reason);
+        let mut body =
+            json_completion(&text, &calls, sptc.as_deref(), frame, out_ids.len(), reason);
         if let Some(a) = attribution {
             body["peregrine"] = a;
         }
         return Ok(Json(body).into_response());
     }
-    let mut events: Vec<Result<Event, std::convert::Infallible>> =
-        vec![Ok(chunk_event(completion_id, model_id, created, None, Some("assistant"), None))];
+    let mut events: Vec<Result<Event, std::convert::Infallible>> = vec![Ok(chunk_event(
+        completion_id,
+        model_id,
+        created,
+        None,
+        Some("assistant"),
+        None,
+    ))];
     let mut dec = tokenizer.stream();
     // The replay runs through the same filter as a live stream, so a memoized
     // tool call comes back as a call and not as the markup that produced it.
@@ -1257,11 +1521,32 @@ fn memo_response(
         let delta = filter.push(&decoded);
         for c in filter.take_calls() {
             let call = c.to_openai(emitted_calls, &call_id(completion_id, emitted_calls));
+            // Hosted tools resolve here exactly as on the live streaming path:
+            // a replay that dropped `peregrine_result` would serve the same
+            // completion in a different shape depending on whether it was
+            // memoized.
+            let call = if let Some(shadow) = &sptc {
+                shadow.attach_result(call, &c)
+            } else {
+                call
+            };
             emitted_calls += 1;
-            events.push(Ok(tool_call_chunk_event(completion_id, model_id, created, call)));
+            events.push(Ok(tool_call_chunk_event(
+                completion_id,
+                model_id,
+                created,
+                call,
+            )));
         }
         if !delta.is_empty() {
-            events.push(Ok(chunk_event(completion_id, model_id, created, Some(&delta), None, None)));
+            events.push(Ok(chunk_event(
+                completion_id,
+                model_id,
+                created,
+                Some(&delta),
+                None,
+                None,
+            )));
         }
     }
     let tail = {
@@ -1271,17 +1556,46 @@ fn memo_response(
         t
     };
     if !tail.is_empty() {
-        events.push(Ok(chunk_event(completion_id, model_id, created, Some(&tail), None, None)));
+        events.push(Ok(chunk_event(
+            completion_id,
+            model_id,
+            created,
+            Some(&tail),
+            None,
+            None,
+        )));
     }
     for c in filter.take_calls() {
         let call = c.to_openai(emitted_calls, &call_id(completion_id, emitted_calls));
+        let call = if let Some(shadow) = &sptc {
+            shadow.attach_result(call, &c)
+        } else {
+            call
+        };
         emitted_calls += 1;
-        events.push(Ok(tool_call_chunk_event(completion_id, model_id, created, call)));
+        events.push(Ok(tool_call_chunk_event(
+            completion_id,
+            model_id,
+            created,
+            call,
+        )));
     }
-    let finish = if emitted_calls > 0 { "tool_calls" } else { reason.as_str() };
-    events.push(Ok(finish_event(completion_id, model_id, created, finish, attribution)));
+    let finish = if emitted_calls > 0 {
+        "tool_calls"
+    } else {
+        reason.as_str()
+    };
+    events.push(Ok(finish_event(
+        completion_id,
+        model_id,
+        created,
+        finish,
+        attribution,
+    )));
     events.push(Ok(Event::default().data("[DONE]")));
-    Ok(Sse::new(tokio_stream::iter(events)).keep_alive(KeepAlive::default()).into_response())
+    Ok(Sse::new(tokio_stream::iter(events))
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 /// Split a whole generation into visible text and tool calls. The one-shot
@@ -1298,13 +1612,19 @@ fn split_output(raw: &str, tool_defs: &[tools::ToolDef]) -> (String, Vec<tools::
 /// response and stable between the streaming and non-streaming renderings of
 /// the same generation — a client correlates its tool result against this.
 fn call_id(completion_id: &str, index: usize) -> String {
-    format!("call_{}_{index}", completion_id.trim_start_matches("chatcmpl-"))
+    format!(
+        "call_{}_{index}",
+        completion_id.trim_start_matches("chatcmpl-")
+    )
 }
 
 /// Wall-clock seconds since the epoch, for the OpenAI `created` field.
 fn unix_seconds() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// One streaming chunk in OpenAI `chat.completion.chunk` shape. `id`/`created`
@@ -1323,7 +1643,13 @@ fn chunk_event(
 
 /// The closing chunk. With `attribution` it carries one extra top-level
 /// `peregrine` field; without it, it is exactly `chunk_event`'s finish chunk.
-fn finish_event(id: &str, model_id: &str, created: u64, finish: &str, attribution: Option<serde_json::Value>) -> Event {
+fn finish_event(
+    id: &str,
+    model_id: &str,
+    created: u64,
+    finish: &str,
+    attribution: Option<serde_json::Value>,
+) -> Event {
     let mut payload = chunk_payload(id, model_id, created, None, None, Some(finish));
     if let Some(a) = attribution {
         payload["peregrine"] = a;
@@ -1393,7 +1719,10 @@ fn sse_error(message: &str) -> Event {
 /// Correctness is the parity test suite's job (`tests/tokenizer_parity.rs`,
 /// HF oracle as a dev-dependency); this only measures throughput. Numbers are
 /// local to this box; no docs-level claims.
-fn bench_tokenizer(model_dir: &std::path::Path, file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+fn bench_tokenizer(
+    model_dir: &std::path::Path,
+    file: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     let json = peregrine_io::read_file(&model_dir.join("tokenizer.json"))?;
     let text = String::from_utf8_lossy(&peregrine_io::read_file(file)?).into_owned();
     let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
@@ -1480,7 +1809,11 @@ fn bench_tokenizer(model_dir: &std::path::Path, file: &std::path::Path) -> Resul
     // instance) and is inherently a single observation; p2 is the steady
     // state a long batch run sees, best of PASSES.
     let t0 = std::time::Instant::now();
-    let par_ids: usize = giga.encode_batch(&docs, workers).iter().map(|v| v.len()).sum();
+    let par_ids: usize = giga
+        .encode_batch(&docs, workers)
+        .iter()
+        .map(|v| v.len())
+        .sum();
     let par_s = t0.elapsed().as_secs_f64();
     println!(
         "gigatoken/par{workers:<2} p1: {:8.2} MB/s  ({} docs, {par_ids} ids, {par_s:.3}s)",
@@ -1491,7 +1824,11 @@ fn bench_tokenizer(model_dir: &std::path::Path, file: &std::path::Path) -> Resul
     let mut par_ids = 0usize;
     for _ in 0..PASSES {
         let t0 = std::time::Instant::now();
-        par_ids = giga.encode_batch(&docs, workers).iter().map(|v| v.len()).sum();
+        par_ids = giga
+            .encode_batch(&docs, workers)
+            .iter()
+            .map(|v| v.len())
+            .sum();
         par_s = par_s.min(t0.elapsed().as_secs_f64());
     }
     println!(
@@ -1523,7 +1860,10 @@ fn install_moe_engine() {
         }
         _ => return,
     }
-    let depth: u32 = std::env::var("COLI_IO_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    let depth: u32 = std::env::var("COLI_IO_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     match peregrine_sched::SchedEngine::new(depth) {
         Ok(engine) => {
             if peregrine_model::concurrent::install_moe_engine(Box::new(engine)) {
@@ -1547,7 +1887,10 @@ async fn bind(host: &str, port: u16) -> Result<tokio::net::TcpListener, std::io:
         .and_then(|name| name.strip_suffix(']'))
         .unwrap_or(host);
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
-    eprintln!("peregrine-serve listening on http://{}", listener.local_addr()?);
+    eprintln!(
+        "peregrine-serve listening on http://{}",
+        listener.local_addr()?
+    );
     Ok(listener)
 }
 
@@ -1579,12 +1922,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Some(path) = &args.read_status {
-        println!("{}", serde_json::to_string_pretty(&status::describe(path)?)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&status::describe(path)?)?
+        );
         return Ok(());
     }
     if args.max_tokens == 0 || args.max_prompt_tokens == 0 || args.max_batch == 0 {
         Args::command()
-            .error(clap::error::ErrorKind::ValueValidation, "token limits and batch size must be positive")
+            .error(
+                clap::error::ErrorKind::ValueValidation,
+                "token limits and batch size must be positive",
+            )
             .exit();
     }
     if let Some(bundle) = &args.omni_suite {
@@ -1633,9 +1982,18 @@ fn kv_dtype_name() -> String {
 /// The compute pool width as `peregrine-par` resolves it: `COLI_PAR_THREADS`,
 /// else `min(cores, 16)`.
 fn par_threads() -> (usize, &'static str) {
-    match std::env::var("COLI_PAR_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n >= 1) {
+    match std::env::var("COLI_PAR_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
         Some(n) => (n, "COLI_PAR_THREADS"),
-        None => (std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(4), "default"),
+        None => (
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(16))
+                .unwrap_or(4),
+            "default",
+        ),
     }
 }
 
@@ -1669,8 +2027,16 @@ fn server_profile(
 }
 
 /// `--write-serving-manifest`: hash the model directory and pin it.
-fn write_manifest(dir: &std::path::Path, out: &std::path::Path, model_id: &str, args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("peregrine-serve: hashing {} for a serving manifest (reads every weight byte)", dir.display());
+fn write_manifest(
+    dir: &std::path::Path,
+    out: &std::path::Path,
+    model_id: &str,
+    args: &Args,
+) -> Result<(), Box<dyn std::error::Error>> {
+    eprintln!(
+        "peregrine-serve: hashing {} for a serving manifest (reads every weight byte)",
+        dir.display()
+    );
     let t0 = std::time::Instant::now();
     let id = identity::ModelIdentity::compute(dir, true)?;
     let secs = t0.elapsed().as_secs_f64();
@@ -1695,7 +2061,10 @@ fn write_manifest(dir: &std::path::Path, out: &std::path::Path, model_id: &str, 
 }
 
 /// `--parity-canary`: run every reuse path on the model and report.
-async fn run_parity_canary(dir: &std::path::Path, tokens: usize) -> Result<(), Box<dyn std::error::Error>> {
+async fn run_parity_canary(
+    dir: &std::path::Path,
+    tokens: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let d = dir.to_path_buf();
     let report = tokio::task::spawn_blocking(move || -> Result<parity::ParityReport, Error> {
         let vocab = peregrine_core::Cfg::load(&d)?.vocab as usize;
@@ -1751,7 +2120,10 @@ async fn serve_native(
         return Ok(None);
     }
     let model_id = args.model_id.take().unwrap_or_else(|| {
-        dir.file_name().map_or_else(|| "peregrine".into(), |name| name.to_string_lossy().into_owned())
+        dir.file_name().map_or_else(
+            || "peregrine".into(),
+            |name| name.to_string_lossy().into_owned(),
+        )
     });
     if let Some(out) = &args.write_serving_manifest {
         write_manifest(&dir, out, &model_id, &args)?;
@@ -1762,7 +2134,11 @@ async fn serve_native(
         return Ok(None);
     }
     // Parsed before the weights load, so a malformed manifest fails fast.
-    let manifest = args.serving_manifest.as_deref().map(identity::Manifest::load).transpose()?;
+    let manifest = args
+        .serving_manifest
+        .as_deref()
+        .map(identity::Manifest::load)
+        .transpose()?;
     if let Some(s) = &status {
         s.set(RunState::Loading);
     }
@@ -1777,7 +2153,25 @@ async fn serve_native(
     if let Some(name) = model.apply_predictor_override() {
         eprintln!("peregrine-serve: prefetch predictor = {name} (COLI_PREDICT_SOURCE)");
     }
-    let tokenizer = TokenBackend::load(&dir).map_err(|e| format!("tokenizer: {e}"))?;
+    let tokenizer = Arc::new(TokenBackend::load(&dir).map_err(|e| format!("tokenizer: {e}"))?);
+    // sPTC: hosted tools + the shadow executor. Inert (None) unless
+    // --host-tool names at least one tool; speculation is the COLI_SPTC kill
+    // switch's to veto. Built after the tokenizer because the hosted set is
+    // the tokenizer-query family.
+    let sptc =
+        sptc::ShadowRepl::from_args(&args.host_tool, &tokenizer, sptc::speculation_enabled())?;
+    if let Some(shadow) = &sptc {
+        let st = shadow.stats();
+        eprintln!(
+            "[sptc] hosting tools: {}; speculation {}",
+            st.tools.join(", "),
+            if st.speculation_enabled {
+                "on (COLI_SPTC)"
+            } else {
+                "off (COLI_SPTC=0)"
+            }
+        );
+    }
     // Capture the prompt dialect before the model moves into the engine thread.
     let chatml_prompt = model.uses_chatml_prompt();
     let prefix_cachable = model.prefix_cachable();
@@ -1799,22 +2193,31 @@ async fn serve_native(
         }
         let hash = m.needs_weight_hashes();
         if hash {
-            eprintln!("peregrine-serve: verifying serving manifest {} (hashing weights in full)", path.display());
+            eprintln!(
+                "peregrine-serve: verifying serving manifest {} (hashing weights in full)",
+                path.display()
+            );
         }
         let d = dir.clone();
         let t0 = std::time::Instant::now();
-        let id = tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&d, hash)).await??;
+        let id = tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&d, hash))
+            .await??;
         // Measured read+hash throughput of the installed media — the figure
         // that decides whether full digests are affordable at every start.
         let hash_seconds = t0.elapsed().as_secs_f64();
         let hashed_bytes = if hash { id.weight_bytes() } else { 0 };
         let mut problems = m.verify(&id, &served);
         // What was hashed must be what the engine opened.
-        let loaded: std::collections::BTreeSet<String> =
-            model.checkpoint_shards().map(|(p, _)| identity::shard_name(&dir, p)).collect();
-        let hashed: std::collections::BTreeSet<String> = id.shards.iter().map(|s| s.file.clone()).collect();
+        let loaded: std::collections::BTreeSet<String> = model
+            .checkpoint_shards()
+            .map(|(p, _)| identity::shard_name(&dir, p))
+            .collect();
+        let hashed: std::collections::BTreeSet<String> =
+            id.shards.iter().map(|s| s.file.clone()).collect();
         if loaded != hashed {
-            problems.push(format!("the engine opened shards {loaded:?} but identity resolved {hashed:?}"));
+            problems.push(format!(
+                "the engine opened shards {loaded:?} but identity resolved {hashed:?}"
+            ));
         }
         if !problems.is_empty() {
             return Err(identity::mismatch_error(path, &problems).into());
@@ -1839,7 +2242,8 @@ async fn serve_native(
         identity_json = Some(id.to_json(&model_id));
     } else if args.attribution || status.is_some() {
         let d = dir.clone();
-        match tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&d, false)).await {
+        match tokio::task::spawn_blocking(move || identity::ModelIdentity::compute(&d, false)).await
+        {
             Ok(Ok(id)) => identity_json = Some(id.to_json(&model_id)),
             Ok(Err(e)) => peregrine_core::note_advisory_err("model identity", &e),
             Err(e) => peregrine_core::note_advisory_err("model identity task", &e),
@@ -1854,8 +2258,15 @@ async fn serve_native(
 
     let listener = bind(&args.host, args.port).await?;
     let api_key = args.api_key.take().map(Arc::<str>::from);
-    let envelope = Arc::new(envelope::Envelope::new(args.max_concurrent, args.memory_budget_mb, args.admission_wait_ms));
-    if let (Some(budget), Some(rss)) = (args.memory_budget_mb, peregrine_io::mem::proc_memory().rss_bytes) {
+    let envelope = Arc::new(envelope::Envelope::new(
+        args.max_concurrent,
+        args.memory_budget_mb,
+        args.admission_wait_ms,
+    ));
+    if let (Some(budget), Some(rss)) = (
+        args.memory_budget_mb,
+        peregrine_io::mem::proc_memory().rss_bytes,
+    ) {
         if rss >= budget.saturating_mul(1 << 20) {
             eprintln!(
                 "peregrine-serve: resident set after load is {} MiB, already at or above --memory-budget-mb {budget}; \
@@ -1866,10 +2277,21 @@ async fn serve_native(
     }
     if let Some(s) = &status {
         s.attach_envelope(Arc::clone(&envelope));
-        s.set_extra("model", identity_json.clone().unwrap_or_else(|| serde_json::json!({"id": model_id})));
-        s.set_extra("manifest", manifest_summary.clone().unwrap_or(serde_json::Value::Null));
+        s.set_extra(
+            "model",
+            identity_json
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"id": model_id})),
+        );
+        s.set_extra(
+            "manifest",
+            manifest_summary.clone().unwrap_or(serde_json::Value::Null),
+        );
         s.set_extra("build", build_info().summary_json());
-        s.set_extra("listen", serde_json::json!(listener.local_addr().map(|a| a.to_string()).ok()));
+        s.set_extra(
+            "listen",
+            serde_json::json!(listener.local_addr().map(|a| a.to_string()).ok()),
+        );
     }
     let server_info = ServerInfo {
         model_dir: dir.clone(),
@@ -1882,7 +2304,7 @@ async fn serve_native(
     let state = AppState {
         inner: Arc::new(Inner {
             engine,
-            tokenizer: Arc::new(tokenizer),
+            tokenizer,
             encode_slots: Arc::new(Semaphore::new(args.max_batch.clamp(4, 64))),
             model_id,
             args,
@@ -1890,6 +2312,7 @@ async fn serve_native(
             chatml_prompt,
             envelope,
             info: server_info,
+            sptc,
         }),
     };
 
@@ -1997,24 +2420,32 @@ mod tests {
     }
 
     #[test]
-    fn the_preamble_lands_in_the_first_system_turn_and_only_there(
-    ) -> Result<(), serde_json::Error> {
+    fn the_preamble_lands_in_the_first_system_turn_and_only_there() -> Result<(), serde_json::Error>
+    {
         let m = msgs(json!([
             {"role": "system", "content": "you are first"},
             {"role": "system", "content": "you are second"},
             {"role": "user", "content": "hi"}
         ]))?;
         let p = build_prompt(&m, &tool_defs()?, false);
-        assert_eq!(p.matches("# Tools").count(), 1, "exactly one preamble:\n{p}");
+        assert_eq!(
+            p.matches("# Tools").count(),
+            1,
+            "exactly one preamble:\n{p}"
+        );
         let first = p.find("you are first").unwrap_or(usize::MAX);
         let tools_at = p.find("# Tools").unwrap_or(usize::MAX);
         let second = p.find("you are second").unwrap_or(usize::MAX);
-        assert!(first < tools_at && tools_at < second, "preamble belongs to the FIRST system turn:\n{p}");
+        assert!(
+            first < tools_at && tools_at < second,
+            "preamble belongs to the FIRST system turn:\n{p}"
+        );
         Ok(())
     }
 
     #[test]
-    fn chatml_preclosed_reasoning_so_the_filter_has_something_to_emit() -> Result<(), serde_json::Error> {
+    fn chatml_preclosed_reasoning_so_the_filter_has_something_to_emit(
+    ) -> Result<(), serde_json::Error> {
         let m = msgs(json!([{"role": "user", "content": "Hi"}]))?;
         let p = build_prompt(&m, &[], true);
         assert!(
@@ -2045,11 +2476,23 @@ mod tests {
         // already closed (see `chatml_preclosed_reasoning_so_the_filter_has_
         // something_to_emit` for why that closure is load-bearing rather than
         // cosmetic).
-        assert!(p.contains("<|im_start|>system\nbe terse<|im_end|>\n"), "system turn:\n{p}");
-        assert!(p.contains("<|im_start|>user\nhi<|im_end|>\n"), "user turn:\n{p}");
-        assert!(p.contains("<|im_start|>assistant\n"), "assistant turn:\n{p}");
+        assert!(
+            p.contains("<|im_start|>system\nbe terse<|im_end|>\n"),
+            "system turn:\n{p}"
+        );
+        assert!(
+            p.contains("<|im_start|>user\nhi<|im_end|>\n"),
+            "user turn:\n{p}"
+        );
+        assert!(
+            p.contains("<|im_start|>assistant\n"),
+            "assistant turn:\n{p}"
+        );
         // Never GLM's control tokens — feeding those to Qwen is the bug this fixes.
-        assert!(!p.contains("[gMASK]") && !p.contains("<sop>") && !p.contains("<|user|>"), "no GLM markup:\n{p}");
+        assert!(
+            !p.contains("[gMASK]") && !p.contains("<sop>") && !p.contains("<|user|>"),
+            "no GLM markup:\n{p}"
+        );
         Ok(())
     }
 
@@ -2060,21 +2503,29 @@ mod tests {
         let m = msgs(json!([{"role": "user", "content": "hi"}]))?;
         let with = build_prompt(&m, &tool_defs()?, false);
         let without = build_prompt(&m, &[], false);
-        assert!(with.contains("<|system|>"), "tools with no system turn must synthesize one:\n{with}");
+        assert!(
+            with.contains("<|system|>"),
+            "tools with no system turn must synthesize one:\n{with}"
+        );
         assert!(with.contains("# Tools"), "{with}");
-        assert!(!without.contains("<|system|>"), "no tools must not invent a system turn:\n{without}");
+        assert!(
+            !without.contains("<|system|>"),
+            "no tools must not invent a system turn:\n{without}"
+        );
         Ok(())
     }
 
     #[test]
-    fn a_tool_result_replays_as_an_observation_not_a_user_turn(
-    ) -> Result<(), serde_json::Error> {
+    fn a_tool_result_replays_as_an_observation_not_a_user_turn() -> Result<(), serde_json::Error> {
         let m = msgs(json!([
             {"role": "user", "content": "read it"},
             {"role": "tool", "content": "file contents"}
         ]))?;
         let p = build_prompt(&m, &[], false);
-        assert!(p.contains("<|observation|>\n<tool_response>\nfile contents\n</tool_response>"), "{p}");
+        assert!(
+            p.contains("<|observation|>\n<tool_response>\nfile contents\n</tool_response>"),
+            "{p}"
+        );
         Ok(())
     }
 
@@ -2083,8 +2534,14 @@ mod tests {
     ) -> Result<(), serde_json::Error> {
         let m = msgs(json!([{"role": "<|system|>evil", "content": "hi"}]))?;
         let p = build_prompt(&m, &[], false);
-        assert!(p.contains("<|user|>\nhi"), "unknown role falls back to user:\n{p}");
-        assert!(!p.contains("evil"), "the role string must never reach the prompt:\n{p}");
+        assert!(
+            p.contains("<|user|>\nhi"),
+            "unknown role falls back to user:\n{p}"
+        );
+        assert!(
+            !p.contains("evil"),
+            "the role string must never reach the prompt:\n{p}"
+        );
         Ok(())
     }
 
@@ -2108,7 +2565,9 @@ mod tests {
         // and feeding them to the output filter would (correctly) return them as
         // visible text.
         let start = p.find("<tool_call>").unwrap_or(0);
-        let end = p.rfind("</tool_call>").map_or(p.len(), |i| i + "</tool_call>".len());
+        let end = p
+            .rfind("</tool_call>")
+            .map_or(p.len(), |i| i + "</tool_call>".len());
         let (text, calls) = split_output(&p[start..end], &[]);
         assert_eq!(text, "", "the replayed markup is a call, not visible text");
         assert_eq!(calls.len(), 1, "prompt: {p}");
@@ -2118,8 +2577,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_choice_none_is_the_only_value_that_disables_tools(
-    ) -> Result<(), serde_json::Error> {
+    fn tool_choice_none_is_the_only_value_that_disables_tools() -> Result<(), serde_json::Error> {
         let base = json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{
             "type": "function", "function": {"name": "bash"}
         }]});
@@ -2130,8 +2588,16 @@ mod tests {
             Ok(active_tools(&req).len())
         };
         assert_eq!(with_choice(json!("none"))?, 0, "\"none\" disables tools");
-        assert_eq!(with_choice(json!("auto"))?, 1, "\"auto\" leaves them active");
-        assert_eq!(with_choice(json!("required"))?, 1, "peregrine never forces a call");
+        assert_eq!(
+            with_choice(json!("auto"))?,
+            1,
+            "\"auto\" leaves them active"
+        );
+        assert_eq!(
+            with_choice(json!("required"))?,
+            1,
+            "peregrine never forces a call"
+        );
         // The object form is a *decision*, not an oversight: `.as_str()` is None,
         // so a client naming one function still gets all of them.
         assert_eq!(
@@ -2140,13 +2606,16 @@ mod tests {
             "the object form does not narrow the set"
         );
         let req: ChatRequest = serde_json::from_value(base)?;
-        assert_eq!(active_tools(&req).len(), 1, "absent tool_choice leaves them active");
+        assert_eq!(
+            active_tools(&req).len(),
+            1,
+            "absent tool_choice leaves them active"
+        );
         Ok(())
     }
 
     #[test]
-    fn content_may_be_a_string_an_array_of_parts_null_or_absent(
-    ) -> Result<(), serde_json::Error> {
+    fn content_may_be_a_string_an_array_of_parts_null_or_absent() -> Result<(), serde_json::Error> {
         let m = msgs(json!([
             {"role": "user", "content": "plain"},
             {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image_url"}, {"type": "text", "text": "b"}]},
@@ -2154,7 +2623,11 @@ mod tests {
             {"role": "user"}
         ]))?;
         assert_eq!(m[0].text(), "plain");
-        assert_eq!(m[1].text(), "ab", "text parts concatenate; non-text parts are dropped");
+        assert_eq!(
+            m[1].text(),
+            "ab",
+            "text parts concatenate; non-text parts are dropped"
+        );
         assert_eq!(m[2].text(), "");
         assert_eq!(m[3].text(), "");
         Ok(())
@@ -2162,25 +2635,52 @@ mod tests {
 
     #[test]
     fn a_calls_only_turn_nulls_content_and_finishes_as_tool_calls() {
-        let calls = vec![tools::ParsedCall { name: "read".into(), arguments: json!({"p": 1}) }];
-        let frame = CompletionFrame {
+        let frame = ReplayFrame {
             completion_id: "chatcmpl-abc".into(),
             model_id: "m".into(),
             created: 0,
             prompt_tokens: 1,
         };
-        let v = json_completion("", &calls, &frame, 1, FinishReason::Length);
+        let calls = vec![tools::ParsedCall {
+            name: "read".into(),
+            arguments: json!({"p": 1}),
+        }];
+        let calls = vec![tools::ParsedCall {
+            name: "read".into(),
+            arguments: json!({"p": 1}),
+        }];
+        // No hosted tools configured → `sptc` is None; the wire shape is the
+        // plain OpenAI one and `json_completion` must not touch it.
+        let v = json_completion("", &calls, None, &frame, 1, FinishReason::Length);
         let choice = &v["choices"][0];
-        assert_eq!(choice["message"]["content"], serde_json::Value::Null, "null, not \"\"");
+        assert_eq!(
+            choice["message"]["content"],
+            serde_json::Value::Null,
+            "null, not \"\""
+        );
         assert_eq!(choice["finish_reason"], json!("tool_calls"));
-        assert_eq!(choice["message"]["tool_calls"][0]["id"], json!("call_abc_0"));
+        assert_eq!(
+            choice["message"]["tool_calls"][0]["id"],
+            json!("call_abc_0")
+        );
+        assert!(
+            choice["message"]["tool_calls"][0]
+                .get("peregrine_result")
+                .is_none(),
+            "no hosted tools configured → no result field, wire shape untouched"
+        );
 
         // Opposite outcome over the same function: no calls → text and "stop".
-        let plain = json_completion("hello", &[], &frame, 1, FinishReason::Stop);
+        let plain = json_completion("hello", &[], None, &frame, 1, FinishReason::Stop);
+        let choice = &plain["choices"][0];
         let choice = &plain["choices"][0];
         assert_eq!(choice["message"]["content"], json!("hello"));
         assert_eq!(choice["finish_reason"], json!("stop"));
-        assert_eq!(choice["message"].get("tool_calls"), None, "no empty array when there are no calls");
+        assert_eq!(
+            choice["message"].get("tool_calls"),
+            None,
+            "no empty array when there are no calls"
+        );
         let capped = json_completion("hello", &[], &frame, 1, FinishReason::Length);
         assert_eq!(capped["choices"][0]["finish_reason"], "length");
     }
@@ -2188,9 +2688,21 @@ mod tests {
     #[test]
     fn a_call_id_is_stable_per_completion_and_unique_per_index() {
         assert_eq!(call_id("chatcmpl-xyz", 0), "call_xyz_0");
-        assert_eq!(call_id("chatcmpl-xyz", 0), call_id("chatcmpl-xyz", 0), "stable");
-        assert_ne!(call_id("chatcmpl-xyz", 0), call_id("chatcmpl-xyz", 1), "unique per index");
-        assert_ne!(call_id("chatcmpl-a", 0), call_id("chatcmpl-b", 0), "unique per completion");
+        assert_eq!(
+            call_id("chatcmpl-xyz", 0),
+            call_id("chatcmpl-xyz", 0),
+            "stable"
+        );
+        assert_ne!(
+            call_id("chatcmpl-xyz", 0),
+            call_id("chatcmpl-xyz", 1),
+            "unique per index"
+        );
+        assert_ne!(
+            call_id("chatcmpl-a", 0),
+            call_id("chatcmpl-b", 0),
+            "unique per completion"
+        );
     }
 
     #[test]
@@ -2201,7 +2713,58 @@ mod tests {
         );
         assert_eq!(text, "here you go", "trimmed, and no markup");
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments["command"], json!("ls"), "declared string stays a string");
+        assert_eq!(
+            calls[0].arguments["command"],
+            json!("ls"),
+            "declared string stays a string"
+        );
+        Ok(())
+    }
+
+    /// The committed GPT-2 fixture, for tests that need a real tokenizer
+    /// (the same fixture the sptc and parity suites load).
+    fn test_tokenizer() -> Result<Arc<TokenBackend>, Error> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
+        let bytes = peregrine_core::Context::ctx(std::fs::read(&path), || {
+            format!("fixture at {}", path.display())
+        })?;
+        let giga = peregrine_token::GigaTokenizer::from_hf_json_bytes(&bytes)
+            .map_err(|e| Error::Format(format!("fixture is BPE: {e}")))?;
+        Ok(Arc::new(TokenBackend::from_giga_for_test(giga)))
+    }
+
+    // `#[tokio::test]` because axum's SSE response spawns its keep-alive task
+    // on `into_response`, which requires a runtime context.
+    #[tokio::test]
+    async fn a_memoized_streaming_replay_attaches_hosted_tool_results_like_a_fresh_stream(
+    ) -> Result<(), Error> {
+        // The contract under test: a replayed streaming completion must carry
+        // `peregrine_result` for a hosted call exactly as the live stream does
+        // (see `json_completion`'s "identically on both paths"). The shadow's
+        // `hosted_calls` counter is the observable — `attach_result` is the
+        // only thing on the replay path that can increment it, and it is
+        // incremented once per hosted call the replay re-emits.
+        let tok = test_tokenizer()?;
+        let shadow = sptc::ShadowRepl::from_args(&["tokenize".to_string()], &tok, true)?
+            .ok_or_else(|| Error::Format("a requested tool must be hosted".into()))?;
+        assert_eq!(shadow.stats().hosted_calls, 0, "nothing has run yet");
+        let ids = tok
+            .encode("<tool_call>tokenize\n<arg_key>text</arg_key>\n<arg_value>hello world</arg_value>\n</tool_call>")?;
+        let frame = ReplayFrame {
+            completion_id: "chatcmpl-replay".into(),
+            model_id: "glm-5.2".into(),
+            created: 0,
+            prompt_tokens: 1,
+        };
+        let resp = memo_response(true, &[], &tok, Some(Arc::clone(&shadow)), &ids, &frame)
+            .map_err(|e| Error::Format(format!("{}: {}", e.kind, e.message)))?;
+        assert_eq!(resp.status(), StatusCode::OK, "the replay built a response");
+        assert_eq!(
+            shadow.stats().hosted_calls,
+            1,
+            "the replay's hosted call went through attach_result, as a fresh stream's would"
+        );
         Ok(())
     }
 }
@@ -2219,13 +2782,14 @@ mod serving_identity_tests {
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn model_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let d = std::env::temp_dir().join(format!("peregrine_serve_id_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_serve_id_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
         peregrine_model::testkit::build_tiny_model(&d)?;
-        let fixture =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
         std::fs::copy(fixture, d.join("tokenizer.json"))?;
         Ok(d)
     }
@@ -2248,14 +2812,19 @@ mod serving_identity_tests {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         if body.is_some() {
-            req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len()));
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                payload.len()
+            ));
         }
         req.push_str("\r\n");
         req.push_str(&payload);
         s.write_all(req.as_bytes())?;
         let mut raw = String::new();
         s.read_to_string(&mut raw)?;
-        let (head, body) = raw.split_once("\r\n\r\n").ok_or("malformed HTTP response")?;
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .ok_or("malformed HTTP response")?;
         let status = head.split_whitespace().nth(1).ok_or("no status")?.parse()?;
         Ok((status, head.to_string(), body.to_string()))
     }
@@ -2265,19 +2834,32 @@ mod serving_identity_tests {
     }
 
     /// Build the native app state exactly as `serve_native` does.
-    fn state_for(dir: &std::path::Path, args: Args) -> Result<(AppState, std::thread::JoinHandle<()>), Box<dyn std::error::Error>> {
+    fn state_for(
+        dir: &std::path::Path,
+        args: Args,
+    ) -> Result<(AppState, std::thread::JoinHandle<()>), Box<dyn std::error::Error>> {
         let model = Model::load(dir)?;
-        let tokenizer = TokenBackend::load(dir)?;
+        let tokenizer = Arc::new(TokenBackend::load(dir)?);
         let knobs = batch::EngineKnobs::from_env();
         let memo = memo::ResponseMemo::new(8, 1 << 20);
-        let profile = server_profile(&args, &knobs, model.prefix_cachable(), &memo, tokenizer.name());
+        let profile = server_profile(
+            &args,
+            &knobs,
+            model.prefix_cachable(),
+            &memo,
+            tokenizer.name(),
+        );
         let chatml_prompt = model.uses_chatml_prompt();
         let (engine, join) = batch::spawn(model, 4)?;
-        let envelope = Arc::new(envelope::Envelope::new(args.max_concurrent, args.memory_budget_mb, 0));
+        let envelope = Arc::new(envelope::Envelope::new(
+            args.max_concurrent,
+            args.memory_budget_mb,
+            0,
+        ));
         let state = AppState {
             inner: Arc::new(Inner {
                 engine,
-                tokenizer: Arc::new(tokenizer),
+                tokenizer,
                 encode_slots: Arc::new(Semaphore::new(4)),
                 model_id: "tiny".into(),
                 args,
@@ -2300,8 +2882,19 @@ mod serving_identity_tests {
     #[test]
     fn identity_and_attribution_appear_only_when_asked_for() -> TestResult {
         let dir = model_dir("http")?;
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        let args = Args::try_parse_from(["peregrine-serve", "--model", "unused", "--max-concurrent", "3", "--max-tokens", "8"])?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let args = Args::try_parse_from([
+            "peregrine-serve",
+            "--model",
+            "unused",
+            "--max-concurrent",
+            "3",
+            "--max-tokens",
+            "8",
+        ])?;
         let (state, join) = state_for(&dir, args)?;
         let app = build_router(state, None);
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
@@ -2321,45 +2914,71 @@ mod serving_identity_tests {
         let (code, _, body) = http(addr, "GET", "/health", &[], None)?;
         assert_eq!(code, 200);
         let health = json_body(&body)?;
-        let keys: Vec<&str> = health.as_object().map_or_else(Vec::new, |o| o.keys().map(String::as_str).collect());
-        assert_eq!(keys, ["memo", "status", "tokenizer"], "default /health is unchanged: {health}");
+        let keys: Vec<&str> = health
+            .as_object()
+            .map_or_else(Vec::new, |o| o.keys().map(String::as_str).collect());
+        assert_eq!(
+            keys,
+            ["memo", "status", "tokenizer"],
+            "default /health is unchanged: {health}"
+        );
         let (_, _, body) = http(addr, "GET", "/metrics", &[], None)?;
-        assert!(json_body(&body)?.get("resources").is_none(), "default /metrics is unchanged");
+        assert!(
+            json_body(&body)?.get("resources").is_none(),
+            "default /metrics is unchanged"
+        );
 
         // /info: identity digests reproducible with sha256sum, build, envelope.
         let (code, _, body) = http(addr, "GET", "/info", &[], None)?;
         assert_eq!(code, 200);
         let info = json_body(&body)?;
         let cfg_sha = peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("config.json"))?);
-        let tok_sha = peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("tokenizer.json"))?);
+        let tok_sha =
+            peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("tokenizer.json"))?);
         assert_eq!(info["model"]["config_sha256"], json!(cfg_sha));
         assert_eq!(info["model"]["tokenizer_sha256"], json!(tok_sha));
         assert_eq!(info["model"]["prompt_format"], json!("glm"));
         assert_eq!(info["build"]["package"], json!("peregrine-serve"));
-        assert!(info["build"].get("git_revision").is_some() && info["build"].get("rustc").is_some());
+        assert!(
+            info["build"].get("git_revision").is_some() && info["build"].get("rustc").is_some()
+        );
         assert_eq!(info["resources"]["admission"]["max_concurrent"], json!(3));
-        assert!(info["resources"]["peak_rss_bytes"].as_u64().is_some_and(|b| b > 0), "{info}");
+        assert!(
+            info["resources"]["peak_rss_bytes"]
+                .as_u64()
+                .is_some_and(|b| b > 0),
+            "{info}"
+        );
         assert_eq!(info["profile"]["max_tokens"], json!(8));
 
         // A plain completion carries no attribution.
-        let req = json!({"messages": [{"role": "user", "content": "hello there"}], "max_tokens": 4});
+        let req =
+            json!({"messages": [{"role": "user", "content": "hello there"}], "max_tokens": 4});
         let (code, _, body) = http(addr, "POST", "/v1/chat/completions", &[], Some(&req))?;
         assert_eq!(code, 200, "{body}");
         let plain = json_body(&body)?;
-        assert!(plain.get("peregrine").is_none(), "no attribution unless asked: {plain}");
+        assert!(
+            plain.get("peregrine").is_none(),
+            "no attribution unless asked: {plain}"
+        );
 
         // The same greedy request with the header: answered by the memo, and says so.
         let attr = [("X-Peregrine-Attribution", "1")];
         let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&req))?;
         let memo_hit = json_body(&body)?;
-        assert_eq!(memo_hit["choices"], plain["choices"], "attribution adds a field, never changes content");
+        assert_eq!(
+            memo_hit["choices"], plain["choices"],
+            "attribution adds a field, never changes content"
+        );
         let p = &memo_hit["peregrine"];
         assert_eq!(p["served_from"], json!("memo"), "{memo_hit}");
         assert_eq!(p["cache"]["memo_hit"], json!(true));
         assert_eq!(p["model"]["config_sha256"], json!(cfg_sha));
         assert_eq!(p["profile"]["sampling"]["greedy"], json!(true));
         assert_eq!(p["profile"]["sampling"]["max_new"], json!(4));
-        assert!(p["profile"]["server"]["par_threads"].as_u64().is_some_and(|n| n >= 1));
+        assert!(p["profile"]["server"]["par_threads"]
+            .as_u64()
+            .is_some_and(|n| n >= 1));
         assert!(p["build"].get("git_dirty").is_some());
 
         // A long prompt twice with different budgets: the memo misses (the key
@@ -2370,28 +2989,60 @@ mod serving_identity_tests {
         let a = json_body(&body)?;
         assert_eq!(a["peregrine"]["served_from"], json!("engine"), "{a}");
         let prompt_tokens = a["usage"]["prompt_tokens"].as_u64().unwrap_or(0);
-        assert!(prompt_tokens > 64, "the prompt must clear the prefix cache's floor: {prompt_tokens}");
-        assert_eq!(a["peregrine"]["cache"]["prefilled_tokens"], json!(prompt_tokens), "a cold first request prefills everything");
+        assert!(
+            prompt_tokens > 64,
+            "the prompt must clear the prefix cache's floor: {prompt_tokens}"
+        );
+        assert_eq!(
+            a["peregrine"]["cache"]["prefilled_tokens"],
+            json!(prompt_tokens),
+            "a cold first request prefills everything"
+        );
         let second = json!({"messages": [{"role": "user", "content": long}], "max_tokens": 3});
         let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&second))?;
         let b = json_body(&body)?;
-        let reused = b["peregrine"]["cache"]["prefix_cache_tokens"].as_u64().unwrap_or(0);
-        assert!(reused > 0, "the prefix cache answered part of the prompt: {b}");
-        assert_eq!(b["peregrine"]["cache"]["prefilled_tokens"], json!(prompt_tokens - reused));
+        let reused = b["peregrine"]["cache"]["prefix_cache_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(
+            reused > 0,
+            "the prefix cache answered part of the prompt: {b}"
+        );
+        assert_eq!(
+            b["peregrine"]["cache"]["prefilled_tokens"],
+            json!(prompt_tokens - reused)
+        );
         assert_eq!(b["peregrine"]["served_from"], json!("engine"));
 
         // Streaming: the closing chunk carries it, and only with the header.
         let stream_req = json!({"messages": [{"role": "user", "content": "stream me"}], "max_tokens": 3, "stream": true});
-        let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &attr, Some(&stream_req))?;
-        assert!(body.contains("\"peregrine\"") && body.contains("[DONE]"), "{body}");
+        let (_, _, body) = http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &attr,
+            Some(&stream_req),
+        )?;
+        assert!(
+            body.contains("\"peregrine\"") && body.contains("[DONE]"),
+            "{body}"
+        );
         let (_, _, body) = http(addr, "POST", "/v1/chat/completions", &[], Some(&stream_req))?;
-        assert!(!body.contains("\"peregrine\"") && body.contains("[DONE]"), "{body}");
+        assert!(
+            !body.contains("\"peregrine\"") && body.contains("[DONE]"),
+            "{body}"
+        );
 
         // Every admitted request released its slot.
         let (_, _, body) = http(addr, "GET", "/info", &[], None)?;
         let after = json_body(&body)?;
         assert_eq!(after["resources"]["admission"]["in_flight"], json!(0));
-        assert!(after["resources"]["admission"]["admitted"].as_u64().is_some_and(|n| n >= 4), "{after}");
+        assert!(
+            after["resources"]["admission"]["admitted"]
+                .as_u64()
+                .is_some_and(|n| n >= 4),
+            "{after}"
+        );
 
         if stop_tx.send(()).is_err() {
             return Err("server already stopped".into());
@@ -2410,18 +3061,36 @@ mod serving_identity_tests {
         let with_none = finish_event("chatcmpl-1", "m", 7, "stop", None);
         let historical = chunk_event("chatcmpl-1", "m", 7, None, None, Some("stop"));
         assert_eq!(format!("{with_none:?}"), format!("{historical:?}"));
-        let with = finish_event("chatcmpl-1", "m", 7, "stop", Some(json!({"served_from": "engine"})));
+        let with = finish_event(
+            "chatcmpl-1",
+            "m",
+            7,
+            "stop",
+            Some(json!({"served_from": "engine"})),
+        );
         assert!(format!("{with:?}").contains("served_from"));
     }
 
     #[test]
     fn an_envelope_refusal_is_a_503_with_retry_after() {
-        let r = ApiError::refused(&envelope::Refusal::Concurrency { limit: 2, waited_ms: 0 }).into_response();
+        let r = ApiError::refused(&envelope::Refusal::Concurrency {
+            limit: 2,
+            waited_ms: 0,
+        })
+        .into_response();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(r.headers().get(axum::http::header::RETRY_AFTER).map(|v| v.as_bytes()), Some(&b"1"[..]));
+        assert_eq!(
+            r.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.as_bytes()),
+            Some(&b"1"[..])
+        );
         // Every other error keeps its historical headers.
         let plain = ApiError::bad_request("x").into_response();
-        assert!(plain.headers().get(axum::http::header::RETRY_AFTER).is_none());
+        assert!(plain
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .is_none());
     }
 
     #[test]
@@ -2431,13 +3100,25 @@ mod serving_identity_tests {
         std::fs::create_dir_all(&work)?;
         let manifest = work.join("serving.json");
         let status_path = work.join("status.json");
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
         let d = dir.to_string_lossy().into_owned();
         let m = manifest.to_string_lossy().into_owned();
 
         // Pin the bundle.
-        let args = Args::try_parse_from(["peregrine-serve", "--model", &d, "--write-serving-manifest", &m])?;
-        assert!(matches!(rt.block_on(serve_native(args, dir.clone(), None)), Ok(None)));
+        let args = Args::try_parse_from([
+            "peregrine-serve",
+            "--model",
+            &d,
+            "--write-serving-manifest",
+            &m,
+        ])?;
+        assert!(matches!(
+            rt.block_on(serve_native(args, dir.clone(), None)),
+            Ok(None)
+        ));
         let pinned: Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
         assert_eq!(pinned["schema"], json!(identity::MANIFEST_SCHEMA));
         assert!(pinned["weights"][0]["sha256"].is_string());
@@ -2446,7 +3127,15 @@ mod serving_identity_tests {
         // because the port is taken — proving the gate let it through).
         let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
         let port = taken.local_addr()?.port().to_string();
-        let args = Args::try_parse_from(["peregrine-serve", "--model", &d, "--serving-manifest", &m, "--port", &port])?;
+        let args = Args::try_parse_from([
+            "peregrine-serve",
+            "--model",
+            &d,
+            "--serving-manifest",
+            &m,
+            "--port",
+            &port,
+        ])?;
         let err = match rt.block_on(serve_native(args, dir.clone(), None)) {
             Err(e) => e.to_string(),
             Ok(_) => String::from("started"),
@@ -2460,18 +3149,37 @@ mod serving_identity_tests {
         let mut tok = std::fs::read(dir.join("tokenizer.json"))?;
         tok.push(b' ');
         std::fs::write(dir.join("tokenizer.json"), tok)?;
-        let args = Args::try_parse_from(["peregrine-serve", "--model", &d, "--serving-manifest", &m, "--port", &port])?;
-        let status = Arc::new(status::StatusHandle::start(&status_path, std::time::Duration::from_secs(5))?);
+        let args = Args::try_parse_from([
+            "peregrine-serve",
+            "--model",
+            &d,
+            "--serving-manifest",
+            &m,
+            "--port",
+            &port,
+        ])?;
+        let status = Arc::new(status::StatusHandle::start(
+            &status_path,
+            std::time::Duration::from_secs(5),
+        )?);
         let result = rt.block_on(serve_native(args, dir.clone(), Some(Arc::clone(&status))));
         let err = match &result {
             Err(e) => e.to_string(),
             Ok(_) => String::from("started"),
         };
-        assert!(err.contains("refusing to start") && err.contains("tokenizer.json sha256"), "{err}");
+        assert!(
+            err.contains("refusing to start") && err.contains("tokenizer.json sha256"),
+            "{err}"
+        );
         status.finish(result.map(|_| ()).map_err(|e| e.to_string()));
         let rec = status::describe(&status_path)?;
         assert_eq!(rec["derived_state"], json!("failed"));
-        assert!(rec["record"]["error"].as_str().is_some_and(|e| e.contains("tokenizer.json sha256")), "{rec}");
+        assert!(
+            rec["record"]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("tokenizer.json sha256")),
+            "{rec}"
+        );
         drop(taken);
         std::fs::remove_dir_all(&dir)?;
         Ok(())

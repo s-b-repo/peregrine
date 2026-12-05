@@ -4,7 +4,7 @@
 //! and the MoE compute of `moe()` (Phase A–E), minus the streaming/tiering
 //! (M2), CACHE_ROUTE, and EXPERT_BUDGET opt-ins.
 
-use crate::math::silu_mul;
+use crate::math::silu_mul_rows;
 use crate::router::{batch_union, route, Routed, RouterCfg};
 use crate::weight::QtWeight;
 use peregrine_core::safetensors::TensorReader;
@@ -15,23 +15,58 @@ pub struct Mlp {
     pub gate: QtWeight,
     pub up: QtWeight,
     pub down: QtWeight,
+    /// Glm5Next SwiGLU clamp (`Cfg::swiglu_limit`): gate pre-activations are
+    /// clamped to `<= limit`, up to `[-limit, limit]`, before the SiLU⊙up.
+    /// `0.0` = no clamp — bit-identical to the historical path on every other
+    /// architecture.
+    pub limit: f32,
 }
 
 impl Mlp {
-    pub(crate) fn load(st: &TensorReader<'_>, prefix: &str, hidden: usize, inter: usize) -> Result<Self, Error> {
+    pub(crate) fn load(
+        st: &TensorReader<'_>,
+        prefix: &str,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<Self, Error> {
         Ok(Self {
             gate: QtWeight::load_from(st, &format!("{prefix}gate_proj.weight"), inter, hidden)?,
             up: QtWeight::load_from(st, &format!("{prefix}up_proj.weight"), inter, hidden)?,
             down: QtWeight::load_from(st, &format!("{prefix}down_proj.weight"), hidden, inter)?,
+            limit: 0.0,
         })
     }
 
-    /// SwiGLU: `down( silu(gate·x) ⊙ (up·x) )`. Input `x[s_n, gate.i]`, output
-    /// `[s_n, down.o]`.
+    /// SwiGLU: `down( silu(clamp(gate·x)) ⊙ clamp(up·x) )`. Input
+    /// `x[s_n, gate.i]`, output `[s_n, down.o]`. The clamp is Glm5Next's
+    /// `swiglu_limit` and is skipped entirely at `limit == 0` — every other
+    /// architecture takes the unclamped path bit-identically.
     pub fn swiglu(&self, x: &[f32], s_n: usize) -> Vec<f32> {
-        let mut g = self.gate.apply_vec(x, s_n);
-        let u = self.up.apply_vec(x, s_n);
-        silu_mul(&mut g, &u);
+        // Gate and up are independent projections of the same input: run them
+        // concurrently on the pool (index-ordered, each half deterministic, so
+        // the pair is bit-identical to the serial gate-then-up). Decode ran at
+        // ~190% of 1200% CPU with the serial shape; the two halves are the
+        // cheapest available parallelism on that path.
+        let mut parts = peregrine_par::par_map(2, 2, |i| {
+            if i == 0 {
+                self.gate.apply_vec(x, s_n)
+            } else {
+                self.up.apply_vec(x, s_n)
+            }
+        });
+        let mut u = parts.pop().unwrap_or_default();
+        let mut g = parts.pop().unwrap_or_default();
+        if self.limit > 0.0 {
+            let lim = self.limit;
+            for v in g.iter_mut() {
+                *v = v.min(lim); // gate: upper clamp only (HF reference)
+            }
+            for v in u.iter_mut() {
+                *v = v.clamp(-lim, lim);
+            }
+        }
+        let width = self.gate.o;
+        silu_mul_rows(&mut g, &u, s_n, width);
         self.down.apply_vec(&g, s_n)
     }
 }
@@ -61,9 +96,42 @@ pub fn moe_forward(
     shared: Option<&Mlp>,
     cfg: MoeCfg,
 ) -> Vec<f32> {
-    let MoeCfg { s_n, hidden, k, norm_topk, routed_scale } = cfg;
+    let MoeCfg {
+        s_n,
+        hidden,
+        k,
+        norm_topk,
+        routed_scale,
+    } = cfg;
     let e_n = experts.len();
-    let r = route(x, router_w, router_bias, RouterCfg { s_n, d_n: hidden, e_n, k, norm_topk, routed_scale, min_share: crate::router::route_min_share() });
+    let mut r = route(
+        x,
+        router_w,
+        router_bias,
+        RouterCfg {
+            s_n,
+            d_n: hidden,
+            e_n,
+            k,
+            norm_topk,
+            routed_scale,
+            min_share: crate::router::route_min_share(),
+        },
+    );
+    crate::router::apply_route_topp(
+        &mut r,
+        s_n,
+        crate::router::route_topp(),
+        norm_topk,
+        routed_scale,
+    );
+    crate::router::apply_expert_budget(
+        &mut r,
+        s_n,
+        crate::router::expert_budget(),
+        norm_topk,
+        routed_scale,
+    );
     let mut out = vec![0f32; s_n * hidden];
     let plans = expert_plans(&r, s_n, e_n);
     let hs: Vec<Vec<f32>> = peregrine_par::par_map(plans.len(), peregrine_par::PAR_MOE_MIN, |i| {
@@ -114,7 +182,12 @@ impl ExpertPlan {
     }
 
     fn scatter(&self, out: &mut [f32], values: &[f32], hidden: usize) {
-        for ((&row, &weight), src) in self.rows.iter().zip(&self.weights).zip(values.chunks_exact(hidden)) {
+        for ((&row, &weight), src) in self
+            .rows
+            .iter()
+            .zip(&self.weights)
+            .zip(values.chunks_exact(hidden))
+        {
             let dst = &mut out[row * hidden..(row + 1) * hidden];
             for (o, &value) in dst.iter_mut().zip(src) {
                 *o += weight * value;
@@ -139,14 +212,22 @@ fn expert_plans(r: &Routed, s_n: usize, e_n: usize) -> Vec<ExpertPlan> {
         if let Some(slot) = usize::try_from(e).ok().filter(|&e| e < e_n) {
             if slot_of[slot].is_none() {
                 slot_of[slot] = Some(plans.len());
-                plans.push(ExpertPlan { expert: slot, rows: Vec::new(), weights: Vec::new() });
+                plans.push(ExpertPlan {
+                    expert: slot,
+                    rows: Vec::new(),
+                    weights: Vec::new(),
+                });
             }
         }
     }
     for s in 0..s_n {
         for kk in 0..(r.keff[s].max(0) as usize).min(r.k) {
-            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else { continue };
-            let Some(&Some(pi)) = slot_of.get(e) else { continue };
+            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else {
+                continue;
+            };
+            let Some(&Some(pi)) = slot_of.get(e) else {
+                continue;
+            };
             // one row per position per expert — mirrors the original `break`
             if plans[pi].rows.last() == Some(&s) {
                 continue;
@@ -178,7 +259,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn f(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         }
     }
@@ -205,6 +289,7 @@ mod tests {
             gate: quant_i4(&gate, inter, hidden),
             up: quant_i4(&up, inter, hidden),
             down: quant_i4(&down, hidden, inter),
+            limit: 0.0,
         }
     }
 
@@ -216,19 +301,53 @@ mod tests {
         let x: Vec<f32> = (0..s_n * hidden).map(|_| rng.f()).collect();
         let router_w: Vec<f32> = (0..e_n * hidden).map(|_| rng.f()).collect();
         let router_bias: Vec<f32> = (0..e_n).map(|_| rng.f() * 0.1).collect();
-        let experts: Vec<Mlp> = (0..e_n).map(|_| make_mlp(&mut rng, hidden, inter)).collect();
+        let experts: Vec<Mlp> = (0..e_n)
+            .map(|_| make_mlp(&mut rng, hidden, inter))
+            .collect();
         let shared = make_mlp(&mut rng, hidden, inter);
 
-        let out = moe_forward(&x, &router_w, &router_bias, &experts, Some(&shared), MoeCfg { s_n, hidden, k, norm_topk: true, routed_scale: 2.5 });
+        let out = moe_forward(
+            &x,
+            &router_w,
+            &router_bias,
+            &experts,
+            Some(&shared),
+            MoeCfg {
+                s_n,
+                hidden,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+            },
+        );
 
         // Reference: identical routing (f32 router), f32 expert compute.
-        let r = route(&x, &router_w, &router_bias, RouterCfg { s_n, d_n: hidden, e_n, k, norm_topk: true, routed_scale: 2.5, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &router_bias,
+            RouterCfg {
+                s_n,
+                d_n: hidden,
+                e_n,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+                min_share: 0.0,
+            },
+        );
         let mut refout = vec![0f32; s_n * hidden];
         for s in 0..s_n {
             for kk in 0..k {
                 let e = r.idx[s * k + kk] as usize;
                 let wgt = r.w[s * k + kk];
-                let h = swiglu_ref(&experts[e], &x[s * hidden..s * hidden + hidden], 1, hidden, inter);
+                let h = swiglu_ref(
+                    &experts[e],
+                    &x[s * hidden..s * hidden + hidden],
+                    1,
+                    hidden,
+                    inter,
+                );
                 for d in 0..hidden {
                     refout[s * hidden + d] += wgt * h[d];
                 }
@@ -241,7 +360,12 @@ mod tests {
 
         for z in 0..s_n * hidden {
             let tol = 0.05 * (inter + hidden) as f32;
-            assert!((out[z] - refout[z]).abs() < tol, "z={z} out={} ref={}", out[z], refout[z]);
+            assert!(
+                (out[z] - refout[z]).abs() < tol,
+                "z={z} out={} ref={}",
+                out[z],
+                refout[z]
+            );
         }
     }
 
@@ -254,13 +378,41 @@ mod tests {
         let x: Vec<f32> = (0..s_n * hidden).map(|_| rng.f()).collect();
         let router_w: Vec<f32> = (0..e_n * hidden).map(|_| rng.f()).collect();
         let router_bias: Vec<f32> = (0..e_n).map(|_| rng.f() * 0.1).collect();
-        let experts: Vec<Mlp> = (0..e_n).map(|_| make_mlp(&mut rng, hidden, inter)).collect();
+        let experts: Vec<Mlp> = (0..e_n)
+            .map(|_| make_mlp(&mut rng, hidden, inter))
+            .collect();
         let shared = make_mlp(&mut rng, hidden, inter);
 
-        let par = moe_forward(&x, &router_w, &router_bias, &experts, Some(&shared), MoeCfg { s_n, hidden, k, norm_topk: true, routed_scale: 2.5 });
+        let par = moe_forward(
+            &x,
+            &router_w,
+            &router_bias,
+            &experts,
+            Some(&shared),
+            MoeCfg {
+                s_n,
+                hidden,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+            },
+        );
 
         // serial oracle: gather → swiglu → scatter, in batch-union order
-        let r = route(&x, &router_w, &router_bias, RouterCfg { s_n, d_n: hidden, e_n, k, norm_topk: true, routed_scale: 2.5, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &router_bias,
+            RouterCfg {
+                s_n,
+                d_n: hidden,
+                e_n,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+                min_share: 0.0,
+            },
+        );
         let mut ser = vec![0f32; s_n * hidden];
         for &e in batch_union(&r, s_n).iter() {
             let e = e as usize;
@@ -280,7 +432,8 @@ mod tests {
             let nr = rows.len();
             let mut xg = vec![0f32; nr * hidden];
             for (ri, &s) in rows.iter().enumerate() {
-                xg[ri * hidden..ri * hidden + hidden].copy_from_slice(&x[s * hidden..s * hidden + hidden]);
+                xg[ri * hidden..ri * hidden + hidden]
+                    .copy_from_slice(&x[s * hidden..s * hidden + hidden]);
             }
             let h = experts[e].swiglu(&xg, nr);
             for (ri, (&s, &wgt)) in rows.iter().zip(&rw).enumerate() {
@@ -294,7 +447,12 @@ mod tests {
             ser[z] += sh[z];
         }
 
-        assert!(par.iter().zip(&ser).all(|(a, b)| a.to_bits() == b.to_bits()), "moe_forward must be bit-identical parallel vs serial");
+        assert!(
+            par.iter()
+                .zip(&ser)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "moe_forward must be bit-identical parallel vs serial"
+        );
     }
 
     #[test]

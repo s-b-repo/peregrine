@@ -65,7 +65,9 @@ impl MemoKey {
     }
 
     fn bytes(&self) -> usize {
-        self.ids.len() * std::mem::size_of::<u32>() + self.model.len() + std::mem::size_of::<MemoKey>()
+        self.ids.len() * std::mem::size_of::<u32>()
+            + self.model.len()
+            + std::mem::size_of::<MemoKey>()
     }
 }
 
@@ -88,7 +90,14 @@ pub struct ResponseMemo {
 
 impl ResponseMemo {
     pub fn new(max_entries: usize, max_bytes: usize) -> ResponseMemo {
-        ResponseMemo { entries: VecDeque::new(), max_entries, max_bytes, used: 0, hits: 0, misses: 0 }
+        ResponseMemo {
+            entries: VecDeque::new(),
+            max_entries,
+            max_bytes,
+            used: 0,
+            hits: 0,
+            misses: 0,
+        }
     }
 
     /// Build from the environment: `COLI_MEMO_ENTRIES` (default 32) and
@@ -160,7 +169,10 @@ impl ResponseMemo {
 }
 
 fn env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key).ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default)
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -168,7 +180,13 @@ mod tests {
     use super::*;
 
     fn key(ids: &[u32], max_new: usize) -> MemoKey {
-        MemoKey { ids: ids.to_vec(), max_new, top_p_bits: 0.95f32.to_bits(), top_k: 0, model: "m".into() }
+        MemoKey {
+            ids: ids.to_vec(),
+            max_new,
+            top_p_bits: 0.95f32.to_bits(),
+            top_k: 0,
+            model: "m".into(),
+        }
     }
 
     #[test]
@@ -230,7 +248,11 @@ mod tests {
         let mut m = ResponseMemo::new(100, small);
         m.insert(key(&[1], 8), vec![1; 4]);
         m.insert(key(&[2], 8), vec![2; 4]);
-        assert!(m.stats().3 <= small, "byte budget respected: {} > {small}", m.stats().3);
+        assert!(
+            m.stats().3 <= small,
+            "byte budget respected: {} > {small}",
+            m.stats().3
+        );
 
         // Either bound at zero is off.
         let mut off = ResponseMemo::new(0, 1 << 20);
@@ -249,7 +271,11 @@ mod tests {
         m.insert(key(&[1], 8), vec![1, 2]);
         let before = m.stats().2;
         m.insert(key(&[2], 8), vec![0u32; 10_000]);
-        assert_eq!(m.stats().2, before, "the oversized entry did not displace the table");
+        assert_eq!(
+            m.stats().2,
+            before,
+            "the oversized entry did not displace the table"
+        );
         assert_eq!(m.get(&key(&[1], 8)), Some(vec![1, 2]));
     }
 

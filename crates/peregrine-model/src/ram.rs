@@ -70,14 +70,22 @@ pub struct LoadProjection {
 
 /// Project the peak resident footprint. Pure; no I/O, no environment.
 pub fn project_load(i: &ProjectInputs) -> LoadProjection {
-    let resident = if i.stream_experts { i.dense_disk } else { i.dense_disk.saturating_add(i.expert_disk) };
+    let resident = if i.stream_experts {
+        i.dense_disk
+    } else {
+        i.dense_disk.saturating_add(i.expert_disk)
+    };
     // The flat allowances describe a 744B-class process. Charged verbatim they
     // would refuse *every* model on a box with less than ~3.7 GB free — including
     // the megabyte-sized synthetic ones the tests load, which need none of it. So
     // scale the allowance with the model (an eighth of its resident set, floored
     // at 64 MB for the smallest) and cap it at the flat figures, which stay the
     // ceiling for anything big enough to deserve them.
-    let flat = ACTIVATION_SLACK.saturating_add(if i.buffered_reads { PAGE_CACHE_RESERVE } else { 0 });
+    let flat = ACTIVATION_SLACK.saturating_add(if i.buffered_reads {
+        PAGE_CACHE_RESERVE
+    } else {
+        0
+    });
     let slack = (resident / 8).max(64 << 20).min(flat);
     let floor = resident
         .saturating_add(i.kv_pool)
@@ -268,7 +276,10 @@ mod tests {
     #[test]
     fn refuses_glm52_on_a_seven_gb_box() {
         let p = project_load(&glm52_on_a_small_box());
-        assert!(p.resident >= 10_000_000_000, "dense set is the resident floor when streaming");
+        assert!(
+            p.resident >= 10_000_000_000,
+            "dense set is the resident floor when streaming"
+        );
         // `if let Err` rather than `unwrap_err`/`unwrap_or_default`: the panic gate
         // rejects the first pair, clippy rejects the second. The assert above is
         // what makes the refusal mandatory; the block checks what it says.
@@ -276,21 +287,33 @@ mod tests {
         assert!(verdict.is_err(), "must refuse: this peak cannot fit 5.8 GB");
         if let Err(err) = verdict {
             assert!(err.contains("OOM-kill"), "explains the consequence: {err}");
-            assert!(err.contains("COLI_RAM_OVERCOMMIT=1"), "names the override: {err}");
+            assert!(
+                err.contains("COLI_RAM_OVERCOMMIT=1"),
+                "names the override: {err}"
+            );
         }
     }
 
     #[test]
     fn the_same_model_is_fine_on_a_large_box() {
         let p = project_load(&glm52_on_a_small_box());
-        assert!(ram_verdict(&p, 64_000_000_000, false).is_ok(), "64 GB box must load");
+        assert!(
+            ram_verdict(&p, 64_000_000_000, false).is_ok(),
+            "64 GB box must load"
+        );
     }
 
     #[test]
     fn overcommit_and_unknown_memory_never_refuse() {
         let p = project_load(&glm52_on_a_small_box());
-        assert!(ram_verdict(&p, 5_800_000_000, true).is_ok(), "override wins");
-        assert!(ram_verdict(&p, 0, false).is_ok(), "unmeasurable machine is not a failing one");
+        assert!(
+            ram_verdict(&p, 5_800_000_000, true).is_ok(),
+            "override wins"
+        );
+        assert!(
+            ram_verdict(&p, 0, false).is_ok(),
+            "unmeasurable machine is not a failing one"
+        );
     }
 
     #[test]
@@ -300,15 +323,24 @@ mod tests {
         let mut i = glm52_on_a_small_box();
         i.ecache = 40 << 30;
         let p = project_load(&i);
-        assert_eq!(p.floor, project_load(&ProjectInputs { ecache: 0, ..i }).floor);
+        assert_eq!(
+            p.floor,
+            project_load(&ProjectInputs { ecache: 0, ..i }).floor
+        );
         assert!(p.peak > p.floor, "the request still shows up in the peak");
     }
 
     #[test]
     fn resident_experts_are_charged_but_streamed_ones_are_not() {
         let streamed = project_load(&glm52_on_a_small_box());
-        let resident = project_load(&ProjectInputs { stream_experts: false, ..glm52_on_a_small_box() });
-        assert!(resident.resident > streamed.resident + 300_000_000_000, "363 GB of experts show up");
+        let resident = project_load(&ProjectInputs {
+            stream_experts: false,
+            ..glm52_on_a_small_box()
+        });
+        assert!(
+            resident.resident > streamed.resident + 300_000_000_000,
+            "363 GB of experts show up"
+        );
     }
 
     #[test]
@@ -316,9 +348,15 @@ mod tests {
         // Only visible on a model big enough for the flat cap to bind: the scaled
         // allowance is `resident/8`, so the buffered/direct difference shows up
         // once that exceeds the direct-path flat figure.
-        let big = ProjectInputs { dense_disk: 200_000_000_000, ..glm52_on_a_small_box() };
+        let big = ProjectInputs {
+            dense_disk: 200_000_000_000,
+            ..glm52_on_a_small_box()
+        };
         let buffered = project_load(&big);
-        let direct = project_load(&ProjectInputs { buffered_reads: false, ..big });
+        let direct = project_load(&ProjectInputs {
+            buffered_reads: false,
+            ..big
+        });
         assert_eq!(buffered.slack, ACTIVATION_SLACK + PAGE_CACHE_RESERVE);
         assert_eq!(direct.slack, ACTIVATION_SLACK);
     }
@@ -339,8 +377,15 @@ mod tests {
             buffered_reads: true,
         };
         let p = project_load(&tiny);
-        assert!(p.floor < 100 << 20, "tiny model must project under 100 MB, got {}", p.floor);
-        assert!(ram_verdict(&p, 500 << 20, false).is_ok(), "must load with 500 MB free");
+        assert!(
+            p.floor < 100 << 20,
+            "tiny model must project under 100 MB, got {}",
+            p.floor
+        );
+        assert!(
+            ram_verdict(&p, 500 << 20, false).is_ok(),
+            "must load with 500 MB free"
+        );
     }
 }
 
@@ -355,15 +400,27 @@ pub fn read_rss_bytes() -> u64 {
         // run. Named explicitly (not swallowed) because the two cases differ:
         // absence is a sandbox's normal shape, while any other error means the
         // guard is silently off on a machine that does have `/proc`.
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
             return 0;
         }
         Err(e) => {
-            peregrine_io::note_advisory_err("RSS guard: /proc/self/statm unreadable (guard off)", &e);
+            peregrine_io::note_advisory_err(
+                "RSS guard: /proc/self/statm unreadable (guard off)",
+                &e,
+            );
             return 0;
         }
     };
-    let Some(res_pages) = s.split_whitespace().nth(1).and_then(|f| f.parse::<u64>().ok()) else {
+    let Some(res_pages) = s
+        .split_whitespace()
+        .nth(1)
+        .and_then(|f| f.parse::<u64>().ok())
+    else {
         return 0;
     };
     // `statm` counts *kernel* pages, so the multiplier has to be the kernel's
@@ -409,9 +466,17 @@ mod guard_tests {
     #[test]
     fn within_tolerance_does_nothing() {
         let budget = 10_000_000_000;
-        assert_eq!(rss_guard_decide(budget, budget, 2 << 30), None, "exactly at budget");
+        assert_eq!(
+            rss_guard_decide(budget, budget, 2 << 30),
+            None,
+            "exactly at budget"
+        );
         let just_over = budget + rss_overshoot_tolerance(budget) - 1;
-        assert_eq!(rss_guard_decide(just_over, budget, 2 << 30), None, "inside the margin");
+        assert_eq!(
+            rss_guard_decide(just_over, budget, 2 << 30),
+            None,
+            "inside the margin"
+        );
     }
 
     #[test]
@@ -427,20 +492,38 @@ mod guard_tests {
         // The cache is the only lever; resident weights cannot be given back.
         // Asking for more than it holds must floor at zero, not wrap.
         let budget = 10_000_000_000u64;
-        assert_eq!(rss_guard_decide(budget + 9_000_000_000, budget, 1 << 30), Some(0));
+        assert_eq!(
+            rss_guard_decide(budget + 9_000_000_000, budget, 1 << 30),
+            Some(0)
+        );
     }
 
     #[test]
     fn unconfigured_or_unmeasurable_never_fires() {
-        assert_eq!(rss_guard_decide(99_000_000_000, 0, 1 << 30), None, "no limit configured");
-        assert_eq!(rss_guard_decide(0, 10_000_000_000, 1 << 30), None, "RSS unreadable");
-        assert_eq!(rss_guard_decide(99_000_000_000, 10_000_000_000, 0), None, "no cache to give");
+        assert_eq!(
+            rss_guard_decide(99_000_000_000, 0, 1 << 30),
+            None,
+            "no limit configured"
+        );
+        assert_eq!(
+            rss_guard_decide(0, 10_000_000_000, 1 << 30),
+            None,
+            "RSS unreadable"
+        );
+        assert_eq!(
+            rss_guard_decide(99_000_000_000, 10_000_000_000, 0),
+            None,
+            "no cache to give"
+        );
     }
 
     #[test]
     fn cgroup_v2_reports_headroom_and_recognizes_unlimited() {
         // 4 GiB limit, 1 GiB used → 3 GiB left.
-        assert_eq!(cgroup_v2_available("4294967296\n", "1073741824\n"), Some(3 << 30));
+        assert_eq!(
+            cgroup_v2_available("4294967296\n", "1073741824\n"),
+            Some(3 << 30)
+        );
         // The literal `max`, and the v1-style huge sentinel, both mean "no limit" —
         // and "no limit" must be `None` (defer to the host) rather than a colossal
         // number that would sail through every comparison as if it were real.
@@ -453,7 +536,10 @@ mod guard_tests {
 
     #[test]
     fn cgroup_v1_reports_headroom_and_recognizes_unlimited() {
-        assert_eq!(cgroup_v1_available("4294967296", "1073741824"), Some(3 << 30));
+        assert_eq!(
+            cgroup_v1_available("4294967296", "1073741824"),
+            Some(3 << 30)
+        );
         assert_eq!(cgroup_v1_available("9223372036854771712", "0"), None);
         assert_eq!(cgroup_v1_available("", "0"), None);
     }
@@ -465,9 +551,15 @@ mod guard_tests {
         // sizing against it is how a 4 GB container gets OOM-killed while every
         // projection says it had room.
         let host = 512_000_000_000u64;
-        assert_eq!(effective_available(host, Some(4_000_000_000)), 4_000_000_000);
+        assert_eq!(
+            effective_available(host, Some(4_000_000_000)),
+            4_000_000_000
+        );
         // And the reverse: a generous cgroup on a busy host does not conjure memory.
-        assert_eq!(effective_available(2_000_000_000, Some(64_000_000_000)), 2_000_000_000);
+        assert_eq!(
+            effective_available(2_000_000_000, Some(64_000_000_000)),
+            2_000_000_000
+        );
         // Unknown from either side is not a constraint.
         assert_eq!(effective_available(host, None), host);
         assert_eq!(effective_available(0, Some(4_000_000_000)), 4_000_000_000);
@@ -486,7 +578,8 @@ mod guard_tests {
         );
         // Oversized: granted in full, but more than half of everything available.
         assert!(
-            cache_cliff_warning(15 << 30, 15 << 30, avail).is_some_and(|w| w.contains("page fault")),
+            cache_cliff_warning(15 << 30, 15 << 30, avail)
+                .is_some_and(|w| w.contains("page fault")),
             "an oversized cache must name the failure mode"
         );
         // Unmeasurable or disabled says nothing rather than guessing.

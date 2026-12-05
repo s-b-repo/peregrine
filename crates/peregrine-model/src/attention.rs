@@ -12,9 +12,9 @@
 //! keys is exactly the "DSA selects everything" case the C engine validates as
 //! reproducing dense attention.
 
+use crate::dsa::IndexerWeights;
 use crate::math::{rmsnorm_inplace, rope_interleave, softmax};
 use crate::weight::QtWeight;
-use crate::dsa::IndexerWeights;
 use peregrine_core::{f16_to_f32, f32_to_f16, Cfg, Error};
 use std::sync::Arc;
 
@@ -99,7 +99,12 @@ struct KvPool {
 
 impl KvPool {
     fn new(cap_bytes: usize) -> KvPool {
-        KvPool { f32s: Vec::new(), f16s: Vec::new(), bytes: 0, cap_bytes }
+        KvPool {
+            f32s: Vec::new(),
+            f16s: Vec::new(),
+            bytes: 0,
+            cap_bytes,
+        }
     }
 
     /// Take the **largest** buffer of this dtype with capacity ≥ `min_elems`.
@@ -384,8 +389,16 @@ impl<'a> KvRun<'a> {
     #[inline]
     fn dot(&self, off: usize, width: usize, v: &[f32]) -> f32 {
         match self {
-            KvRun::F32(s) => s[off..off + width].iter().zip(v).map(|(&x, &y)| x * y).sum(),
-            KvRun::F16(s) => s[off..off + width].iter().zip(v).map(|(&x, &y)| f16_to_f32(x) * y).sum(),
+            KvRun::F32(s) => s[off..off + width]
+                .iter()
+                .zip(v)
+                .map(|(&x, &y)| x * y)
+                .sum(),
+            KvRun::F16(s) => s[off..off + width]
+                .iter()
+                .zip(v)
+                .map(|(&x, &y)| f16_to_f32(x) * y)
+                .sum(),
         }
     }
 
@@ -536,7 +549,12 @@ impl LayerKv {
     /// sequence with its cache must fail that one request, not abort the
     /// process (the release profile sets `panic = "abort"`, so a panic here
     /// would take every concurrent sequence down with it).
-    pub(crate) fn append(&mut self, pos: usize, lc_row: &[f32], rc_row: &[f32]) -> Result<(), Error> {
+    pub(crate) fn append(
+        &mut self,
+        pos: usize,
+        lc_row: &[f32],
+        rc_row: &[f32],
+    ) -> Result<(), Error> {
         if pos != self.len {
             return Err(Error::Format(format!(
                 "KV cache append out of order: position {pos} into a cache of length {}",
@@ -613,9 +631,13 @@ impl LayerKv {
             )));
         }
         if from > self.len {
-            return Err(Error::Format(format!("kv retain_tail: from {from} past the cache length {}", self.len)));
+            return Err(Error::Format(format!(
+                "kv retain_tail: from {from} past the cache length {}",
+                self.len
+            )));
         }
-        if keep.windows(2).any(|w| w[0] >= w[1]) || keep.iter().any(|&k| k < from || k >= self.len) {
+        if keep.windows(2).any(|w| w[0] >= w[1]) || keep.iter().any(|&k| k < from || k >= self.len)
+        {
             return Err(Error::Format(format!(
                 "kv retain_tail: keep must be ascending and inside [{from}, {}), got {keep:?}",
                 self.len
@@ -638,7 +660,8 @@ impl LayerKv {
     /// it stays correct (conservatively) however prefixes are shared — see
     /// [`Self::owned_bytes`] and [`Self::shared_bytes`] for the exact split.
     pub fn bytes(&self) -> usize {
-        self.shared_rows * (self.kv_lora + self.qk_rope + self.ix_width) * self.dtype().elem_size() + self.owned_bytes()
+        self.shared_rows * (self.kv_lora + self.qk_rope + self.ix_width) * self.dtype().elem_size()
+            + self.owned_bytes()
     }
 
     /// Bytes this cache holds *by itself*, excluding any shared prefix.
@@ -650,7 +673,9 @@ impl LayerKv {
     /// of it, because the allocation is what actually occupies RAM while any
     /// sequence holds it.
     pub fn shared_bytes(&self) -> usize {
-        self.shared.as_ref().map_or(0, |p| p.lc.bytes() + p.rc.bytes() + p.ix.bytes())
+        self.shared
+            .as_ref()
+            .map_or(0, |p| p.lc.bytes() + p.rc.bytes() + p.ix.bytes())
     }
 
     /// Identity of the shared prefix allocation, if any. A budget summing many
@@ -721,20 +746,29 @@ impl LayerKv {
 
     /// The compressed latents of the first `n` positions, in causal order.
     pub fn lc_span(&self, n: usize) -> KvSpan<'_> {
-        let shared = self.shared.as_ref().map_or_else(|| KvRun::empty_like(&self.lc), |p| p.lc.run());
+        let shared = self
+            .shared
+            .as_ref()
+            .map_or_else(|| KvRun::empty_like(&self.lc), |p| p.lc.run());
         span_of(shared, self.lc.run(), self.shared_rows, n, self.kv_lora)
     }
 
     /// The roped keys of the first `n` positions, in causal order.
     pub fn rc_span(&self, n: usize) -> KvSpan<'_> {
-        let shared = self.shared.as_ref().map_or_else(|| KvRun::empty_like(&self.rc), |p| p.rc.run());
+        let shared = self
+            .shared
+            .as_ref()
+            .map_or_else(|| KvRun::empty_like(&self.rc), |p| p.rc.run());
         span_of(shared, self.rc.run(), self.shared_rows, n, self.qk_rope)
     }
 
     /// The DSA indexer keys of the first `n` positions, in causal order. Empty
     /// unless the layer has an indexer and `COLI_DSA` is on.
     pub fn ix_span(&self, n: usize) -> KvSpan<'_> {
-        let shared = self.shared.as_ref().map_or_else(|| KvRun::empty_like(&self.ix), |p| p.ix.run());
+        let shared = self
+            .shared
+            .as_ref()
+            .map_or_else(|| KvRun::empty_like(&self.ix), |p| p.ix.run());
         span_of(shared, self.ix.run(), self.shared_rows, n, self.ix_width)
     }
 
@@ -791,7 +825,11 @@ impl LayerKv {
     /// The first `n` positions as an attention view — one row's causal prefix.
     pub fn view_prefix(&self, n: usize) -> RowAttn<'_> {
         let n = n.min(self.len);
-        RowAttn { len: n, lc: self.lc_span(n), rc: self.rc_span(n) }
+        RowAttn {
+            len: n,
+            lc: self.lc_span(n),
+            rc: self.rc_span(n),
+        }
     }
 }
 
@@ -803,10 +841,21 @@ impl LayerKv {
 /// profile's `panic = "abort"`, taking every concurrent sequence with it, which
 /// is the same reason [`LayerKv::append`] reports its errors instead of
 /// asserting.
-fn span_of<'a>(shared: KvRun<'a>, own: KvRun<'a>, shared_rows: usize, n: usize, width: usize) -> KvSpan<'a> {
-    let head_rows = shared_rows.min(n).min(shared.len().checked_div(width).unwrap_or(0));
+fn span_of<'a>(
+    shared: KvRun<'a>,
+    own: KvRun<'a>,
+    shared_rows: usize,
+    n: usize,
+    width: usize,
+) -> KvSpan<'a> {
+    let head_rows = shared_rows
+        .min(n)
+        .min(shared.len().checked_div(width).unwrap_or(0));
     let tail_rows = (n - head_rows).min(own.len().checked_div(width).unwrap_or(0));
-    KvSpan { head: shared.head(head_rows * width), tail: own.head(tail_rows * width) }
+    KvSpan {
+        head: shared.head(head_rows * width),
+        tail: own.head(tail_rows * width),
+    }
 }
 
 /// An ordered view of cached KV that may be split across **two** contiguous
@@ -849,25 +898,37 @@ impl<'a> KvSpan<'a> {
     /// The whole cache in one run.
     #[cfg(test)]
     fn contiguous(all: &'a [f32]) -> KvSpan<'a> {
-        KvSpan { head: KvRun::F32(all), tail: KvRun::F32(&[]) }
+        KvSpan {
+            head: KvRun::F32(all),
+            tail: KvRun::F32(&[]),
+        }
     }
 
     /// A shared prefix followed by an owned tail.
     #[cfg(test)]
     fn split(head: &'a [f32], tail: &'a [f32]) -> KvSpan<'a> {
-        KvSpan { head: KvRun::F32(head), tail: KvRun::F32(tail) }
+        KvSpan {
+            head: KvRun::F32(head),
+            tail: KvRun::F32(tail),
+        }
     }
 
     /// [`Self::contiguous`] over half-precision storage.
     #[cfg(test)]
     fn contiguous_f16(all: &'a [u16]) -> KvSpan<'a> {
-        KvSpan { head: KvRun::F16(all), tail: KvRun::F16(&[]) }
+        KvSpan {
+            head: KvRun::F16(all),
+            tail: KvRun::F16(&[]),
+        }
     }
 
     /// [`Self::split`] over half-precision storage.
     #[cfg(test)]
     fn split_f16(head: &'a [u16], tail: &'a [u16]) -> KvSpan<'a> {
-        KvSpan { head: KvRun::F16(head), tail: KvRun::F16(tail) }
+        KvSpan {
+            head: KvRun::F16(head),
+            tail: KvRun::F16(tail),
+        }
     }
 
     /// Which run holds row `t`, and its element offset within that run.
@@ -883,7 +944,9 @@ impl<'a> KvSpan<'a> {
 
     /// Whole rows visible through this span.
     pub fn rows(&self, width: usize) -> usize {
-        (self.head.len() + self.tail.len()).checked_div(width).unwrap_or(0)
+        (self.head.len() + self.tail.len())
+            .checked_div(width)
+            .unwrap_or(0)
     }
 
     /// `Σ v[i] · row(t)[i]` — one cached position's score contribution.
@@ -968,7 +1031,13 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// the same tensor `q_b` consumes — rather than letting the indexer re-derive
 /// its own keeps it from silently scoring against a differently normalized
 /// query, which is a correctness fork no output test would catch.
-fn project_batched(w: &AttnWeights, x: &[f32], s_n: usize, pos_of: &[usize], c: &Cfg) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+fn project_batched(
+    w: &AttnWeights,
+    x: &[f32],
+    s_n: usize,
+    pos_of: &[usize],
+    c: &Cfg,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let h_n = c.n_heads as usize;
     let qk_nope = c.qk_nope as usize;
     let qk_rope = c.qk_rope as usize;
@@ -1011,13 +1080,24 @@ fn project_batched(w: &AttnWeights, x: &[f32], s_n: usize, pos_of: &[usize], c: 
 /// positions `pos_base..pos_base+s_n`, appending each new latent to the one
 /// `cache` in order. Bit-identical to the pre-batching projection (the appends
 /// are independent of the query/latent arithmetic, so hoisting them is exact).
-fn project(w: &AttnWeights, x: &[f32], s_n: usize, pos_base: usize, cache: &mut LayerKv, c: &Cfg) -> Result<Vec<f32>, Error> {
+fn project(
+    w: &AttnWeights,
+    x: &[f32],
+    s_n: usize,
+    pos_base: usize,
+    cache: &mut LayerKv,
+    c: &Cfg,
+) -> Result<Vec<f32>, Error> {
     let kvl = c.kv_lora as usize;
     let qk_rope = c.qk_rope as usize;
     let pos_of: Vec<usize> = (0..s_n).map(|s| pos_base + s).collect();
     let (q, _qr, lc_rows, rc_rows) = project_batched(w, x, s_n, &pos_of, c);
     for s in 0..s_n {
-        cache.append(pos_base + s, &lc_rows[s * kvl..s * kvl + kvl], &rc_rows[s * qk_rope..s * qk_rope + qk_rope])?;
+        cache.append(
+            pos_base + s,
+            &lc_rows[s * kvl..s * kvl + kvl],
+            &rc_rows[s * qk_rope..s * qk_rope + qk_rope],
+        )?;
     }
     Ok(q)
 }
@@ -1056,7 +1136,9 @@ fn attend_dense_rows(
     let n_owners = owner.iter().copied().max().map_or(0, |m| m + 1);
     for o in 0..n_owners {
         let members: Vec<usize> = (0..s_n).filter(|&r| owner.get(r) == Some(&o)).collect();
-        let Some(&first) = members.first() else { continue };
+        let Some(&first) = members.first() else {
+            continue;
+        };
         // One reconstruction per owner, sized to its longest row — every shorter
         // row of the same cache is a prefix of it.
         let mut longest = first;
@@ -1120,7 +1202,8 @@ fn attend_dense_rows(
                 for (i, &t) in keys.iter().enumerate() {
                     let base = t * h_n * kvb_head + h * kvb_head;
                     let kn = &kvb_all[base..base + qk_nope];
-                    sc[i] = (dot(q_nope, kn) + rows[r].rc.dot_row(t, qk_rope, q_rope)) * c.attn_scale;
+                    sc[i] =
+                        (dot(q_nope, kn) + rows[r].rc.dot_row(t, qk_rope, q_rope)) * c.attn_scale;
                 }
                 softmax(&mut sc);
                 let cx = &mut ctx[(r * h_n + h) * vh..(r * h_n + h) * vh + vh];
@@ -1151,7 +1234,9 @@ fn attend_dense(
     c: &Cfg,
     sel: Option<&[Option<Vec<usize>>]>,
 ) -> Vec<f32> {
-    let rows: Vec<RowAttn> = (0..s_n).map(|s| cache.view_prefix(pos_base + s + 1)).collect();
+    let rows: Vec<RowAttn> = (0..s_n)
+        .map(|s| cache.view_prefix(pos_base + s + 1))
+        .collect();
     let owner = vec![0usize; s_n];
     attend_dense_rows(w, q, &rows, &owner, c, sel)
 }
@@ -1192,13 +1277,16 @@ fn attend_absorb_batched(
         // default dense path must not move a bit.
         // A row entry of `None` means *dense* — see the dense core for why a
         // mixed batch needs that — and takes the untouched `0..nt` loops below.
-        let sel_keys: Option<Vec<usize>> = sel.and_then(|sets| sets.get(s)).and_then(Option::as_ref).map(|set| {
-            let mut k: Vec<usize> = set.iter().copied().filter(|&t| t < nt).collect();
-            if k.is_empty() {
-                k.push(nt - 1);
-            }
-            k
-        });
+        let sel_keys: Option<Vec<usize>> = sel
+            .and_then(|sets| sets.get(s))
+            .and_then(Option::as_ref)
+            .map(|set| {
+                let mut k: Vec<usize> = set.iter().copied().filter(|&t| t < nt).collect();
+                if k.is_empty() {
+                    k.push(nt - 1);
+                }
+                k
+            });
         // Scratch reused across every head and every kv_b row of this token.
         // These dequantizations re-derive an immutable weight, so allocating per
         // call cost ~h_n*(qk_nope+v_head) heap allocations per token per layer.
@@ -1225,14 +1313,16 @@ fn attend_absorb_batched(
                 Some(keys) => {
                     sc.resize(keys.len(), 0.0);
                     for (i, &t) in keys.iter().enumerate() {
-                        let raw = cache_lc.dot_row(t, kvl, &qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
+                        let raw =
+                            cache_lc.dot_row(t, kvl, &qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
                         sc[i] = raw * c.attn_scale;
                     }
                 }
                 None => {
                     sc.resize(nt, 0.0);
                     for (t, sct) in sc.iter_mut().enumerate().take(nt) {
-                        let raw = cache_lc.dot_row(t, kvl, &qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
+                        let raw =
+                            cache_lc.dot_row(t, kvl, &qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
                         *sct = raw * c.attn_scale;
                     }
                 }
@@ -1267,14 +1357,30 @@ fn attend_absorb_batched(
 /// causal prefix of the shared `cache`. A thin wrapper over
 /// [`attend_absorb_batched`] with per-row prefix views — bit-identical to the
 /// pre-batching core (same `nt`, same slices, same arithmetic).
-fn attend_absorb(w: &AttnWeights, q: &[f32], s_n: usize, pos_base: usize, cache: &LayerKv, c: &Cfg) -> Vec<f32> {
-    let rows: Vec<RowAttn> = (0..s_n).map(|s| cache.view_prefix(pos_base + s + 1)).collect();
+fn attend_absorb(
+    w: &AttnWeights,
+    q: &[f32],
+    s_n: usize,
+    pos_base: usize,
+    cache: &LayerKv,
+    c: &Cfg,
+) -> Vec<f32> {
+    let rows: Vec<RowAttn> = (0..s_n)
+        .map(|s| cache.view_prefix(pos_base + s + 1))
+        .collect();
     attend_absorb_batched(w, q, &rows, c, peregrine_par::PAR_ATTN_MIN, None)
 }
 
 /// MLA attention (dense reconstruction). `s_n` new tokens from `pos_base`,
 /// appended to `cache`; returns `out[s_n, hidden]`.
-pub fn mla_attention(w: &AttnWeights, x: &[f32], s_n: usize, pos_base: usize, cache: &mut LayerKv, c: &Cfg) -> Result<Vec<f32>, Error> {
+pub fn mla_attention(
+    w: &AttnWeights,
+    x: &[f32],
+    s_n: usize,
+    pos_base: usize,
+    cache: &mut LayerKv,
+    c: &Cfg,
+) -> Result<Vec<f32>, Error> {
     let q = project(w, x, s_n, pos_base, cache, c)?;
     let ctx = attend_dense(w, &q, s_n, pos_base, cache, c, None);
     Ok(w.o.apply_vec(&ctx, s_n))
@@ -1349,7 +1455,11 @@ pub fn mla_attention_dsa_indexed(
     for s in 0..s_n {
         let pos = pos_base + s;
         let xs = &x[s * hidden..s * hidden + hidden];
-        cache.append(pos, &lc_rows[s * kvl..s * kvl + kvl], &rc_rows[s * qk_rope..s * qk_rope + qk_rope])?;
+        cache.append(
+            pos,
+            &lc_rows[s * kvl..s * kvl + kvl],
+            &rc_rows[s * qk_rope..s * qk_rope + qk_rope],
+        )?;
         cache.append_index_key(&ix.key_row(xs, pos, c));
     }
 
@@ -1362,12 +1472,18 @@ pub fn mla_attention_dsa_indexed(
         // query in this step — `score_keys` is pinned to a flat `&[f32]` by its
         // own arithmetic test, and re-gathering per row would cost `s_n` times
         // as much for the same bytes.
-        let mut keys: Vec<f32> = Vec::with_capacity(tk * ix.hd());
-        cache.ix_span(tk).extend_f32(tk, ix.hd(), &mut keys);
+        let mut keys: Vec<f32> = Vec::with_capacity(tk * ix.row_width());
+        cache.ix_span(tk).extend_f32(tk, ix.row_width(), &mut keys);
         let sel: Vec<Option<Vec<usize>>> = (0..s_n)
             .map(|s| {
                 let pos = pos_base + s;
-                Some(ix.select(&qr[s * ql..s * ql + ql], &x[s * hidden..s * hidden + hidden], pos, c, &keys))
+                Some(ix.select(
+                    &qr[s * ql..s * ql + ql],
+                    &x[s * hidden..s * hidden + hidden],
+                    pos,
+                    c,
+                    &keys,
+                ))
             })
             .collect();
         attend_dense(w, &q, s_n, pos_base, cache, c, Some(&sel))
@@ -1466,7 +1582,12 @@ impl<'a> RowLayout<'a> {
     /// The ordinary chain layout: one cache slot per row, RoPE following the
     /// slot, full causal prefix. Every caller that is not building a tree.
     pub fn rows(pos_of: &'a [usize], owner: &'a [usize]) -> RowLayout<'a> {
-        RowLayout { pos_of, owner, rope_pos: None, sel: None }
+        RowLayout {
+            pos_of,
+            owner,
+            rope_pos: None,
+            sel: None,
+        }
     }
 }
 
@@ -1517,19 +1638,33 @@ pub fn mla_attention_rows(
     ix: Option<&IndexerWeights>,
     absorb: bool,
 ) -> Result<Vec<f32>, Error> {
-    let RowLayout { pos_of, owner, rope_pos, sel: tree_sel } = rows_at;
+    let RowLayout {
+        pos_of,
+        owner,
+        rope_pos,
+        sel: tree_sel,
+    } = rows_at;
     let rope_of: &[usize] = rope_pos.unwrap_or(pos_of);
     let s_n = pos_of.len();
     if rope_of.len() != s_n {
-        return Err(Error::Format(format!("row attention: {s_n} positions but {} rope positions", rope_of.len())));
+        return Err(Error::Format(format!(
+            "row attention: {s_n} positions but {} rope positions",
+            rope_of.len()
+        )));
     }
     if let Some(sel) = tree_sel {
         if sel.len() != s_n {
-            return Err(Error::Format(format!("row attention: {s_n} rows but {} key sets", sel.len())));
+            return Err(Error::Format(format!(
+                "row attention: {s_n} rows but {} key sets",
+                sel.len()
+            )));
         }
     }
     if owner.len() != s_n {
-        return Err(Error::Format(format!("row attention: {s_n} positions but {} owners", owner.len())));
+        return Err(Error::Format(format!(
+            "row attention: {s_n} positions but {} owners",
+            owner.len()
+        )));
     }
     if let Some(&bad) = owner.iter().find(|&&o| o >= caches.len()) {
         return Err(Error::Format(format!(
@@ -1554,11 +1689,17 @@ pub fn mla_attention_rows(
             &rc_rows[s * qk_rope..s * qk_rope + qk_rope],
         )?;
         if let Some(ix) = ix {
-            caches[owner[s]].append_index_key(&ix.key_row(&x[s * hidden..s * hidden + hidden], rpos, c));
+            caches[owner[s]].append_index_key(&ix.key_row(
+                &x[s * hidden..s * hidden + hidden],
+                rpos,
+                c,
+            ));
         }
     }
     let views: Vec<&LayerKv> = caches.iter().map(|k| &**k).collect();
-    let rows: Vec<RowAttn> = (0..s_n).map(|s| views[owner[s]].view_prefix(pos_of[s] + 1)).collect();
+    let rows: Vec<RowAttn> = (0..s_n)
+        .map(|s| views[owner[s]].view_prefix(pos_of[s] + 1))
+        .collect();
     // DSA selections, per row, exactly when the single-sequence path would
     // select: past `index_topk`, with the key cache covering the row's whole
     // prefix. Below that, dense attention over ≤ topk keys *is* the selection,
@@ -1574,7 +1715,8 @@ pub fn mla_attention_rows(
             .map(|s| {
                 let o = owner[s];
                 let tk = rows[s].len;
-                let dense_is_identical = ix.topk() == 0 || tk <= ix.topk() || views[o].index_len() < tk;
+                let dense_is_identical =
+                    ix.topk() == 0 || tk <= ix.topk() || views[o].index_len() < tk;
                 if dense_is_identical {
                     // `None`, not `(0..tk)`: below `index_topk` the selection
                     // *is* the dense prefix, and saying so lets the core keep
@@ -1585,11 +1727,17 @@ pub fn mla_attention_rows(
                 }
                 let keys = key_mats[o].get_or_insert_with(|| {
                     let n = views[o].len();
-                    let mut k = Vec::with_capacity(n * ix.hd());
-                    views[o].ix_span(n).extend_f32(n, ix.hd(), &mut k);
+                    let mut k = Vec::with_capacity(n * ix.row_width());
+                    views[o].ix_span(n).extend_f32(n, ix.row_width(), &mut k);
                     k
                 });
-                Some(ix.select(&qr[s * ql..s * ql + ql], &x[s * hidden..s * hidden + hidden], rope_of[s], c, keys))
+                Some(ix.select(
+                    &qr[s * ql..s * ql + ql],
+                    &x[s * hidden..s * hidden + hidden],
+                    rope_of[s],
+                    c,
+                    keys,
+                ))
             })
             .collect()
     });
@@ -1668,9 +1816,9 @@ pub fn gqa_attention(
     let table = crate::math::RopeTable::from_cfg(c); // span = qk_rope (partial under HybridGdn)
 
     let qg = w.wq.apply_vec(x, s_n); // [s_n, nh*hd] or [s_n, 2*nh*hd] gated
-    // De-interleave the gated projection up front: head h's block is
-    // [query hd | gate hd] at offset h*2*hd (see GqaWeights). Everything
-    // downstream then works on plain [s_n, nh*hd] buffers for both modes.
+                                     // De-interleave the gated projection up front: head h's block is
+                                     // [query hd | gate hd] at offset h*2*hd (see GqaWeights). Everything
+                                     // downstream then works on plain [s_n, nh*hd] buffers for both modes.
     let (mut qg, gate_all): (Vec<f32>, Option<Vec<f32>>) = if w.gated {
         let mut q = vec![0.0f32; s_n * nh * hd];
         let mut g = vec![0.0f32; s_n * nh * hd];
@@ -1769,7 +1917,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn f(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         }
     }
@@ -1811,8 +1962,18 @@ mod tests {
 
     fn make_weights(c: &Cfg, seed: u64) -> Weights {
         let mut r = Lcg(seed);
-        let (hidden, h, qh, vh) = (c.hidden as usize, c.n_heads as usize, c.qk_head as usize, c.v_head as usize);
-        let (ql, kvl, qkr, qkn) = (c.q_lora as usize, c.kv_lora as usize, c.qk_rope as usize, c.qk_nope as usize);
+        let (hidden, h, qh, vh) = (
+            c.hidden as usize,
+            c.n_heads as usize,
+            c.qk_head as usize,
+            c.v_head as usize,
+        );
+        let (ql, kvl, qkr, qkn) = (
+            c.q_lora as usize,
+            c.kv_lora as usize,
+            c.qk_rope as usize,
+            c.qk_nope as usize,
+        );
         let w = |r: &mut Lcg, n: usize| (0..n).map(|_| r.f()).collect::<Vec<f32>>();
         Weights {
             q_a: quant_i4(&w(&mut r, ql * hidden), ql, hidden),
@@ -1857,7 +2018,12 @@ mod tests {
     fn single_token_is_value_projection() -> Result<(), peregrine_core::Error> {
         let c = cfg()?;
         let w = make_weights(&c, 1);
-        let (h, qkn, vh, kvl) = (c.n_heads as usize, c.qk_nope as usize, c.v_head as usize, c.kv_lora as usize);
+        let (h, qkn, vh, kvl) = (
+            c.n_heads as usize,
+            c.qk_nope as usize,
+            c.v_head as usize,
+            c.kv_lora as usize,
+        );
         let mut r = Lcg(555);
         let x: Vec<f32> = (0..c.hidden as usize).map(|_| r.f()).collect();
         let mut cache = new_cache(&c);
@@ -1935,7 +2101,12 @@ mod tests {
         let absorb = mla_attention_absorb(&w.view(), &x, s_n, 0, &mut cabs, &c)?;
         for z in 0..s_n * hidden {
             let scale = dense[z].abs().max(1.0);
-            assert!((dense[z] - absorb[z]).abs() < 0.1 * scale, "z={z} dense={} absorb={}", dense[z], absorb[z]);
+            assert!(
+                (dense[z] - absorb[z]).abs() < 0.1 * scale,
+                "z={z} dense={} absorb={}",
+                dense[z],
+                absorb[z]
+            );
         }
         Ok(())
     }
@@ -1977,7 +2148,10 @@ mod tests {
         // (dense) and is covered by `dsa_selecting_all_keys_equals_dense`.
         let empty: Vec<Option<Vec<usize>>> = (0..s_n).map(|_| Some(Vec::new())).collect();
         let sparse = mla_attention_dsa(&w.view(), &x, s_n, 0, &mut cs, &c, &empty)?;
-        assert!(sparse.iter().any(|v| v.abs() > 1e-9), "attention output must not be all zeros");
+        assert!(
+            sparse.iter().any(|v| v.abs() > 1e-9),
+            "attention output must not be all zeros"
+        );
         // self-only selection produces the same thing (that is what it falls back to)
         let mut cs2 = new_cache(&c);
         let self_only: Vec<Option<Vec<usize>>> = (0..s_n).map(|s| Some(vec![s])).collect();
@@ -2007,7 +2181,12 @@ mod tests {
         let mut cs = new_cache(&c);
         let sparse = mla_attention_dsa(&w.view(), &x, s_n, 0, &mut cs, &c, &sel)?;
         for z in 0..s_n * hidden {
-            assert!((dense[z] - sparse[z]).abs() < 1e-6, "z={z} dense={} sparse={}", dense[z], sparse[z]);
+            assert!(
+                (dense[z] - sparse[z]).abs() < 1e-6,
+                "z={z} dense={} sparse={}",
+                dense[z],
+                sparse[z]
+            );
         }
         Ok(())
     }
@@ -2057,7 +2236,9 @@ mod tests {
         }
 
         // one new decode token per sequence
-        let newtok: Vec<Vec<f32>> = (0..b).map(|_| (0..hidden).map(|_| r.f()).collect()).collect();
+        let newtok: Vec<Vec<f32>> = (0..b)
+            .map(|_| (0..hidden).map(|_| r.f()).collect())
+            .collect();
 
         // sequential reference: decode each sequence on a clone of its cache
         let mut seq_out = vec![0f32; b * hidden];
@@ -2077,7 +2258,12 @@ mod tests {
         let bat_out = mla_attention_batched(&w.view(), &x, &pos_of, &mut refs, &c, None, true)?;
 
         for z in 0..b * hidden {
-            assert!((seq_out[z] - bat_out[z]).abs() < 1e-6, "z={z} seq={} bat={}", seq_out[z], bat_out[z]);
+            assert!(
+                (seq_out[z] - bat_out[z]).abs() < 1e-6,
+                "z={z} seq={} bat={}",
+                seq_out[z],
+                bat_out[z]
+            );
         }
         Ok(())
     }
@@ -2096,7 +2282,11 @@ mod tests {
         assert_eq!(contig.rows(2), 6);
         let probe = [1.0f32, 10.0];
         for t in 0..6 {
-            assert_eq!(split.dot_row(t, 2, &probe), contig.dot_row(t, 2, &probe), "row {t} scores the same either way");
+            assert_eq!(
+                split.dot_row(t, 2, &probe),
+                contig.dot_row(t, 2, &probe),
+                "row {t} scores the same either way"
+            );
             let (mut a, mut b) = (vec![0f32; 2], vec![0f32; 2]);
             split.axpy_row(t, 2, 2.0, &mut a);
             contig.axpy_row(t, 2, 2.0, &mut b);
@@ -2108,10 +2298,24 @@ mod tests {
         assert_eq!(contig.rows(0), 0);
         // Only a single-run f32 span can hand out its backing slice.
         assert_eq!(contig.as_contiguous_f32(6, 2), Some(&all[..]));
-        assert_eq!(contig.as_contiguous_f32(4, 2), Some(&all[..8]), "a shorter prefix is still contiguous");
-        assert_eq!(contig.as_contiguous_f32(7, 2), None, "asking past the end is not contiguous");
-        assert!(split.as_contiguous_f32(6, 2).is_none(), "a split span has no single slice");
-        assert!(KvSpan::split(&head, &[]).as_contiguous_f32(3, 2).is_some(), "an empty tail is still one run");
+        assert_eq!(
+            contig.as_contiguous_f32(4, 2),
+            Some(&all[..8]),
+            "a shorter prefix is still contiguous"
+        );
+        assert_eq!(
+            contig.as_contiguous_f32(7, 2),
+            None,
+            "asking past the end is not contiguous"
+        );
+        assert!(
+            split.as_contiguous_f32(6, 2).is_none(),
+            "a split span has no single slice"
+        );
+        assert!(
+            KvSpan::split(&head, &[]).as_contiguous_f32(3, 2).is_some(),
+            "an empty tail is still one run"
+        );
     }
 
     #[test]
@@ -2127,9 +2331,16 @@ mod tests {
         let (w, v) = (4usize, [1.0f32, -0.5, 0.25, 2.0]);
 
         assert_eq!(narrow.rows(w), 3);
-        assert!(narrow.as_contiguous_f32(3, w).is_none(), "a narrow store has no f32 slice to hand out");
+        assert!(
+            narrow.as_contiguous_f32(3, w).is_none(),
+            "a narrow store has no f32 slice to hand out"
+        );
         for t in 0..3 {
-            assert_eq!(narrow.dot_row(t, w, &v).to_bits(), wide.dot_row(t, w, &v).to_bits(), "score of row {t}");
+            assert_eq!(
+                narrow.dot_row(t, w, &v).to_bits(),
+                wide.dot_row(t, w, &v).to_bits(),
+                "score of row {t}"
+            );
             let (mut a, mut b) = (vec![0f32; w], vec![0f32; w]);
             narrow.axpy_row(t, w, 0.75, &mut a);
             wide.axpy_row(t, w, 0.75, &mut b);
@@ -2140,9 +2351,17 @@ mod tests {
         for cut in 0..=3 {
             let (h, t) = enc.split_at(cut * w);
             let sp = KvSpan::split_f16(h, t);
-            assert_eq!(span_rows(sp, 3, w), span_rows(narrow, 3, w), "split at row {cut}");
+            assert_eq!(
+                span_rows(sp, 3, w),
+                span_rows(narrow, 3, w),
+                "split at row {cut}"
+            );
             for r in 0..3 {
-                assert_eq!(sp.dot_row(r, w, &v).to_bits(), narrow.dot_row(r, w, &v).to_bits(), "cut {cut}, row {r}");
+                assert_eq!(
+                    sp.dot_row(r, w, &v).to_bits(),
+                    narrow.dot_row(r, w, &v).to_bits(),
+                    "cut {cut}, row {r}"
+                );
             }
         }
     }
@@ -2168,7 +2387,11 @@ mod tests {
 
             assert_eq!(wide.dtype(), KvDtype::F32, "the default must stay f32");
             assert_eq!(narrow.dtype(), KvDtype::F16);
-            assert_eq!(narrow.bytes() * 2, wide.bytes(), "f16 must be exactly half the bytes");
+            assert_eq!(
+                narrow.bytes() * 2,
+                wide.bytes(),
+                "f16 must be exactly half the bytes"
+            );
             assert_eq!(narrow.len(), wide.len());
 
             // **The two cores do not pay the same price, and the gap is the
@@ -2185,10 +2408,16 @@ mod tests {
             let mut differs = false;
             for (k, (p, q)) in want.iter().zip(&got).enumerate() {
                 let scale = p.abs().max(1.0);
-                assert!((p - q).abs() < tol * scale, "dense={dense}, output {k}: {p} vs {q} exceeds {tol}");
+                assert!(
+                    (p - q).abs() < tol * scale,
+                    "dense={dense}, output {k}: {p} vs {q} exceeds {tol}"
+                );
                 differs |= p.to_bits() != q.to_bits();
             }
-            assert!(differs, "dense={dense}: f16 storage must actually round, or this proves nothing");
+            assert!(
+                differs,
+                "dense={dense}: f16 storage must actually round, or this proves nothing"
+            );
         }
         Ok(())
     }
@@ -2209,10 +2438,22 @@ mod tests {
         let mut src = LayerKv::with_dtype(kvl, qkr, KvDtype::F16);
         mla_attention_absorb(&w.view(), &x[..n * hidden], n, 0, &mut src, &c)?;
         let entry = src.clone_prefix(n);
-        assert_eq!(entry.dtype(), KvDtype::F16, "the shared prefix keeps the element type");
+        assert_eq!(
+            entry.dtype(),
+            KvDtype::F16,
+            "the shared prefix keeps the element type"
+        );
         assert_eq!(entry.bytes(), src.bytes());
-        assert_eq!(span_rows(entry.lc_span(n), n, kvl), span_rows(src.lc_span(n), n, kvl), "lc copied verbatim");
-        assert_eq!(span_rows(entry.rc_span(n), n, qkr), span_rows(src.rc_span(n), n, qkr), "rc copied verbatim");
+        assert_eq!(
+            span_rows(entry.lc_span(n), n, kvl),
+            span_rows(src.lc_span(n), n, kvl),
+            "lc copied verbatim"
+        );
+        assert_eq!(
+            span_rows(entry.rc_span(n), n, qkr),
+            span_rows(src.rc_span(n), n, qkr),
+            "rc copied verbatim"
+        );
 
         // Continuing on the shared prefix is bit-identical to continuing on the
         // original — sharing is orthogonal to the element type.
@@ -2220,13 +2461,18 @@ mod tests {
         let via_shared = mla_attention_absorb(&w.view(), &x[n * hidden..], m, n, &mut shared, &c)?;
         let via_own = mla_attention_absorb(&w.view(), &x[n * hidden..], m, n, &mut src, &c)?;
         for (k, (a, b)) in via_own.iter().zip(&via_shared).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "output {k}: sharing a narrowed prefix moved a bit");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "output {k}: sharing a narrowed prefix moved a bit"
+            );
         }
         Ok(())
     }
 
     #[test]
-    fn kv_span_split_attention_is_bit_identical_to_contiguous() -> Result<(), peregrine_core::Error> {
+    fn kv_span_split_attention_is_bit_identical_to_contiguous() -> Result<(), peregrine_core::Error>
+    {
         // **The property the whole refactor rests on.** Sharing a prefix by
         // refcount, block-pooling the cache, or narrowing its element type all
         // make the KV discontiguous; none of them may move a single output bit.
@@ -2249,7 +2495,11 @@ mod tests {
         let whole = attend_absorb_batched(
             &w.view(),
             &q,
-            &[RowAttn { len: nt, lc: KvSpan::contiguous(&lc), rc: KvSpan::contiguous(&rc) }],
+            &[RowAttn {
+                len: nt,
+                lc: KvSpan::contiguous(&lc),
+                rc: KvSpan::contiguous(&rc),
+            }],
             &c,
             usize::MAX,
             None,
@@ -2261,13 +2511,21 @@ mod tests {
             let got = attend_absorb_batched(
                 &w.view(),
                 &q,
-                &[RowAttn { len: nt, lc: KvSpan::split(lh, lt), rc: KvSpan::split(rh, rt) }],
+                &[RowAttn {
+                    len: nt,
+                    lc: KvSpan::split(lh, lt),
+                    rc: KvSpan::split(rh, rt),
+                }],
                 &c,
                 usize::MAX,
                 None,
             );
             for (k, (a, b)) in whole.iter().zip(&got).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "split at row {cut}, output {k}: not bit-identical");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "split at row {cut}, output {k}: not bit-identical"
+                );
             }
         }
         Ok(())
@@ -2290,12 +2548,20 @@ mod tests {
         pool.give(dirty);
 
         let mut reused = pool.take(KvDtype::F32, 4).ok_or("a buffer was returned")?;
-        assert_eq!(reused.elems(), 0, "a recycled buffer is empty; readers see [0, len)");
+        assert_eq!(
+            reused.elems(),
+            0,
+            "a recycled buffer is empty; readers see [0, len)"
+        );
         reused.push(&[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(reused.elems(), 4);
         match &reused {
             KvBuf::F32(v) => {
-                assert_eq!(&v[..4], &[1.0, 2.0, 3.0, 4.0], "reads back exactly what was written")
+                assert_eq!(
+                    &v[..4],
+                    &[1.0, 2.0, 3.0, 4.0],
+                    "reads back exactly what was written"
+                )
             }
             KvBuf::F16(_) => return Err("dtype must round-trip"),
         }
@@ -2320,21 +2586,35 @@ mod tests {
         pool.give(a);
         let before = pool.bytes;
         pool.give(b);
-        assert!(pool.bytes <= 64, "pool must not exceed its cap (was {before}, now {})", pool.bytes);
+        assert!(
+            pool.bytes <= 64,
+            "pool must not exceed its cap (was {before}, now {})",
+            pool.bytes
+        );
 
         // A request larger than anything held returns None, so the caller
         // allocates rather than receiving a buffer it would overrun.
-        assert!(pool.take(KvDtype::F32, 1_000_000).is_none(), "no buffer is big enough");
+        assert!(
+            pool.take(KvDtype::F32, 1_000_000).is_none(),
+            "no buffer is big enough"
+        );
         // Dtypes are separate allocations and must not cross.
-        assert!(pool.take(KvDtype::F16, 1).is_none(), "an f32 buffer is not an f16 buffer");
-        assert!(pool.take(KvDtype::F32, 1).is_some(), "the f32 buffer is still there");
+        assert!(
+            pool.take(KvDtype::F16, 1).is_none(),
+            "an f32 buffer is not an f16 buffer"
+        );
+        assert!(
+            pool.take(KvDtype::F32, 1).is_some(),
+            "the f32 buffer is still there"
+        );
     }
 
     /// Largest-fit, not best-fit. The first `reserve_for` on a virgin buffer asks
     /// for one row, and best-fit would answer with the smallest scrap — leaving
     /// the sequence to climb exactly the growth ladder the pool exists to skip.
     #[test]
-    fn kv_pool_hands_back_the_largest_buffer_not_the_smallest_that_fits() -> Result<(), &'static str> {
+    fn kv_pool_hands_back_the_largest_buffer_not_the_smallest_that_fits() -> Result<(), &'static str>
+    {
         // Built by hand for the same reason as the cap test above: `push` would
         // consult the global pool and hand back an allocation of its choosing.
         let mut pool = KvPool::new(1 << 20);
@@ -2346,12 +2626,17 @@ mod tests {
         };
         pool.give(small);
         pool.give(large);
-        let got = pool.take(KvDtype::F32, 1).ok_or("something fits a one-element request")?;
+        let got = pool
+            .take(KvDtype::F32, 1)
+            .ok_or("something fits a one-element request")?;
         let got_cap = match &got {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
         };
-        assert_eq!(got_cap, large_cap, "a one-row request must still get the big allocation");
+        assert_eq!(
+            got_cap, large_cap,
+            "a one-row request must still get the big allocation"
+        );
         Ok(())
     }
 
@@ -2372,7 +2657,10 @@ mod tests {
         for p in 0..10 {
             assert!(short.append(p, &lc, &rc).is_ok());
         }
-        assert!(short.slack_rows() < KV_GROW_ROWS, "a 10-row cache must not reserve a whole block");
+        assert!(
+            short.slack_rows() < KV_GROW_ROWS,
+            "a 10-row cache must not reserve a whole block"
+        );
 
         // Long: past the block size the slack stops tracking the length.
         let mut long = LayerKv::new(kvl, qkr);
@@ -2388,18 +2676,26 @@ mod tests {
         );
         // …and that is a real saving, not a restatement: doubling would leave
         // up to `n` rows of slack, which this is far below.
-        assert!(long.slack_rows() * 4 < n, "capping the growth must actually cap it");
+        assert!(
+            long.slack_rows() * 4 < n,
+            "capping the growth must actually cap it"
+        );
 
         // Rows are unharmed by the reservation strategy.
         let span = long.lc_span(n);
         assert_eq!(span.rows(kvl), n);
         for t in [0usize, 1, KV_GROW_ROWS, n - 1] {
-            assert_eq!(span.dot_row(t, kvl, &vec![1.0f32; kvl]), 0.5 * kvl as f32, "row {t}");
+            assert_eq!(
+                span.dot_row(t, kvl, &vec![1.0f32; kvl]),
+                0.5 * kvl as f32,
+                "row {t}"
+            );
         }
     }
 
     #[test]
-    fn a_shared_prefix_produces_the_same_bits_as_a_private_copy() -> Result<(), peregrine_core::Error> {
+    fn a_shared_prefix_produces_the_same_bits_as_a_private_copy(
+    ) -> Result<(), peregrine_core::Error> {
         // Prefix sharing's whole claim: `clone_prefix` hands out a refcounted
         // view instead of the deep copy every admission used to pay (~350 MB for
         // a 2 k-token system prompt at GLM-5.2's 175.5 KiB/token), and nothing
@@ -2423,15 +2719,29 @@ mod tests {
             let mut src = new_cache(&c);
             attend_either(dense, &w.view(), &x[..n * hidden], n, 0, &mut src, &c)?;
             let mut shared = src.clone_prefix(n);
-            assert!(shared.shared_id().is_some(), "clone_prefix must freeze into a shared prefix");
-            assert_eq!(shared.owned_bytes(), 0, "a freshly seeded cache owns no rows of its own");
+            assert!(
+                shared.shared_id().is_some(),
+                "clone_prefix must freeze into a shared prefix"
+            );
+            assert_eq!(
+                shared.owned_bytes(),
+                0,
+                "a freshly seeded cache owns no rows of its own"
+            );
             assert_eq!(shared.len(), n);
             let got = attend_either(dense, &w.view(), &x[n * hidden..], m, n, &mut shared, &c)?;
 
             assert_eq!(shared.len(), n + m);
-            assert!(shared.owned_bytes() > 0, "the tail must be private, not written into the prefix");
+            assert!(
+                shared.owned_bytes() > 0,
+                "the tail must be private, not written into the prefix"
+            );
             for (k, (a, b)) in want.iter().zip(&got).enumerate() {
-                assert_eq!(a.to_bits(), b.to_bits(), "dense={dense}, output {k}: sharing moved a bit");
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "dense={dense}, output {k}: sharing moved a bit"
+                );
             }
         }
         Ok(())
@@ -2453,17 +2763,35 @@ mod tests {
         mla_attention_absorb(&w.view(), &x, n, 0, &mut src, &c)?;
 
         let entry = src.clone_prefix(n); // the one copy: freezes the prefix
-        assert!(src.shared_id().is_none(), "the source owned its rows privately");
+        assert!(
+            src.shared_id().is_none(),
+            "the source owned its rows privately"
+        );
         let full = entry.clone_prefix(n);
         let partial = entry.clone_prefix(n - 2); // a shallower match reuses the same buffer
-        assert_eq!(entry.shared_id(), full.shared_id(), "a full re-clone must not copy");
-        assert_eq!(entry.shared_id(), partial.shared_id(), "a shallower match must not copy either");
+        assert_eq!(
+            entry.shared_id(),
+            full.shared_id(),
+            "a full re-clone must not copy"
+        );
+        assert_eq!(
+            entry.shared_id(),
+            partial.shared_id(),
+            "a shallower match must not copy either"
+        );
         assert_eq!(partial.len(), n - 2);
         assert_eq!(partial.owned_bytes(), 0);
         // The shallower view charges its own logical size but shares the whole
         // allocation — the distinction `resident_kv` budgets on.
-        assert!(partial.bytes() < entry.bytes(), "a shallower view is logically smaller");
-        assert_eq!(partial.shared_bytes(), entry.shared_bytes(), "…but the allocation is the same one");
+        assert!(
+            partial.bytes() < entry.bytes(),
+            "a shallower view is logically smaller"
+        );
+        assert_eq!(
+            partial.shared_bytes(),
+            entry.shared_bytes(),
+            "…but the allocation is the same one"
+        );
 
         // Rows read through the shallower view are the same rows.
         let kvl = c.kv_lora as usize;
@@ -2476,7 +2804,8 @@ mod tests {
     }
 
     #[test]
-    fn rewinding_into_a_shared_prefix_leaves_other_holders_intact() -> Result<(), peregrine_core::Error> {
+    fn rewinding_into_a_shared_prefix_leaves_other_holders_intact(
+    ) -> Result<(), peregrine_core::Error> {
         // Speculative decode rewinds the cache on a rejected draft, and the
         // rewind can land *inside* a prefix other sequences are still reading.
         // It must narrow this cache's view, never the shared buffer — truncating
@@ -2496,9 +2825,21 @@ mod tests {
         let b = entry.clone_prefix(n);
         a.truncate(n - 3);
         assert_eq!(a.len(), n - 3);
-        assert_eq!(b.len(), n, "the other holder must be untouched by a's rewind");
-        assert_eq!(span_rows(b.lc_span(n), n, kvl), span_rows(entry.lc_span(n), n, kvl), "the untouched holder");
-        assert_eq!(span_rows(a.lc_span(n - 3), n - 3, kvl), span_rows(entry.lc_span(n), n - 3, kvl), "surviving rows");
+        assert_eq!(
+            b.len(),
+            n,
+            "the other holder must be untouched by a's rewind"
+        );
+        assert_eq!(
+            span_rows(b.lc_span(n), n, kvl),
+            span_rows(entry.lc_span(n), n, kvl),
+            "the untouched holder"
+        );
+        assert_eq!(
+            span_rows(a.lc_span(n - 3), n - 3, kvl),
+            span_rows(entry.lc_span(n), n - 3, kvl),
+            "surviving rows"
+        );
         // The rewound cache still accepts the replacement tokens, in order.
         mla_attention_absorb(&w.view(), &x[..2 * hidden], 2, n - 3, &mut a, &c)?;
         assert_eq!(a.len(), n - 1);
@@ -2533,11 +2874,23 @@ mod tests {
             let pos_of: Vec<usize> = (0..n).collect();
             let owner = vec![0usize; n];
             let mut refs: Vec<&mut LayerKv> = vec![&mut got_kv];
-            let got = mla_attention_rows(&w.view(), &x, RowLayout::rows(&pos_of, &owner), &mut refs, &c, None, absorb)?;
+            let got = mla_attention_rows(
+                &w.view(),
+                &x,
+                RowLayout::rows(&pos_of, &owner),
+                &mut refs,
+                &c,
+                None,
+                absorb,
+            )?;
 
             assert_eq!(got.len(), want.len());
             for (k, (p, q)) in want.iter().zip(&got).enumerate() {
-                assert_eq!(p.to_bits(), q.to_bits(), "absorb={absorb}, output {k}: a chunk is not its sequence");
+                assert_eq!(
+                    p.to_bits(),
+                    q.to_bits(),
+                    "absorb={absorb}, output {k}: a chunk is not its sequence"
+                );
             }
             assert_eq!(got_kv.len(), n, "every row's latent is cached, once");
         }
@@ -2578,15 +2931,35 @@ mod tests {
             let pos_of = [0usize, 1, 2, 2];
             let owner = [0usize, 0, 0, 1];
             let mut refs: Vec<&mut LayerKv> = vec![&mut ka, &mut kb];
-            let got = mla_attention_rows(&w.view(), &fused, RowLayout::rows(&pos_of, &owner), &mut refs, &c, None, absorb)?;
+            let got = mla_attention_rows(
+                &w.view(),
+                &fused,
+                RowLayout::rows(&pos_of, &owner),
+                &mut refs,
+                &c,
+                None,
+                absorb,
+            )?;
 
             for (k, (p, q)) in want_a.iter().zip(&got[..3 * hidden]).enumerate() {
-                assert_eq!(p.to_bits(), q.to_bits(), "absorb={absorb}, seq A output {k}");
+                assert_eq!(
+                    p.to_bits(),
+                    q.to_bits(),
+                    "absorb={absorb}, seq A output {k}"
+                );
             }
             for (k, (p, q)) in want_b.iter().zip(&got[3 * hidden..]).enumerate() {
-                assert_eq!(p.to_bits(), q.to_bits(), "absorb={absorb}, seq B output {k}");
+                assert_eq!(
+                    p.to_bits(),
+                    q.to_bits(),
+                    "absorb={absorb}, seq B output {k}"
+                );
             }
-            assert_eq!((ka.len(), kb.len()), (3, 3), "each cache advanced by its own rows only");
+            assert_eq!(
+                (ka.len(), kb.len()),
+                (3, 3),
+                "each cache advanced by its own rows only"
+            );
         }
         Ok(())
     }
@@ -2598,20 +2971,38 @@ mod tests {
         // Synthetic q + per-row KV caches suffice — the arithmetic is the same.
         let c = cfg()?;
         let w = make_weights(&c, 9);
-        let (h_n, qh, kvl, qkr) = (c.n_heads as usize, c.qk_head as usize, c.kv_lora as usize, c.qk_rope as usize);
+        let (h_n, qh, kvl, qkr) = (
+            c.n_heads as usize,
+            c.qk_head as usize,
+            c.kv_lora as usize,
+            c.qk_rope as usize,
+        );
         let s_n = 8usize;
         let lens = [1usize, 2, 3, 1, 4, 2, 5, 3]; // varied causal lengths per row
         let mut r = Lcg(0x5eed);
         let q: Vec<f32> = (0..s_n * h_n * qh).map(|_| r.f()).collect();
-        let lcs: Vec<Vec<f32>> = (0..s_n).map(|s| (0..lens[s] * kvl).map(|_| r.f()).collect()).collect();
-        let rcs: Vec<Vec<f32>> = (0..s_n).map(|s| (0..lens[s] * qkr).map(|_| r.f()).collect()).collect();
+        let lcs: Vec<Vec<f32>> = (0..s_n)
+            .map(|s| (0..lens[s] * kvl).map(|_| r.f()).collect())
+            .collect();
+        let rcs: Vec<Vec<f32>> = (0..s_n)
+            .map(|s| (0..lens[s] * qkr).map(|_| r.f()).collect())
+            .collect();
         let rows: Vec<RowAttn> = (0..s_n)
-            .map(|s| RowAttn { len: lens[s], lc: KvSpan::contiguous(&lcs[s]), rc: KvSpan::contiguous(&rcs[s]) })
+            .map(|s| RowAttn {
+                len: lens[s],
+                lc: KvSpan::contiguous(&lcs[s]),
+                rc: KvSpan::contiguous(&rcs[s]),
+            })
             .collect();
 
         let par = attend_absorb_batched(&w.view(), &q, &rows, &c, 2, None); // parallel (s_n >= 2)
         let ser = attend_absorb_batched(&w.view(), &q, &rows, &c, usize::MAX, None); // forced serial
-        assert!(par.iter().zip(&ser).all(|(a, b)| a.to_bits() == b.to_bits()), "attend_absorb must be bit-identical parallel vs serial");
+        assert!(
+            par.iter()
+                .zip(&ser)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "attend_absorb must be bit-identical parallel vs serial"
+        );
         Ok(())
     }
 
@@ -2651,15 +3042,22 @@ mod tests {
 
     fn make_gqa_weights(c: &Cfg, seed: u64, gated: bool, zero_gate: bool) -> GqaW {
         let mut r = Lcg(seed);
-        let (hidden, nh, nkv, hd) =
-            (c.hidden as usize, c.n_heads as usize, c.n_kv_heads as usize, c.head_dim as usize);
+        let (hidden, nh, nkv, hd) = (
+            c.hidden as usize,
+            c.n_heads as usize,
+            c.n_kv_heads as usize,
+            c.head_dim as usize,
+        );
         let w = |r: &mut Lcg, n: usize| (0..n).map(|_| r.f()).collect::<Vec<f32>>();
         let q_half = w(&mut r, nh * hd * hidden);
         let wq = if gated {
             // Per-head interleaved layout (the verbatim-verified HF one): each
             // head contributes hd query rows then hd gate rows.
-            let gate_rows =
-                if zero_gate { vec![0.0; nh * hd * hidden] } else { w(&mut r, nh * hd * hidden) };
+            let gate_rows = if zero_gate {
+                vec![0.0; nh * hd * hidden]
+            } else {
+                w(&mut r, nh * hd * hidden)
+            };
             let mut full = Vec::with_capacity(2 * nh * hd * hidden);
             for h in 0..nh {
                 full.extend_from_slice(&q_half[h * hd * hidden..(h + 1) * hd * hidden]);
@@ -2697,11 +3095,20 @@ mod tests {
         let mut cache_b = LayerKv::new(c.kv_row_a() as usize, c.kv_row_b() as usize);
         let mut step = Vec::new();
         for s in 0..5 {
-            step.extend(gqa_attention(&w.view(), &x[s * d..(s + 1) * d], 1, s, &mut cache_b, &c)?);
+            step.extend(gqa_attention(
+                &w.view(),
+                &x[s * d..(s + 1) * d],
+                1,
+                s,
+                &mut cache_b,
+                &c,
+            )?);
         }
         assert_eq!(all.len(), step.len());
         assert!(
-            all.iter().zip(&step).all(|(a, b)| a.to_bits() == b.to_bits()),
+            all.iter()
+                .zip(&step)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
             "prefill and stepwise decode must be bit-identical"
         );
         assert_eq!(cache_a.len(), cache_b.len());
@@ -2716,7 +3123,10 @@ mod tests {
         // scale and commutes with every f32 rounding step.
         let c = gqa_cfg()?;
         let plain = make_gqa_weights(&c, 21, false, false);
-        let gated = GqaW { gated: true, ..make_gqa_weights(&c, 21, true, true) };
+        let gated = GqaW {
+            gated: true,
+            ..make_gqa_weights(&c, 21, true, true)
+        };
         let d = c.hidden as usize;
         let mut r = Lcg(7);
         let x: Vec<f32> = (0..3 * d).map(|_| r.f()).collect();
@@ -2725,7 +3135,9 @@ mod tests {
         let base = gqa_attention(&plain.view(), &x, 3, 0, &mut ca, &c)?;
         let half = gqa_attention(&gated.view(), &x, 3, 0, &mut cb, &c)?;
         assert!(
-            base.iter().zip(&half).all(|(b, h)| (b * 0.5).to_bits() == h.to_bits()),
+            base.iter()
+                .zip(&half)
+                .all(|(b, h)| (b * 0.5).to_bits() == h.to_bits()),
             "a zero gate must scale the output by exactly 0.5"
         );
         Ok(())
@@ -2760,9 +3172,18 @@ mod tests {
         let mut cb = LayerKv::new(c_part.kv_row_a() as usize, c_part.kv_row_b() as usize);
         let full = gqa_attention(&w.view(), &x, 2, 0, &mut ca, &c_full)?;
         let part = gqa_attention(&w.view(), &x, 2, 0, &mut cb, &c_part)?;
-        let row0_same = full[..d].iter().zip(&part[..d]).all(|(a, b)| a.to_bits() == b.to_bits());
-        assert!(row0_same, "position 0 rotates nothing, so the spans cannot differ there");
-        let row1_differs = full[d..].iter().zip(&part[d..]).any(|(a, b)| a.to_bits() != b.to_bits());
+        let row0_same = full[..d]
+            .iter()
+            .zip(&part[..d])
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(
+            row0_same,
+            "position 0 rotates nothing, so the spans cannot differ there"
+        );
+        let row1_differs = full[d..]
+            .iter()
+            .zip(&part[d..])
+            .any(|(a, b)| a.to_bits() != b.to_bits());
         assert!(row1_differs, "position 1 must feel the span difference");
         Ok(())
     }

@@ -163,8 +163,16 @@ impl IoTuner {
             // latency again — and since a saturated (not queue-full) device
             // never signals SQ-full, the cap ratcheted to the ceiling and stayed
             // there for the life of the process.
-            let b = self.cur_bounded.load(Ordering::Relaxed).saturating_sub(1).max(self.min_workers);
-            let u = self.cur_unbounded.load(Ordering::Relaxed).saturating_sub(1).max(self.min_workers);
+            let b = self
+                .cur_bounded
+                .load(Ordering::Relaxed)
+                .saturating_sub(1)
+                .max(self.min_workers);
+            let u = self
+                .cur_unbounded
+                .load(Ordering::Relaxed)
+                .saturating_sub(1)
+                .max(self.min_workers);
             self.cur_bounded.store(b, Ordering::Relaxed);
             self.cur_unbounded.store(u, Ordering::Relaxed);
         }
@@ -183,7 +191,12 @@ impl IoTuner {
 fn enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("COLI_IO_TUNE").as_deref(), Ok("0") | Ok("false")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_IO_TUNE").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -192,7 +205,14 @@ mod tests {
 
     #[test]
     fn ewma_floors_at_first_sample() {
-        let t = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 1, 16);
+        let t = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            1,
+            16,
+        );
         t.note_read(1000, 0);
         assert_eq!(t.ewma_us(), 1000, "first sample sets the EWMA directly");
         t.note_read(2000, 0);
@@ -206,7 +226,14 @@ mod tests {
         // memoization interacting with other tests' env changes — so we don't
         // insist on tuning being on. We only assert that when it IS on, the
         // recommendation stays inside `[min, max]`.
-        let t = IoTuner::new(IowqCap { bounded: 8, unbounded: 8 }, 1, 16);
+        let t = IoTuner::new(
+            IowqCap {
+                bounded: 8,
+                unbounded: 8,
+            },
+            1,
+            16,
+        );
         t.note_read(1000, 3);
         t.step(500, 0);
         if let Some(rec) = t.recommend() {
@@ -221,21 +248,35 @@ mod tests {
         // the target and only ever shrank on an SQ-full event. A device at its
         // IOPS ceiling raises latency without ever signalling SQ-full, so the
         // cap ratcheted to the maximum and stayed there for the process's life.
-        let t = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 1, 16).forced_on();
+        let t = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            1,
+            16,
+        )
+        .forced_on();
         // Latency far above target → grow.
         for _ in 0..(16 * 4) {
             t.note_read(10_000, 0);
             t.step(1_000, t.sq_full());
         }
         let grown = t.recommend().map(|r| r.bounded).unwrap_or(0);
-        assert!(grown > 4, "cap must grow while latency is above target (got {grown})");
+        assert!(
+            grown > 4,
+            "cap must grow while latency is above target (got {grown})"
+        );
         // Latency now well under target → give the workers back.
         for _ in 0..(16 * 8) {
             t.note_read(10, 0);
             t.step(1_000, t.sq_full());
         }
         let shrunk = t.recommend().map(|r| r.bounded).unwrap_or(u32::MAX);
-        assert!(shrunk < grown, "cap must shrink again with headroom ({grown} -> {shrunk})");
+        assert!(
+            shrunk < grown,
+            "cap must shrink again with headroom ({grown} -> {shrunk})"
+        );
         assert!(shrunk >= 1, "never below min_workers");
     }
 
@@ -243,19 +284,38 @@ mod tests {
     fn adjustments_follow_a_fixed_cadence() {
         // One `step` per forward walked the cap to the ceiling long before the
         // α = 0.30 EWMA meant anything (and issued a syscall on each change).
-        let t = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 1, 16).forced_on();
+        let t = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            1,
+            16,
+        )
+        .forced_on();
         t.note_read(10_000, 0);
         for _ in 0..(IoTuner::STEP_PERIOD - 1) {
             t.step(1_000, t.sq_full());
         }
-        assert_eq!(t.recommend().map(|r| r.bounded), Some(4), "no adjustment before a full period");
+        assert_eq!(
+            t.recommend().map(|r| r.bounded),
+            Some(4),
+            "no adjustment before a full period"
+        );
     }
 
     #[test]
     fn recommend_stays_in_bounds() {
         // Regardless of the memoized `enabled()` value, the caps never leave
         // `[min_workers, max_workers]` across any sequence of observations.
-        let t = IoTuner::new(IowqCap { bounded: 4, unbounded: 4 }, 2, 12);
+        let t = IoTuner::new(
+            IowqCap {
+                bounded: 4,
+                unbounded: 4,
+            },
+            2,
+            12,
+        );
         for us in [200u64, 400, 800, 1600, 200, 50] {
             t.note_read(us, 0);
             t.step(500, 0);

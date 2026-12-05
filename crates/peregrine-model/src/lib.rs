@@ -15,33 +15,37 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod attention;
-pub mod gdn;
-pub mod pinned;
-pub mod ngram;
-pub mod tree;
 pub mod concurrent;
+pub mod devices;
 pub mod draftdist;
 pub mod dsa;
+pub mod gdn;
 pub mod gpu;
+pub mod hyper;
 pub mod iotune;
-pub mod statefp;
-pub mod ledger;
 pub mod lane;
 mod layer_stream;
 pub mod learn;
+pub mod ledger;
 pub mod math;
 pub mod mlp;
 pub mod model;
 pub mod mtp;
+pub mod ngram;
+pub mod pinned;
 pub mod predeval;
 pub mod predict;
+pub mod qwen4;
 pub mod ram;
 pub mod rlm;
 pub mod router;
 pub mod sample;
+pub mod ssdclock;
+pub mod statefp;
 pub mod telemetry;
 pub mod testkit;
 pub mod topic;
+pub mod tree;
 
 /// One serialization point for every GPU test in this crate.
 ///
@@ -54,6 +58,10 @@ pub mod topic;
 /// outright) once a second module grew tests of its own. The lock lives at crate
 /// level so `gpu.rs` and `model.rs` share ONE, rather than each serializing only
 /// against itself.
+///
+/// Gated on the `cuda` feature, not merely `test`, because every caller is a
+/// `#[cfg(feature = "cuda")]` test: under a plain `cfg(test)` the lock has zero
+/// reachable callers in a default (no-CUDA) build and compiles as dead code.
 #[cfg(all(test, feature = "cuda"))]
 pub(crate) mod gpu_test_lock {
     static GPU_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -68,38 +76,40 @@ pub mod wmma_tune;
 pub mod workload;
 
 pub use attention::{
-    mla_attention, mla_attention_absorb, mla_attention_batched, mla_attention_rows, AttnWeights, KvDtype, KvSpan,
-    LayerKv, RowAttn, RowLayout,
+    mla_attention, mla_attention_absorb, mla_attention_batched, mla_attention_rows, AttnWeights,
+    KvDtype, KvSpan, LayerKv, RowAttn, RowLayout,
 };
-pub use math::{
-    layernorm, rmsnorm, rmsnorm_inplace, rope_interleave, rope_interleave_with, sigmoidf, siluf, silu_mul, softmax,
-    RopeTable,
-};
-pub use mlp::{moe_forward, Mlp, MoeCfg};
-pub use ngram::NgramDrafter;
-pub use tree::{accept_tree, CandidateTree, TreeRows};
-pub use model::{
-    io_rings,
-    accept_run, accept_run_sampled, kv_dtype, lookahead_issued, save_automaton, save_macrostates, KvExport,
-    KvLayerExport, Model, SeqKv, Verified,
-};
+pub use draftdist::DraftDist;
 pub use iotune::{IoTuner, IowqCap};
 pub use lane::{Bias, BubbleTuner, LaneBalancer, LaneTimings, LaneTimingsAccum, Placement};
 pub use learn::{learn_mode, BanditScheduler, KnobArm, LearnMode, QAction, QScheduler, QState};
-pub use telemetry::{open_l3_miss_counter, PlanOptimizer, RuntimeTelemetry};
-pub use wmma_tune::{KernelShape, TileConfig, WmmaTuner};
-pub use workload::{classify_str, TokenClass};
-pub use predeval::{ArmReport, PredictEval, Separation, CONTROL_ARM};
-pub use predict::{phase_boost, Momentum, PredictSource, PrefetchTuner, RouteHistory, TransitionTable};
-pub use rlm::{rlm_enabled, rlm_layers, rlm_margin, rlm_max_depth, RLMController};
-pub use draftdist::DraftDist;
+pub use math::{
+    layernorm, rmsnorm, rmsnorm_inplace, rope_interleave, rope_interleave_with, sigmoidf, silu_mul,
+    siluf, softmax, RopeTable,
+};
+pub use mlp::{moe_forward, Mlp, MoeCfg};
+pub use model::{
+    accept_run, accept_run_sampled, io_rings, kv_dtype, lookahead_issued, save_automaton,
+    save_macrostates, KvExport, KvLayerExport, Model, SeqKv, Verified,
+};
 pub use mtp::{speculative_sample, speculative_sample_at};
+pub use ngram::NgramDrafter;
+pub use predeval::{ArmReport, PredictEval, Separation, CONTROL_ARM};
+pub use predict::{
+    phase_boost, Momentum, PredictSource, PrefetchTuner, RouteHistory, TransitionTable,
+};
+pub use rlm::{rlm_enabled, rlm_layers, rlm_margin, rlm_max_depth, RLMController};
 pub use router::{
-    batch_union, gate_share_below, gate_stats_snapshot, route, union_low_gate_snapshot, union_stats_snapshot, Routed,
+    apply_expert_budget, apply_route_topp, batch_union, expert_budget, gate_share_below,
+    gate_stats_snapshot, route, route_topp, union_low_gate_snapshot, union_stats_snapshot, Routed,
     RouterCfg,
 };
 pub use sample::{argmax, pick_batch_greedy, Sampler};
+pub use telemetry::{open_l3_miss_counter, PlanOptimizer, RuntimeTelemetry};
+pub use tree::{accept_tree, CandidateTree, TreeRows};
 pub use weight::{QtWeight, QuantFmt};
+pub use wmma_tune::{KernelShape, TileConfig, WmmaTuner};
+pub use workload::{classify_str, TokenClass};
 
 /// Re-exported so the binaries can cap glibc malloc arenas at startup (drops the
 /// `MALLOC_ARENA_MAX=2` requirement). See [`peregrine_io::cap_malloc_arenas`].
@@ -141,7 +151,11 @@ pub fn startup_banner() -> String {
         // which is 0 at this point on every host, GPU or not.
         s.push_str(&format!(
             "\nperegrine: gpu={} ({}, {} device(s) visible)",
-            if peregrine_cuda::is_available() { "available" } else { "unavailable" },
+            if peregrine_cuda::is_available() {
+                "available"
+            } else {
+                "unavailable"
+            },
             peregrine_cuda::status(),
             peregrine_cuda::probe_device_count()
         ));
@@ -150,10 +164,36 @@ pub fn startup_banner() -> String {
     {
         s.push_str("\nperegrine: gpu=unavailable (CUDA backend not built — rebuild with `--features cuda`)");
     }
+    // What is plugged in, regardless of what was compiled: presence and
+    // usability are different questions, and the gap between them is exactly
+    // what an operator with a mixed-vendor box needs to see. One line, only
+    // when there is something to say.
+    let present = crate::devices::present_counts();
+    if !present.is_empty() {
+        let parts: Vec<String> = present
+            .iter()
+            .map(|(v, n)| {
+                if v.backend_compiled() {
+                    format!("{}×{n}", v.name())
+                } else {
+                    format!("{}×{n} (no backend — {})", v.name(), v.requirement())
+                }
+            })
+            .collect();
+        s.push_str(&format!("\nperegrine: gpus present: {}", parts.join(", ")));
+    }
     for (bdf, link) in peregrine_io::topo::gpu_pcie_links() {
         // An x16 card negotiated to x4 makes `COLI_PCIE_BUDGET_MB` the wrong
         // knob to reach for, and nothing else in the engine would tell you.
-        s.push_str(&format!("\nperegrine: pcie {bdf} {} x{}", link.speed, link.width));
+        s.push_str(&format!(
+            "\nperegrine: pcie {bdf} {} x{}",
+            link.speed, link.width
+        ));
+    }
+    if let Ok(v) = std::env::var("HSA_OVERRIDE_GFX_VERSION") {
+        if !v.is_empty() {
+            s.push_str(&format!("\nperegrine: hsa_override_gfx={v}"));
+        }
     }
     s
 }
@@ -177,7 +217,10 @@ mod banner_tests {
         // `cpu_kernel_tier` returns one of three known strings; the banner must
         // carry whichever this host reports rather than a hardcoded guess.
         let tier = peregrine_kernels::cpu_kernel_tier();
-        assert!(b.contains(tier), "banner must carry cpu_kernel_tier()'s answer ({tier}): {b}");
+        assert!(
+            b.contains(tier),
+            "banner must carry cpu_kernel_tier()'s answer ({tier}): {b}"
+        );
     }
 
     /// `is_available()` must not be `device_count() > 0`. That form is false

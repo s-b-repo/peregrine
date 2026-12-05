@@ -13,14 +13,24 @@
 /// distribution (both normalized over the vocab), `drafted` = the token drawn
 /// from `q`. `u_accept`/`u_resample` are two uniforms in `[0,1)`. Returns the
 /// emitted token — distributed exactly as `p`.
-pub fn speculative_sample(p: &[f32], q: &[f32], drafted: usize, u_accept: f64, u_resample: f64) -> usize {
+pub fn speculative_sample(
+    p: &[f32],
+    q: &[f32],
+    drafted: usize,
+    u_accept: f64,
+    u_resample: f64,
+) -> usize {
     let qd = q[drafted].max(1e-20) as f64;
     let accept_prob = (p[drafted] as f64 / qd).min(1.0);
     if u_accept < accept_prob {
         return drafted;
     }
     // rejected → sample from the residual (p - q)+, renormalized
-    let mut resid: Vec<f64> = p.iter().zip(q).map(|(&pi, &qi)| (pi - qi).max(0.0) as f64).collect();
+    let mut resid: Vec<f64> = p
+        .iter()
+        .zip(q)
+        .map(|(&pi, &qi)| (pi - qi).max(0.0) as f64)
+        .collect();
     let mut tot: f64 = resid.iter().sum();
     if tot <= 1e-12 {
         // degenerate (q dominates p everywhere) — fall back to sampling p
@@ -109,7 +119,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn u01(&mut self) -> f64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 * (1.0 / 9007199254740992.0)
         }
     }
@@ -151,7 +164,11 @@ mod tests {
         }
         for i in 0..v {
             let freq = hist[i] as f64 / n as f64;
-            assert!((freq - p[i] as f64).abs() < 0.02, "token {i}: freq {freq:.3} vs p {}", p[i]);
+            assert!(
+                (freq - p[i] as f64).abs() < 0.02,
+                "token {i}: freq {freq:.3} vs p {}",
+                p[i]
+            );
         }
     }
 
@@ -182,7 +199,11 @@ mod tests {
             support.truncate(k);
             let qraw: Vec<f32> = (0..k).map(|_| rng.u01() as f32 + 1e-3).collect();
             let qtot: f32 = qraw.iter().sum();
-            let pairs: Vec<(u32, f32)> = support.iter().zip(qraw.iter()).map(|(&i, &x)| (i, x / qtot)).collect();
+            let pairs: Vec<(u32, f32)> = support
+                .iter()
+                .zip(qraw.iter())
+                .map(|(&i, &x)| (i, x / qtot))
+                .collect();
             let sparse = crate::draftdist::DraftDist::sparse(V, pairs);
             let dense = sparse.to_dense();
 
@@ -220,7 +241,10 @@ mod tests {
         }
         for (i, &pi) in p.iter().enumerate() {
             let freq = f64::from(hist[i]) / f64::from(n);
-            assert!((freq - f64::from(pi)).abs() < 0.02, "token {i}: freq {freq:.3} vs p {pi}");
+            assert!(
+                (freq - f64::from(pi)).abs() < 0.02,
+                "token {i}: freq {freq:.3} vs p {pi}"
+            );
         }
     }
 }
@@ -315,7 +339,10 @@ impl MtpPins {
 
     /// A plain snapshot of the counts, indexed by expert id.
     pub fn snapshot(&self) -> Vec<u32> {
-        self.counts.iter().map(|c| c.load(Ordering::Relaxed)).collect()
+        self.counts
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect()
     }
 
     /// Advance the draft-round clock and report whether this round is a refresh
@@ -487,7 +514,12 @@ mod pin_tests {
     #[test]
     fn refresh_fires_once_per_generation() {
         let p = MtpPins::new(0, 1);
-        let fired: u64 = (0..PIN_REFRESH_ROUNDS * 3).filter(|_| p.note_round()).count() as u64;
-        assert_eq!(fired, 3, "one refresh per {PIN_REFRESH_ROUNDS} draft rounds");
+        let fired: u64 = (0..PIN_REFRESH_ROUNDS * 3)
+            .filter(|_| p.note_round())
+            .count() as u64;
+        assert_eq!(
+            fired, 3,
+            "one refresh per {PIN_REFRESH_ROUNDS} draft rounds"
+        );
     }
 }

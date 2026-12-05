@@ -289,7 +289,11 @@ impl PredictEval {
         let best = reports
             .iter()
             .filter(|r| r.name != CONTROL_ARM)
-            .max_by(|a, b| a.recall.partial_cmp(&b.recall).unwrap_or(std::cmp::Ordering::Equal))?;
+            .max_by(|a, b| {
+                a.recall
+                    .partial_cmp(&b.recall)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })?;
         Some(Separation {
             best_real: best.recall,
             control: control.recall,
@@ -379,7 +383,10 @@ mod tests {
         let r = ev.report();
         assert_eq!(r[0].asked, 2);
         assert_eq!(r[0].silent, 1);
-        assert_eq!(r[0].precision_at[0], 1.0, "the one real offer at rank 0 was right");
+        assert_eq!(
+            r[0].precision_at[0], 1.0,
+            "the one real offer at rank 0 was right"
+        );
         assert_eq!(r[0].precision_at[2], 0.0, "rank 2 was never offered");
         // Recall is over both layers: 2 covered of 4 actual.
         assert_eq!(r[0].recall, 0.5);
@@ -392,7 +399,10 @@ mod tests {
         // credit arm "a" with arm "b"'s candidates.
         ev.stash(0, vec![vec![1]]);
         ev.score(0, &[1]);
-        assert!(ev.report().is_empty(), "nothing was validly stashed, so nothing is scored");
+        assert!(
+            ev.report().is_empty(),
+            "nothing was validly stashed, so nothing is scored"
+        );
         // A layer that never routes (dense) leaves its prediction unscored.
         ev.stash(1, vec![vec![1], vec![2]]);
         ev.score(1, &[]);
@@ -419,7 +429,11 @@ mod tests {
         ev.stash(0, vec![vec![1, 1, 1, 1]]);
         ev.score(0, &[1, 2, 3, 4]);
         let r = ev.report();
-        assert!(r[0].recall <= 1.0, "recall must not exceed 1, got {}", r[0].recall);
+        assert!(
+            r[0].recall <= 1.0,
+            "recall must not exceed 1, got {}",
+            r[0].recall
+        );
         assert_eq!(r[0].recall, 0.25, "one of four actual experts covered");
     }
 }
@@ -435,14 +449,33 @@ mod control_tests {
         let a = control_candidates(8, 64, 3, 11);
         let b = control_candidates(8, 64, 3, 11);
         assert_eq!(a, b, "same (layer, token) must give the same control");
-        assert_ne!(a, control_candidates(8, 64, 4, 11), "a different layer must differ");
-        assert_ne!(a, control_candidates(8, 64, 3, 12), "a different token must differ");
-        assert_eq!(a.len(), 8, "the control must offer at the same rate as the real arms");
+        assert_ne!(
+            a,
+            control_candidates(8, 64, 4, 11),
+            "a different layer must differ"
+        );
+        assert_ne!(
+            a,
+            control_candidates(8, 64, 3, 12),
+            "a different token must differ"
+        );
+        assert_eq!(
+            a.len(),
+            8,
+            "the control must offer at the same rate as the real arms"
+        );
         let mut sorted = a.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), a.len(), "duplicate ids would understate the control's own floor");
-        assert!(a.iter().all(|&e| (0..64).contains(&e)), "ids must be in range: {a:?}");
+        assert_eq!(
+            sorted.len(),
+            a.len(),
+            "duplicate ids would understate the control's own floor"
+        );
+        assert!(
+            a.iter().all(|&e| (0..64).contains(&e)),
+            "ids must be in range: {a:?}"
+        );
     }
 
     #[test]
@@ -450,7 +483,10 @@ mod control_tests {
         // Otherwise the loop that samples distinct ids spins to its guard.
         let c = control_candidates(16, 4, 0, 0);
         assert_eq!(c.len(), 4, "width is capped by the expert count: {c:?}");
-        assert!(control_candidates(8, 0, 0, 0).is_empty(), "no experts means no candidates");
+        assert!(
+            control_candidates(8, 0, 0, 0).is_empty(),
+            "no experts means no candidates"
+        );
     }
 
     #[test]
@@ -473,7 +509,11 @@ mod control_tests {
         });
         assert_eq!(sep.control, 0.0);
         assert!(sep.verdict().contains("WARNING"), "{}", sep.verdict());
-        assert!(sep.verdict().contains("should not be quoted"), "{}", sep.verdict());
+        assert!(
+            sep.verdict().contains("should not be quoted"),
+            "{}",
+            sep.verdict()
+        );
     }
 
     #[test]
@@ -489,10 +529,17 @@ mod control_tests {
             control: -1.0,
             best_name: String::new(),
         });
-        assert!((sep.best_real - 1.0).abs() < 1e-9, "the real arm caught everything");
+        assert!(
+            (sep.best_real - 1.0).abs() < 1e-9,
+            "the real arm caught everything"
+        );
         assert_eq!(sep.best_name, "real");
         assert!(sep.ratio() > 2.0);
-        assert!(sep.verdict().contains("separates signal from noise"), "{}", sep.verdict());
+        assert!(
+            sep.verdict().contains("separates signal from noise"),
+            "{}",
+            sep.verdict()
+        );
     }
 
     #[test]
@@ -522,6 +569,9 @@ mod control_tests {
             control: -1.0,
             best_name: String::new(),
         });
-        assert!(sep.control > 0.0, "uniform guessing over 16 experts must catch some of 4");
+        assert!(
+            sep.control > 0.0,
+            "uniform guessing over 16 experts must catch some of 4"
+        );
     }
 }
