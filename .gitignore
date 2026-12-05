@@ -88,3 +88,10 @@ bench-data/**/kvstore/
 /auto-improve-loop.pid
 /scripts/loop-watchdog.sh
 qwen-cache/
+
+# Side-branch build junk that must not land on main: a compiled probe binary,
+# a scratch reproducer, download control files, and per-run bench result dumps.
+/a.out
+/tmp/
+*.aria2
+/model-bench/results/*.json
