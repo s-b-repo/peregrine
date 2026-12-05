@@ -34,6 +34,8 @@ The full docs wiki lives in [**docs/**](docs/README.md):
   Nina expert-module stores) · [layout tools](docs/layout-tools.md) ·
   [configuration (all env knobs)](docs/configuration.md) ·
   [model format & artifacts](docs/model-format.md) ·
+  [Step 5 Preview (StepFun)](docs/step5-preview.md) ·
+  [Qwen4 expert streaming](docs/airllm-qwen4-streaming.md) ·
   [benchmarks](docs/benchmarks.md)
 - **How it works** — [architecture](docs/architecture.md) ·
   [the 3-lane scheduler](docs/concurrent-scheduler.md) ·

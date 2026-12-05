@@ -981,8 +981,14 @@ mod tests {
 
         // Every surviving expert is present under its *new* id, and no gaps.
         let st = SafeTensors::open(&out)?;
-        for l in cfg.first_dense as usize..n_layers {
-            for e in 0..kept.min(plan.keep[l].len()) {
+        for (l, keep) in plan
+            .keep
+            .iter()
+            .enumerate()
+            .skip(cfg.first_dense as usize)
+            .take(n_layers - cfg.first_dense as usize)
+        {
+            for e in 0..kept.min(keep.len()) {
                 let n = format!("model.layers.{l}.mlp.experts.{e}.gate_proj.weight");
                 assert!(st.tensors().iter().any(|t| t.name == n), "missing {n}");
             }

@@ -387,11 +387,11 @@ impl Sampler {
         }
         let u = self.rndu() * z;
         let mut cum = 0f64;
-        for i in 0..v {
+        for (i, &p) in self.p.iter().enumerate().take(v) {
             if i as i32 == ban {
                 continue;
             }
-            cum += self.p[i] as f64;
+            cum += p as f64;
             // `cum > u` (not `>=`) so a draw of exactly 0.0 cannot select a
             // token the nucleus truncation zeroed out.
             if cum > u {

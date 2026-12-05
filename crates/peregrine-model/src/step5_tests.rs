@@ -44,7 +44,7 @@ fn step5_signature_sigmoid_router() -> Result<(), Error> {
     );
     // Zeroed weights when every sigmoid underflows is impossible here; the sum
     // guard keeps the router total.
-    let dead = route_sigmoid(&x, &vec![-1e6; w.len()], &vec![0.0; 4], &cfg)?;
+    let dead = route_sigmoid(&x, &[-1e6; 8], &[0.0; 4], &cfg)?;
     let dead_sum: f64 = dead.w.iter().map(|&v| v as f64).sum();
     assert!(
         dead_sum.is_finite() && dead_sum >= 0.0,
@@ -57,7 +57,6 @@ fn step5_signature_sigmoid_router() -> Result<(), Error> {
 fn step5_plans_are_batch_union_ordered() -> Result<(), Error> {
     let cfg = tiny_cfg()?;
     let s_n = 3usize;
-    let d = cfg.hidden as usize;
     let e_n = cfg.n_experts as usize;
     // Positions 0,1 → expert 1; 2 → expert 0. `idx` is position-major with an
     // effective-k of 1 per row (the second slot of each row is never read).
@@ -76,7 +75,7 @@ fn step5_plans_are_batch_union_ordered() -> Result<(), Error> {
     assert_eq!(plans[1].rows, vec![2]);
     // One row per (position, expert), weights in route order.
     assert_eq!(plans[0].weights.len(), plans[0].rows.len());
-    assert_eq!(x.len() / d, s_n, "the router splits rows by hidden width");
+    assert_eq!(plans.len(), 2, "one plan per routed expert");
     Ok(())
 }
 
@@ -113,7 +112,7 @@ fn step5_indexer_admits_current_region_and_topk_regions() -> Result<(), Error> {
         query_norm: vec![0.0; hd],
     };
     let query_row: Vec<f32> = (0..d).map(|i| i as f32 * 0.01).collect();
-    let groups = ix.select(&query_row, &keys, 8, rows, &s5, cfg.eps)?;
+    let groups = ix.select(&query_row, &keys, rows, &s5, cfg.eps)?;
     assert_eq!(groups.len(), s5.csa_groups as usize);
     for g in groups {
         assert!(

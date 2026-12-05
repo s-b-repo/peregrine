@@ -452,7 +452,7 @@ impl Qwen4Lcg {
 
 /// Bit-identity hashing lives in [`crate::testkit::hash_f32_bits`] (shared by
 /// every family's oracle tests); the behavior pins below still apply to it.
-
+///
 /// Bit-identity between two outputs, checked both exactly (`to_bits`, the
 /// arbiter) and through [`hash_f32_bits`] (the compact form). A hash-only
 /// check could in principle collide; a bits-only check is verbose on large

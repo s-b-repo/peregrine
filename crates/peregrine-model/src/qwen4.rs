@@ -1037,7 +1037,7 @@ pub(crate) fn moe_forward_qwen4(
         || s_n == 0
         || x.len() != s_n.saturating_mul(d)
         || router_w.is_empty()
-        || router_w.len() % d != 0
+        || !router_w.len().is_multiple_of(d)
     {
         return Err(invalid("invalid Qwen4 MoE batch geometry"));
     }

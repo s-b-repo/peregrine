@@ -1114,11 +1114,13 @@ async fn chat_completions(
                     stream,
                     &tool_defs,
                     &replay_tok,
-                    replay_sptc,
                     &out_ids,
                     &frame,
-                    reason,
-                    attr,
+                    ReplayOpts {
+                        sptc: replay_sptc,
+                        reason,
+                        attribution: attr,
+                    },
                 )
             })
             .await
@@ -1364,7 +1366,7 @@ async fn chat_completions(
             body["peregrine"] = a.render("engine", sink.as_deref());
         }
         drop(ticket);
-        return Ok(Json(body).into_response());
+        Ok(Json(body).into_response())
     }
 }
 
@@ -1491,16 +1493,28 @@ struct ReplayFrame {
 /// as one ready-made stream with no engine behind it. Hosted tools resolve their
 /// results on this path too, exactly as the live streaming task does — a replay
 /// must not drift in shape from a fresh stream.
+/// What a memo replay needs beyond the stored token ids and the wire identity:
+/// the hosted-tool executor (when tools are hosted), the finish reason the
+/// original request would have reported, and the attribution block to attach.
+struct ReplayOpts {
+    sptc: Option<Arc<sptc::ShadowRepl>>,
+    reason: FinishReason,
+    attribution: Option<serde_json::Value>,
+}
+
 fn memo_response(
     stream: bool,
     tool_defs: &[tools::ToolDef],
     tokenizer: &TokenBackend,
-    sptc: Option<Arc<sptc::ShadowRepl>>,
     out_ids: &[u32],
     frame: &ReplayFrame,
-    reason: FinishReason,
-    attribution: Option<serde_json::Value>,
+    opts: ReplayOpts,
 ) -> Result<Response, ApiError> {
+    let ReplayOpts {
+        sptc,
+        reason,
+        attribution,
+    } = opts;
     let (completion_id, model_id) = (frame.completion_id.as_str(), frame.model_id.as_str());
     let created = frame.created;
     if !stream {
@@ -2657,10 +2671,6 @@ mod tests {
             name: "read".into(),
             arguments: json!({"p": 1}),
         }];
-        let calls = vec![tools::ParsedCall {
-            name: "read".into(),
-            arguments: json!({"p": 1}),
-        }];
         // No hosted tools configured → `sptc` is None; the wire shape is the
         // plain OpenAI one and `json_completion` must not touch it.
         let v = json_completion("", &calls, None, &frame, 1, FinishReason::Length);
@@ -2772,11 +2782,13 @@ mod tests {
             true,
             &[],
             &tok,
-            Some(Arc::clone(&shadow)),
             &ids,
             &frame,
-            FinishReason::Stop,
-            None,
+            ReplayOpts {
+                sptc: Some(Arc::clone(&shadow)),
+                reason: FinishReason::Stop,
+                attribution: None,
+            },
         )
         .map_err(|e| Error::Format(format!("{}: {}", e.kind, e.message)))?;
         assert_eq!(resp.status(), StatusCode::OK, "the replay built a response");

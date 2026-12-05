@@ -2,15 +2,15 @@
 
 # Testing & quality gates
 
-**604 tests passing (18 ignored), 0 warnings, clippy clean** (debug + release), plus a
-strict bad-patterns audit. This page is what to run, what each gate enforces,
-and the correctness philosophy behind the test suite.
+**1060 tests passing (18 ignored), 0 clippy warnings, 0 audit hits** (debug
++ release), plus a strict bad-patterns audit. This page is what to run, what
+each gate enforces, and the correctness philosophy behind the test suite.
 
 ## The gates
 
 ```bash
-cargo test --workspace                     # 765 tests, CPU-only, no GPU needed
-cargo clippy --workspace --all-targets     # 7 warnings (the documented baseline)
+cargo test --workspace                     # 1060 tests, CPU-only, no GPU needed
+cargo clippy --workspace --all-targets     # 0 warnings (the documented baseline was 3)
 scripts/audit-bad-patterns.sh --strict     # panic / UB / suppression / Cargo gate (CI)
 scripts/audit-reachability.py --list       # [R] shipped-but-unreachable pass
 scripts/test-aarch64.sh                    # CPU kernels as real ARM code under qemu

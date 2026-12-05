@@ -711,8 +711,9 @@ mod tests {
             true
         }
 
-        // SAFETY: both callbacks only inspect the size and update atomic counters.
-        if !unsafe { super::set_pin_hook(pin, unpin) } {
+        // The `unsafe fn` callbacks above only inspect the size and update
+        // atomic counters; the hook install itself is safe.
+        if !super::set_pin_hook(pin, unpin) {
             eprintln!("skipping: a pin hook was already installed in this process");
             return;
         }

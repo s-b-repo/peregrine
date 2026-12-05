@@ -417,10 +417,12 @@ mod tests {
                 }));
             }
             for h in handles {
-                let got = h
-                    .join()
-                    .map_err(|e| peregrine_core::Error::Format(format!("worker failed: {e:?}")))??
-                    .map_err(|e| peregrine_core::Error::Format(format!("worker failed: {e}")))?;
+                // A panicked worker is reported as an error, not propagated:
+                // this crate forbids panics, including in tests.
+                let joined = h.join().map_err(|e| {
+                    peregrine_core::Error::Format(format!("encode worker panicked: {e:?}"))
+                })?;
+                let got = joined?;
                 assert_eq!(got, reference, "concurrent encode diverged");
             }
             Ok::<_, peregrine_core::Error>(())

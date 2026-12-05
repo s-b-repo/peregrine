@@ -65,6 +65,25 @@ sidecar rather than a perfect fit. **The control then caught a false positive in
 the tool hosting it** — against a single shuffled draw the demo container read
 "load-bearing" at 6.87 %, and against the best of four it reads 2.56 % against a
 4.63 % spread, which is a negative. The real-checkpoint sweep is still owed.*
+*2026-12-05 wave — **Step 5 Preview (StepFun) support landed**, closing the
+"add support for running step 5 previews" ask: `Arch::Step5` + a `Step5Cfg`
+parser (3:1 sliding-window / Sparse-GQA schedule, region-merge indexer
+geometry, sigmoid router with a selection-only correction bias, dense-layer
+partition), the router and indexer themselves in `peregrine-model/src/step5.rs`,
+and the single-stream forward with bit-identical chunked-prefill vs stepwise
+decode plus resident/streamed parity. Batched serving, MTP and the GPU lane are
+refused loudly on this architecture. See [step5-preview.md](step5-preview.md).
+
+*2026-12-05 wave — **PR #13 landed.** The `airllm-qwen4-expert-streaming` branch
+was stacked on the never-merged `qwen-mmap-and-1tk-s`, which is why it sat open
+and unmergeable; it is now rebased through a three-way merge onto `main`
+(preserving main's multi-drive SSD layer streaming / TensorReader loader, the
+Nina + Omni serving modes, attribution and the envelope, alongside the Qwen4
+architecture, the demand-expert streaming mode, the sPTC hosted-tool executor
+and the sharded tokenizer pool). The merge had introduced 7 panic-vector,
+21 error-swallowing and 1 lint-suppression hits against the workspace audit;
+all were fixed rather than suppressed, so the gate is back to P=0/B=0/U=0/C=0.*
+
 
 *2026-08-21, second round (+5 open across §1, §4, §7, §13): the write-up drew
 technical review from four more agents and the useful part was corrective rather

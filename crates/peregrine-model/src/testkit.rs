@@ -1221,7 +1221,7 @@ pub fn build_tiny_step5_model(dir: &Path, seed: u64) -> Result<(), Error> {
             hd,
             &mut r,
         );
-        if sparse[i] {
+        if sparse.get(i).copied().unwrap_or(false) {
             let ihd = s5.csa_head_dim as usize;
             wf(
                 &mut blobs,
@@ -1255,7 +1255,7 @@ pub fn build_tiny_step5_model(dir: &Path, seed: u64) -> Result<(), Error> {
         let e_n = cfg.n_experts as usize;
         let mi = cfg.moe_inter as usize;
         let si = (cfg.moe_inter * cfg.n_shared) as usize;
-        if !sparse[i] && i < cfg.first_dense as usize {
+        if !sparse.get(i).copied().unwrap_or(false) && i < cfg.first_dense as usize {
             w4(
                 &mut blobs,
                 &format!("{pre}.mlp.gate_proj.weight"),
@@ -1345,7 +1345,7 @@ pub(crate) fn build_tiny_qwen4_model(dir: &Path, seed: u64) -> Result<(), Error>
     let rnd = |n: usize, r: &mut Lcg| (0..n).map(|_| r.f()).collect::<Vec<f32>>();
     let d = cfg.hidden as usize;
     let hc = q.hc_count as usize;
-    let hcv = (d * q.hc_count as usize) as usize;
+    let hcv = d * q.hc_count as usize;
     let (nh, nkv, hd) = (
         cfg.n_heads as usize,
         cfg.n_kv_heads as usize,
@@ -1363,14 +1363,16 @@ pub(crate) fn build_tiny_qwen4_model(dir: &Path, seed: u64) -> Result<(), Error>
         (cfg.moe_inter * cfg.n_shared) as usize,
     );
     let vocab = cfg.vocab as usize;
-    let ngram_heads = (q.ple_layer_ids.len() > 0)
-        .then(|| ((q.ngram_size - 1) * q.heads_per_ngram) as usize)
-        .unwrap_or(0);
-    let ple_w = if ngram_heads > 0 {
-        q.ple_embed_dim as usize / ngram_heads
-    } else {
+    let ngram_heads = if q.ple_layer_ids.is_empty() {
         0
+    } else {
+        ((q.ngram_size - 1) * q.heads_per_ngram) as usize
     };
+    // `checked_div` on a zero head count yields 0, which is exactly the
+    // "no PLE layer" width — no branch needed.
+    let ple_w = (q.ple_embed_dim as usize)
+        .checked_div(ngram_heads)
+        .unwrap_or(0);
 
     let mut blobs = Vec::new();
     let w4 = |blobs: &mut Vec<Blob>, name: &str, o: usize, i: usize, r: &mut Lcg| {

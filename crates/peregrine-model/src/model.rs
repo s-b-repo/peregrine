@@ -2370,7 +2370,7 @@ fn peek_persisted_heat(dir: &std::path::Path, cfg: &Cfg) -> Vec<u32> {
     // trailing MTP row rides along unread rather than shifting anyone.
     let rows = snap.len() / (cfg.n_experts as usize).max(1);
     if cfg.n_experts == 0
-        || snap.len() % (cfg.n_experts as usize) != 0
+        || !snap.len().is_multiple_of(cfg.n_experts as usize)
         || (rows != cfg.n_layers as usize && rows != cfg.n_layers as usize + 1)
     {
         return Vec::new();
@@ -7702,13 +7702,15 @@ impl Model {
                     };
                     crate::step5::moe_forward_step5(
                         &ffn_in,
-                        &l.router,
-                        &l.router_bias,
-                        &l.experts,
-                        l.shared.as_ref(),
                         cfg,
                         s_n,
-                        demand.as_ref().map(|(st, l)| (st, *l)),
+                        crate::step5::Step5MoeCtx {
+                            router_w: &l.router,
+                            router_bias: &l.router_bias,
+                            experts: &l.experts,
+                            shared: l.shared.as_ref(),
+                            demand: demand.as_ref().map(|(st, l)| (st, *l)),
+                        },
                     )
                     .map_err(|e| Error::Format(format!("step5: layer {li} MoE failed: {e}")))?
                 };
@@ -10726,8 +10728,8 @@ mod tests {
         let header_len = u64::from_le_bytes(
             bytes[..8]
                 .try_into()
-                .map_err(|e| Error::Format(format!("{e}"))),
-        )? as usize;
+                .map_err(|e| Error::Format(format!("mmap test fixture header: {e}")))?,
+        ) as usize;
         let mut header: serde_json::Value = serde_json::from_slice(&bytes[8..8 + header_len])?;
         let entries = header.as_object_mut().ok_or_else(invalid)?;
         let mut names: Vec<String> = entries.keys().cloned().collect();

@@ -284,7 +284,10 @@ impl CsaIndexer {
         let q_heads = s5.csa_query_heads as usize;
         let hd = s5.csa_head_dim as usize;
         let top_regions = s5.csa_topk_regions as usize;
-        if hidden.len() != self.hidden || keys.len() % hd != 0 || keys.len() / hd != kv_rows {
+        if hidden.len() != self.hidden
+            || !keys.len().is_multiple_of(hd)
+            || keys.len() / hd != kv_rows
+        {
             return Err(invalid("invalid CSA indexer cache geometry"));
         }
         finite(hidden)?;
@@ -382,19 +385,35 @@ impl Layer {
 /// scatter in plan order, then add the shared expert. Plan order and scatter
 /// order are the resident shape's, so the demand (one-expert-at-a-time) and
 /// resident forms accumulate bit-identically.
+/// The information the Step 5 MoE forward needs beyond its input rows: the
+/// resident expert set (empty in demand mode), the always-on shared expert, and
+/// — in demand mode — where to read one routed expert at a time.
+pub(crate) struct Step5MoeCtx<'a> {
+    pub router_w: &'a [f32],
+    pub router_bias: &'a [f32],
+    pub experts: &'a [crate::mlp::Mlp],
+    pub shared: Option<&'a crate::mlp::Mlp>,
+    /// `Some((reader, layer))` reads each routed expert on demand and holds one
+    /// at a time; `None` computes them from `experts`.
+    pub demand: Option<(&'a peregrine_core::safetensors::TensorReader<'a>, usize)>,
+}
+
 pub(crate) fn moe_forward_step5(
     x: &[f32],
-    router_w: &[f32],
-    router_bias: &[f32],
-    experts: &[crate::mlp::Mlp],
-    shared: Option<&crate::mlp::Mlp>,
     cfg: &Cfg,
     s_n: usize,
-    demand: Option<(&peregrine_core::safetensors::TensorReader<'_>, usize)>,
+    ctx: Step5MoeCtx<'_>,
 ) -> Result<Vec<f32>, Error> {
+    let Step5MoeCtx {
+        router_w,
+        router_bias,
+        experts,
+        shared,
+        demand,
+    } = ctx;
     let d = cfg.hidden as usize;
     let e_n = cfg.n_experts as usize;
-    if d == 0 || s_n == 0 || x.len() != s_n * d || router_w.len() != e_n * d {
+    if d == 0 || s_n == 0 || x.len() != s_n * d || !router_w.len().is_multiple_of(d) {
         return Err(invalid("invalid step5 MoE geometry"));
     }
     if demand.is_none() && experts.len() != e_n {
@@ -503,7 +522,7 @@ pub(crate) fn step5_attention(a: Step5Attn<'_>, cfg: &Cfg, eps: f32) -> Result<V
     let group = nh / nkv;
     let kdim = nkv * hd;
     let d = cfg.hidden as usize;
-    if d == 0 || s_n == 0 || x.len() != s_n * d || nh % nkv != 0 {
+    if d == 0 || s_n == 0 || x.len() != s_n * d || !nh.is_multiple_of(nkv) {
         return Err(invalid("invalid step5 attention geometry"));
     }
     finite(x)?;

@@ -1090,7 +1090,7 @@ impl Cfg {
             swa_theta: number("rope_theta", 10_000.0)? as f32,
             csa_theta: number("sparse_rope_theta", 1_000_000.0)? as f32,
             // The checkpoint's 64, clamped to the head width for tiny shapes.
-            csa_rotary_dim: integer("sparse_rope_head_dim", head_dim.min(64).max(2), 2, 1 << 16)?,
+            csa_rotary_dim: integer("sparse_rope_head_dim", head_dim.clamp(2, 64), 2, 1 << 16)?,
             attn_output_gate: boolean("attn_output_gate", true)?,
             qk_norm: boolean("qk_norm", true)?,
             fp32_router: boolean("need_fp32_gate", true)?,
