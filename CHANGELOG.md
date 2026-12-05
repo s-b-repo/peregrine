@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented in this file by [Release Please].
 
+## [0.1.6](https://github.com/s-b-repo/peregrine/compare/v0.1.5...v0.1.6) (2026-12-05)
+
+
+### Features
+
+* **model:** land AirLLM-style Qwen4 routed-expert streaming on main ([#13](https://github.com/s-b-repo/peregrine/issues/13)) ([fc71c43](https://github.com/s-b-repo/peregrine/commit/fc71c43d21077af6a7b0ed90f5d9a37b38e1a88b))
+
 ## [0.1.5](https://github.com/s-b-repo/peregrine/compare/v0.1.4...v0.1.5) (2026-11-29)
 
 
