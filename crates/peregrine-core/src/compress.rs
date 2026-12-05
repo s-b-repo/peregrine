@@ -54,7 +54,9 @@ pub fn encode(raw: &[u8], scheme: Compression, level: i32) -> Result<Vec<u8>, cr
             // Outside 1..=22 zstd returns an opaque codec error; name the real
             // problem instead.
             if !(1..=22).contains(&level) {
-                return Err(Error::Format(format!("zstd level {level} is outside the valid range 1..=22")));
+                return Err(Error::Format(format!(
+                    "zstd level {level} is outside the valid range 1..=22"
+                )));
             }
             zstd::stream::encode_all(raw, level).ctx(|| "zstd encode".to_string())
         }
@@ -64,7 +66,11 @@ pub fn encode(raw: &[u8], scheme: Compression, level: i32) -> Result<Vec<u8>, cr
 /// Decompress `payload` into a fresh `Vec<u8>` of at most `orig_len` bytes.
 /// `orig_len` is the pre-compression size stored in the header — used to
 /// preallocate and to detect truncation.
-pub fn decode(payload: &[u8], scheme: Compression, orig_len: usize) -> Result<Vec<u8>, crate::Error> {
+pub fn decode(
+    payload: &[u8],
+    scheme: Compression,
+    orig_len: usize,
+) -> Result<Vec<u8>, crate::Error> {
     use crate::{Context, Error};
     match scheme {
         Compression::None => {
@@ -85,7 +91,9 @@ pub fn decode(payload: &[u8], scheme: Compression, orig_len: usize) -> Result<Ve
             use std::io::Read;
             let mut out = Vec::with_capacity(orig_len.min(1 << 30));
             let dec = zstd::stream::Decoder::new(payload).ctx(|| "zstd decoder".to_string())?;
-            dec.take(orig_len as u64 + 1).read_to_end(&mut out).ctx(|| "zstd decode".to_string())?;
+            dec.take(orig_len as u64 + 1)
+                .read_to_end(&mut out)
+                .ctx(|| "zstd decode".to_string())?;
             if out.len() != orig_len {
                 return Err(Error::Format(format!(
                     "zstd decompressed length mismatch: header says {orig_len}, got {}",
@@ -108,12 +116,19 @@ mod tests {
         // materializing the whole expansion and only then noticing the mismatch.
         let huge = vec![0u8; 8 << 20]; // 8 MiB of zeros compresses to a few hundred bytes
         let frame = encode(&huge, Compression::Zstd, 3)?;
-        assert!(frame.len() < 4096, "the bomb frame is small: {} bytes", frame.len());
+        assert!(
+            frame.len() < 4096,
+            "the bomb frame is small: {} bytes",
+            frame.len()
+        );
         // Claiming a small original size must fail without expanding 8 MiB.
         let err = decode(&frame, Compression::Zstd, 1024);
         assert!(err.is_err(), "an over-expanding frame must be rejected");
         // The honest size still round-trips.
-        assert_eq!(decode(&frame, Compression::Zstd, huge.len())?.len(), huge.len());
+        assert_eq!(
+            decode(&frame, Compression::Zstd, huge.len())?.len(),
+            huge.len()
+        );
         Ok(())
     }
 
@@ -176,8 +191,9 @@ mod tests {
             s = s.wrapping_mul(1664525).wrapping_add(1013904223);
             (s >> 8) as f32 / (1 << 24) as f32
         };
-        let w: Vec<f32> =
-            (0..O * I).map(|_| (next() + next() + next() + next() - 2.0) * 0.02).collect();
+        let w: Vec<f32> = (0..O * I)
+            .map(|_| (next() + next() + next() + next() - 2.0) * 0.02)
+            .collect();
         let (packed, _scales) = crate::pack::quant_i4(&w, O, I);
 
         let enc = encode(&packed, Compression::Zstd, 3)?;

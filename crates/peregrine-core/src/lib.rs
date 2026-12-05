@@ -22,12 +22,12 @@ pub mod sha256;
 
 pub use compress::{decode, encode, Compression};
 pub use config::{Arch, Cfg};
+pub use dtype::{bf16_to_f32, f16_to_f32, f32_to_f16, Dtype};
 pub use durable::{commit_atomic, temp_sibling, write_atomic};
 /// Re-export of the shared advisory-failure reporter (`COLI_DEBUG=1` surfaces
 /// best-effort failures on stderr) so downstream crates that only depend on
 /// `peregrine-core` reach it through one canonical path.
 pub use peregrine_io::note_advisory_err;
-pub use dtype::{bf16_to_f32, f16_to_f32, f32_to_f16, Dtype};
 pub use qt::{detect_group_size, QtFmt, QtInfo};
 pub use safetensors::{SafeTensors, TensorInfo};
 
@@ -61,6 +61,9 @@ pub trait Context<T> {
 
 impl<T, E: Into<Error>> Context<T> for Result<T, E> {
     fn ctx(self, f: impl FnOnce() -> String) -> Result<T, Error> {
-        self.map_err(|e| Error::Context { msg: f(), source: Box::new(e.into()) })
+        self.map_err(|e| Error::Context {
+            msg: f(),
+            source: Box::new(e.into()),
+        })
     }
 }

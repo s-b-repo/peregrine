@@ -45,7 +45,11 @@ impl Rng {
         z ^ (z >> 31)
     }
     fn below(&mut self, n: usize) -> usize {
-        if n == 0 { 0 } else { (self.next_u64() % n as u64) as usize }
+        if n == 0 {
+            0
+        } else {
+            (self.next_u64() % n as u64) as usize
+        }
     }
 }
 
@@ -67,8 +71,9 @@ fn synthetic_trace(
     for _ in 0..positions {
         let active = rng.below(clusters);
         // member ids of the active cluster: active, active+clusters, ...
-        let members: Vec<i32> =
-            (0..per_cluster).map(|j| (active + j * clusters) as i32).collect();
+        let members: Vec<i32> = (0..per_cluster)
+            .map(|j| (active + j * clusters) as i32)
+            .collect();
         let mut picked: Vec<i32> = Vec::with_capacity(k);
         while picked.len() < k.min(per_cluster) {
             let cand = members[rng.below(members.len())];
@@ -165,12 +170,20 @@ fn mean_run_breaks(trace: &[Vec<Vec<i32>>], layer: usize, layout: &HashMap<i32, 
         total_runs += runs;
         counted += 1;
     }
-    if counted == 0 { 0.0 } else { total_runs as f64 / counted as f64 }
+    if counted == 0 {
+        0.0
+    } else {
+        total_runs as f64 / counted as f64
+    }
 }
 
 fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().collect();
-    let trace_path = args.iter().skip(1).find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let trace_path = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .map(PathBuf::from);
 
     let (trace, n, source) = match &trace_path {
         Some(p) => {
@@ -180,11 +193,17 @@ fn run() -> Result<(), Error> {
         }
         None => {
             let (t, n) = synthetic_trace(8, 16, 4000, 6);
-            (t, n, "synthetic: 8 interleaved clusters x 16 experts, 4000 positions, k=6".to_string())
+            (
+                t,
+                n,
+                "synthetic: 8 interleaved clusters x 16 experts, 4000 positions, k=6".to_string(),
+            )
         }
     };
     if n == 0 {
-        return Err(Error::Format("trace routes no experts; nothing to lay out".into()));
+        return Err(Error::Format(
+            "trace routes no experts; nothing to lay out".into(),
+        ));
     }
     let layer = 0usize;
 
@@ -203,9 +222,17 @@ fn run() -> Result<(), Error> {
     let mut rows: Vec<(String, f64, bool)> = Vec::new();
     let id_layout = disk_index(&identity, n);
     let identity_runs = mean_run_breaks(&trace, layer, &id_layout);
-    rows.push(("identity (id order)".into(), identity_runs, is_bijection(&id_layout, n)));
+    rows.push((
+        "identity (id order)".into(),
+        identity_runs,
+        is_bijection(&id_layout, n),
+    ));
     let sh_layout = disk_index(&shuffled, n);
-    rows.push(("shuffled (null)".into(), mean_run_breaks(&trace, layer, &sh_layout), is_bijection(&sh_layout, n)));
+    rows.push((
+        "shuffled (null)".into(),
+        mean_run_breaks(&trace, layer, &sh_layout),
+        is_bijection(&sh_layout, n),
+    ));
 
     let mut best: Option<(String, f64)> = None;
     for method in ["greedy", "louvain", "spectral", "hilbert"] {
@@ -220,17 +247,28 @@ fn run() -> Result<(), Error> {
         }
     }
 
-    println!("{:<28} {:>14} {:>10}", "layout", "mean runs/read", "bijective");
+    println!(
+        "{:<28} {:>14} {:>10}",
+        "layout", "mean runs/read", "bijective"
+    );
     println!("{}", "-".repeat(54));
     for (name, runs, bij) in &rows {
-        println!("{:<28} {:>14.3} {:>10}", name, runs, if *bij { "yes" } else { "NO" });
+        println!(
+            "{:<28} {:>14.3} {:>10}",
+            name,
+            runs,
+            if *bij { "yes" } else { "NO" }
+        );
     }
 
     // Verdict.
     if rows.iter().any(|(_, _, bij)| !bij) {
-        return Err(Error::Format("a layout was not bijective — idea #5's correctness half failed".into()));
+        return Err(Error::Format(
+            "a layout was not bijective — idea #5's correctness half failed".into(),
+        ));
     }
-    let (best_method, best_runs) = best.ok_or_else(|| Error::Format("no co-activation layout produced".into()))?;
+    let (best_method, best_runs) =
+        best.ok_or_else(|| Error::Format("no co-activation layout produced".into()))?;
     let reduction = if identity_runs > 0.0 {
         100.0 * (identity_runs - best_runs) / identity_runs
     } else {

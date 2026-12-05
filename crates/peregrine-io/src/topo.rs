@@ -10,7 +10,9 @@ use std::path::Path;
 
 /// Number of logical CPUs the OS reports. Falls back to `1` when unknown.
 pub fn logical_cpus() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
 }
 
 /// One NUMA node's CPUs. `id` matches the kernel's node number.
@@ -34,7 +36,10 @@ pub fn numa_nodes() -> Vec<NumaNode> {
             // documented single-node fallback.
             Err(e) => {
                 crate::note_advisory_err("NUMA sysfs enumeration (single-node fallback)", &e);
-                return vec![NumaNode { id: 0, cpus: (0..logical_cpus() as u32).collect() }];
+                return vec![NumaNode {
+                    id: 0,
+                    cpus: (0..logical_cpus() as u32).collect(),
+                }];
             }
             Ok(entries) => entries,
         };
@@ -43,10 +48,16 @@ pub fn numa_nodes() -> Vec<NumaNode> {
             for e in entries.flatten() {
                 let name = e.file_name();
                 let Some(name) = name.to_str() else { continue };
-                let Some(rest) = name.strip_prefix("node") else { continue };
-                let Ok(id) = rest.parse::<u32>() else { continue };
+                let Some(rest) = name.strip_prefix("node") else {
+                    continue;
+                };
+                let Ok(id) = rest.parse::<u32>() else {
+                    continue;
+                };
                 let list_path = e.path().join("cpulist");
-                let Ok(text) = crate::read_proc_string(&list_path) else { continue };
+                let Ok(text) = crate::read_proc_string(&list_path) else {
+                    continue;
+                };
                 let cpus = parse_cpu_list(text.trim());
                 if !cpus.is_empty() {
                     nodes.push(NumaNode { id, cpus });
@@ -113,7 +124,10 @@ pub fn pcie_link_by_bdf(bdf: &str) -> Option<PcieLink> {
     let speed = read_sysfs_opt(&base.join("current_link_speed"))?;
     let width = read_sysfs_opt(&base.join("current_link_width"))?;
     let width: u32 = width.trim().parse().ok()?;
-    Some(PcieLink { speed: speed.trim().to_string(), width })
+    Some(PcieLink {
+        speed: speed.trim().to_string(),
+        width,
+    })
 }
 
 /// PCIe topology comes from sysfs, which does not exist off Linux. The
@@ -148,7 +162,9 @@ pub fn gpu_pcie_links() -> Vec<(String, PcieLink)> {
     let mut bdfs: Vec<String> = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
-        let Some(class) = read_sysfs_opt(&path.join("class")) else { continue };
+        let Some(class) = read_sysfs_opt(&path.join("class")) else {
+            continue;
+        };
         // "0x030000\n" — base class is the first byte after the 0x.
         if !class.trim().starts_with("0x03") {
             continue;
@@ -197,7 +213,10 @@ fn read_sysfs_opt(path: &Path) -> Option<String> {
 pub fn snapshot() -> &'static Topology {
     use std::sync::OnceLock;
     static SNAP: OnceLock<Topology> = OnceLock::new();
-    SNAP.get_or_init(|| Topology { logical_cpus: logical_cpus(), numa: numa_nodes() })
+    SNAP.get_or_init(|| Topology {
+        logical_cpus: logical_cpus(),
+        numa: numa_nodes(),
+    })
 }
 
 /// A single snapshot of what we discovered about this box. GPU count is

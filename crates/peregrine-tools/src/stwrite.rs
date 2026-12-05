@@ -53,10 +53,16 @@ pub fn header_bytes(meta: &[(String, String)], pieces: &[PieceMeta]) -> Result<V
         for (k, v) in &p.extra {
             entry.insert(k.clone(), v.clone());
         }
-        if header.insert(p.name.clone(), serde_json::Value::Object(entry)).is_some() {
+        if header
+            .insert(p.name.clone(), serde_json::Value::Object(entry))
+            .is_some()
+        {
             // `SafeTensors::open` rejects duplicate names across shards; within
             // one file the later entry would silently shadow the earlier one.
-            return Err(Error::Format(format!("'{}': tensor listed twice in one output file", p.name)));
+            return Err(Error::Format(format!(
+                "'{}': tensor listed twice in one output file",
+                p.name
+            )));
         }
         cursor = end;
     }
@@ -102,9 +108,12 @@ pub fn write_streaming(
     let tmp = path.with_extension("safetensors.part");
     {
         let f = std::fs::File::create(&tmp).ctx(|| format!("create {}", tmp.display()))?;
-        let mut w =
-            CountingWriter { inner: std::io::BufWriter::with_capacity(1 << 20, f), n: 0 };
-        w.write_all(&(hdr.len() as u64).to_le_bytes()).ctx(|| "write header length".to_string())?;
+        let mut w = CountingWriter {
+            inner: std::io::BufWriter::with_capacity(1 << 20, f),
+            n: 0,
+        };
+        w.write_all(&(hdr.len() as u64).to_le_bytes())
+            .ctx(|| "write header length".to_string())?;
         w.write_all(&hdr).ctx(|| "write header".to_string())?;
         let mut expected = 8 + hdr.len() as u64;
         for (i, p) in pieces.iter().enumerate() {
@@ -120,7 +129,10 @@ pub fn write_streaming(
                 )));
             }
         }
-        let f = w.inner.into_inner().map_err(|e| Error::Format(format!("flush {}: {e}", tmp.display())))?;
+        let f = w
+            .inner
+            .into_inner()
+            .map_err(|e| Error::Format(format!("flush {}: {e}", tmp.display())))?;
         // Durability before the rename: a file that exists must be complete.
         f.sync_all().ctx(|| format!("fsync {}", tmp.display()))?;
     }

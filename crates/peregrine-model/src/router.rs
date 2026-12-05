@@ -50,7 +50,15 @@ pub struct RouterCfg {
 }
 
 pub fn route(x: &[f32], router_w: &[f32], router_bias: &[f32], cfg: RouterCfg) -> Routed {
-    let RouterCfg { s_n, d_n, e_n, k, norm_topk, routed_scale, min_share } = cfg;
+    let RouterCfg {
+        s_n,
+        d_n,
+        e_n,
+        k,
+        norm_topk,
+        routed_scale,
+        min_share,
+    } = cfg;
     let mut logits = vec![0f32; s_n * e_n];
     // The router matmul runs once per MoE layer per token (`n_experts × hidden`
     // MACs — ~1M per layer at GLM-5.2 shapes, ~90M across the stack), and it was
@@ -65,15 +73,34 @@ pub fn route(x: &[f32], router_w: &[f32], router_bias: &[f32], cfg: RouterCfg) -
         matmul_f32(&mut logits, x, router_w, s_n, d_n, e_n);
     } else if s_n > 1 {
         // Prefill: one row per task.
-        peregrine_par::par_rows_mut(&mut logits, e_n, s_n, peregrine_par::PAR_MATMUL_MIN, |s, row| {
-            matmul_f32(row, &x[s * d_n..s * d_n + d_n], router_w, 1, d_n, e_n);
-        });
+        peregrine_par::par_rows_mut(
+            &mut logits,
+            e_n,
+            s_n,
+            peregrine_par::PAR_MATMUL_MIN,
+            |s, row| {
+                matmul_f32(row, &x[s * d_n..s * d_n + d_n], router_w, 1, d_n, e_n);
+            },
+        );
     } else {
         // Decode (a single row): split the *experts* instead, so the latency-
         // critical path still uses the pool.
-        peregrine_par::par_chunks_mut(&mut logits, 1, e_n, peregrine_par::PAR_MATMUL_MIN, |start, end, chunk| {
-            matmul_f32(chunk, x, &router_w[start * d_n..end * d_n], 1, d_n, end - start);
-        });
+        peregrine_par::par_chunks_mut(
+            &mut logits,
+            1,
+            e_n,
+            peregrine_par::PAR_MATMUL_MIN,
+            |start, end, chunk| {
+                matmul_f32(
+                    chunk,
+                    x,
+                    &router_w[start * d_n..end * d_n],
+                    1,
+                    d_n,
+                    end - start,
+                );
+            },
+        );
     }
 
     let mut idx = vec![0i32; s_n * k];
@@ -226,6 +253,204 @@ pub fn route_min_share() -> f32 {
     })
 }
 
+/// Cumulative-mass per-position trim (`COLI_ROUTE_TOPP`). `0`/unset disables
+/// (the historical behaviour). When set in `(0, 1]`, each position keeps the
+/// leading selections until the kept mass reaches `topp` of the position's
+/// total, always keeping at least one. This is colibri's `TOPP`: cumulative
+/// where `min_share` is per-expert, and it composes with `EXPERT_BUDGET`
+/// (trim positions first, then cap the union).
+///
+/// Off by default because it changes token values: gate it with
+/// `peregrine flip-rate --candidate-env COLI_ROUTE_TOPP=p`.
+pub fn route_topp() -> f32 {
+    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("COLI_ROUTE_TOPP")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && *f > 0.0 && *f <= 1.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// Trim each position's selection to the cumulative-mass prefix. Returns the
+/// total slots dropped. Pure — unit-testable without a model.
+pub fn apply_route_topp(
+    r: &mut Routed,
+    s_n: usize,
+    topp: f32,
+    norm_topk: bool,
+    routed_scale: f32,
+) -> usize {
+    if !(topp > 0.0 && topp <= 1.0) {
+        return 0;
+    }
+    let k = r.k;
+    if k == 0 || s_n == 0 {
+        return 0;
+    }
+    let mut dropped = 0usize;
+    for s in 0..s_n {
+        let kept = r.keff.get(s).copied().unwrap_or(0).max(0) as usize;
+        let kept = kept.min(k);
+        if kept <= 1 {
+            continue;
+        }
+        let base = s * k;
+        let total: f32 =
+            r.w.get(base..base + kept.min(r.w.len().saturating_sub(base)))
+                .map(|w| w.iter().sum())
+                .unwrap_or(0.0);
+        if !total.is_finite() || total <= 0.0 {
+            continue;
+        }
+        let target = topp * total;
+        let mut cum = 0f32;
+        let mut keep_n = 0usize;
+        for kk in 0..kept {
+            cum += r.w.get(base + kk).copied().unwrap_or(0.0).abs();
+            keep_n += 1;
+            if cum >= target {
+                break;
+            }
+        }
+        keep_n = keep_n.max(1).min(kept);
+        if keep_n >= kept {
+            continue;
+        }
+        dropped += kept - keep_n;
+        for slot in keep_n..k.min(r.idx.len().saturating_sub(base)) {
+            r.idx[base + slot] = 0;
+            r.w[base + slot] = 0.0;
+        }
+        if let Some(ke) = r.keff.get_mut(s) {
+            *ke = keep_n as i32;
+        }
+        if norm_topk {
+            let wlen = r.w.len();
+            let end = base + keep_n.min(wlen.saturating_sub(base));
+            let sum: f32 = r.w[base..end].iter().sum();
+            if sum.is_finite() && sum > 0.0 && routed_scale.is_finite() {
+                let gain = routed_scale / sum;
+                for w in r.w[base..end].iter_mut() {
+                    *w *= gain;
+                }
+            }
+        }
+    }
+    dropped
+}
+
+/// Per-layer distinct-expert ceiling for the batch union (`COLI_EXPERT_BUDGET`).
+/// `0`/unset disables the cap (the historical behaviour). When set, the union
+/// is trimmed to the top-`budget` experts by aggregate gate weight across the
+/// batch, per-position selections are compacted to the survivors, and positions
+/// renormalize when `norm_topk` is on — the same scale-preserving rule `route`
+/// applies to the negligible tail. This is the colibri `EXPERT_BUDGET` lever:
+/// it trims the *cross-position* union where `min_share` trims within one
+/// position, and the two compose.
+///
+/// Off by default because it changes token values like `min_share` does: size
+/// it with `COLI_GATE_STATS`/`COLI_UNION_STATS` and gate it with
+/// `peregrine flip-rate --candidate-env COLI_EXPERT_BUDGET=N`.
+pub fn expert_budget() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("COLI_EXPERT_BUDGET")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Trim a routed batch to at most `budget` distinct experts. Returns the number
+/// of distinct experts dropped (`0` when the feature is off or the union
+/// already fits). Pure — unit-testable without a model.
+pub fn apply_expert_budget(
+    r: &mut Routed,
+    s_n: usize,
+    budget: usize,
+    norm_topk: bool,
+    routed_scale: f32,
+) -> usize {
+    if budget == 0 {
+        return 0;
+    }
+    let k = r.k;
+    if k == 0 || s_n == 0 {
+        return 0;
+    }
+    let mut mass: std::collections::HashMap<i32, f32> = std::collections::HashMap::new();
+    for s in 0..s_n {
+        let kept = r.keff.get(s).copied().unwrap_or(0).max(0) as usize;
+        for kk in 0..kept.min(k) {
+            let (Some(&e), Some(&w)) = (r.idx.get(s * k + kk), r.w.get(s * k + kk)) else {
+                continue;
+            };
+            if w.is_finite() {
+                *mass.entry(e).or_insert(0.0) += w.abs();
+            }
+        }
+    }
+    if mass.len() <= budget {
+        return 0;
+    }
+    let mut ranked: Vec<(i32, f32)> = mass.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(budget);
+    let keep: std::collections::HashSet<i32> = ranked.into_iter().map(|(e, _)| e).collect();
+    let before = batch_union_size(r, s_n);
+    for s in 0..s_n {
+        let kept = r.keff.get(s).copied().unwrap_or(0).max(0) as usize;
+        let base = s * k;
+        let mut dst = 0usize;
+        for kk in 0..kept.min(k) {
+            let (Some(&e), Some(&w)) = (r.idx.get(base + kk), r.w.get(base + kk)) else {
+                continue;
+            };
+            if keep.contains(&e) {
+                if dst != kk {
+                    r.idx[base + dst] = e;
+                    r.w[base + dst] = w;
+                }
+                dst += 1;
+            }
+        }
+        for slot in dst..k.min(r.idx.len().saturating_sub(base)) {
+            r.idx[base + slot] = 0;
+            r.w[base + slot] = 0.0;
+        }
+        if let Some(ke) = r.keff.get_mut(s) {
+            *ke = dst as i32;
+        }
+        if norm_topk && dst > 0 {
+            let wlen = r.w.len();
+            let end = base + dst.min(wlen.saturating_sub(base));
+            let sum: f32 = r.w[base..end].iter().sum();
+            if sum.is_finite() && sum > 0.0 && routed_scale.is_finite() {
+                let gain = routed_scale / sum;
+                for w in r.w[base..end].iter_mut() {
+                    *w *= gain;
+                }
+            }
+        }
+    }
+    before.saturating_sub(budget)
+}
+
+fn batch_union_size(r: &Routed, s_n: usize) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for s in 0..s_n {
+        let kept = r.keff.get(s).copied().unwrap_or(0).max(0) as usize;
+        for kk in 0..kept.min(r.k) {
+            if let Some(&e) = r.idx.get(s * r.k + kk) {
+                seen.insert(e);
+            }
+        }
+    }
+    seen.len()
+}
+
 /// Gate-share thresholds the accumulator reports on.
 pub const GATE_THRESHOLDS: [f32; 4] = [0.005, 0.01, 0.02, 0.05];
 
@@ -246,7 +471,12 @@ static GATE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// is a handful of adds per position per layer, but it is pure diagnostics.
 fn gate_stats_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| matches!(std::env::var("COLI_GATE_STATS").as_deref(), Ok("1") | Ok("true")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_GATE_STATS").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 /// `(below-threshold counts, total routed)` accumulated since process start.
@@ -335,7 +565,12 @@ pub const LOW_GATE_SHARE: f32 = 0.01;
 /// three relaxed adds per sparse layer per forward, but it is pure diagnostics.
 fn union_stats_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| matches!(std::env::var("COLI_UNION_STATS").as_deref(), Ok("1") | Ok("true")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_UNION_STATS").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 /// `(selections, distinct, calls)` accumulated since process start, or `None`
@@ -370,7 +605,10 @@ pub fn union_low_gate_snapshot() -> Option<(u64, u64)> {
         return None;
     }
     use std::sync::atomic::Ordering;
-    Some((UNION_ALL_LOW.load(Ordering::Relaxed), UNION_DISTINCT.load(Ordering::Relaxed)))
+    Some((
+        UNION_ALL_LOW.load(Ordering::Relaxed),
+        UNION_DISTINCT.load(Ordering::Relaxed),
+    ))
 }
 
 /// Of the distinct experts in one routed batch, how many had every routing row
@@ -386,9 +624,14 @@ pub fn union_all_low_gate(r: &Routed, s_n: usize, thr: f32) -> (usize, usize) {
         // Shares are relative to this position's kept mass, so the figure is
         // invariant to `norm_topk` and `routed_scale` — the same normalisation
         // `gate_share_below` uses.
-        let total: f32 = (0..keff).filter_map(|kk| r.w.get(base + kk)).map(|w| w.abs()).sum();
+        let total: f32 = (0..keff)
+            .filter_map(|kk| r.w.get(base + kk))
+            .map(|w| w.abs())
+            .sum();
         for kk in 0..keff {
-            let (Some(&e), Some(&w)) = (r.idx.get(base + kk), r.w.get(base + kk)) else { continue };
+            let (Some(&e), Some(&w)) = (r.idx.get(base + kk), r.w.get(base + kk)) else {
+                continue;
+            };
             let share = if total > 0.0 { w.abs() / total } else { 0.0 };
             let slot = any_high.entry(e).or_insert(false);
             *slot |= share >= thr;
@@ -448,7 +691,9 @@ pub fn batch_union(r: &Routed, s_n: usize) -> Vec<i32> {
 /// order. For per-sequence prefetch prediction in batched decode, where position `s`
 /// maps to sequence `s`.
 pub fn routed_at(r: &Routed, s: usize) -> Vec<i32> {
-    (0..r.keff[s] as usize).map(|kk| r.idx[s * r.k + kk]).collect()
+    (0..r.keff[s] as usize)
+        .map(|kk| r.idx[s * r.k + kk])
+        .collect()
 }
 
 /// The router's own ranking of the top `n` experts for a **single** position — the
@@ -472,7 +717,14 @@ pub fn routed_at(r: &Routed, s: usize) -> Vec<i32> {
 ///
 /// Returns at most `n` ids; fewer only when the row is degenerate (all-NaN logits
 /// select nothing, as in `route`).
-pub fn route_ranks(x: &[f32], router_w: &[f32], router_bias: &[f32], d_n: usize, e_n: usize, n: usize) -> Vec<i32> {
+pub fn route_ranks(
+    x: &[f32],
+    router_w: &[f32],
+    router_bias: &[f32],
+    d_n: usize,
+    e_n: usize,
+    n: usize,
+) -> Vec<i32> {
     let n = n.min(e_n);
     if n == 0 || x.len() < d_n || router_bias.len() < e_n || router_w.len() < d_n * e_n {
         return Vec::new();
@@ -484,9 +736,22 @@ pub fn route_ranks(x: &[f32], router_w: &[f32], router_bias: &[f32], d_n: usize,
     if d_n.saturating_mul(e_n) < (1 << 20) {
         matmul_f32(&mut logits, x, router_w, 1, d_n, e_n);
     } else {
-        peregrine_par::par_chunks_mut(&mut logits, 1, e_n, peregrine_par::PAR_MATMUL_MIN, |start, end, chunk| {
-            matmul_f32(chunk, x, &router_w[start * d_n..end * d_n], 1, d_n, end - start);
-        });
+        peregrine_par::par_chunks_mut(
+            &mut logits,
+            1,
+            e_n,
+            peregrine_par::PAR_MATMUL_MIN,
+            |start, end, chunk| {
+                matmul_f32(
+                    chunk,
+                    x,
+                    &router_w[start * d_n..end * d_n],
+                    1,
+                    d_n,
+                    end - start,
+                );
+            },
+        );
     }
     let mut choice = vec![0f32; e_n];
     for e in 0..e_n {
@@ -532,13 +797,21 @@ mod tests {
         // Shares: .9/.05/.03/.02 — the last three are each under 6%.
         let w = vec![0.9f32, 0.05, 0.03, 0.02];
         assert_eq!(negligible_tail(&w, 4, 0.06), 3);
-        assert_eq!(negligible_tail(&w, 4, 0.04), 2, "only .03 and .02 are under 4%");
+        assert_eq!(
+            negligible_tail(&w, 4, 0.04),
+            2,
+            "only .03 and .02 are under 4%"
+        );
         assert_eq!(negligible_tail(&w, 4, 0.01), 0, "nothing is under 1%");
         // A big weight *after* a small one stops the scan: only a trailing run
         // goes, because selection order is not weight order (bias-augmented
         // `choice` picks, the plain sigmoid is stored).
         let interleaved = vec![0.5f32, 0.01, 0.48, 0.01];
-        assert_eq!(negligible_tail(&interleaved, 4, 0.05), 1, "the 0.48 halts the scan");
+        assert_eq!(
+            negligible_tail(&interleaved, 4, 0.05),
+            1,
+            "the 0.48 halts the scan"
+        );
     }
 
     #[test]
@@ -547,7 +820,11 @@ mod tests {
         // would fall back to the shared expert's contribution alone.
         let w = vec![0.25f32, 0.25, 0.25, 0.25];
         assert_eq!(negligible_tail(&w, 4, 0.99), 3, "at most k-1 dropped");
-        assert_eq!(negligible_tail(&[1.0], 1, 0.99), 0, "a single expert is never dropped");
+        assert_eq!(
+            negligible_tail(&[1.0], 1, 0.99),
+            0,
+            "a single expert is never dropped"
+        );
         // Degenerate rows are left alone rather than divided by zero.
         assert_eq!(negligible_tail(&[0.0, 0.0], 2, 0.5), 0);
         assert_eq!(negligible_tail(&[f32::NAN, 1.0], 2, 0.5), 0);
@@ -576,12 +853,21 @@ mod tests {
         assert_eq!(off.keff[0], 2, "disabled keeps both");
         let on = route(&x, &router_w, &bias, cfg(0.05));
         assert_eq!(on.keff[0], 1, "the negligible expert is dropped");
-        assert_eq!(on.idx[0], off.idx[0], "the survivor is still the top expert");
+        assert_eq!(
+            on.idx[0], off.idx[0],
+            "the survivor is still the top expert"
+        );
         // Renormalized: the kept weights sum to `routed_scale` in both cases.
         let sum_on: f32 = on.w[..on.keff[0] as usize].iter().sum();
         let sum_off: f32 = off.w[..off.keff[0] as usize].iter().sum();
-        assert!((sum_on - 2.5).abs() < 1e-5, "kept mass must still be routed_scale, got {sum_on}");
-        assert!((sum_off - 2.5).abs() < 1e-5, "baseline sums to routed_scale, got {sum_off}");
+        assert!(
+            (sum_on - 2.5).abs() < 1e-5,
+            "kept mass must still be routed_scale, got {sum_on}"
+        );
+        assert!(
+            (sum_off - 2.5).abs() < 1e-5,
+            "baseline sums to routed_scale, got {sum_off}"
+        );
     }
 
     /// A deterministic pseudo-random router, so the ranking under test has a
@@ -610,10 +896,22 @@ mod tests {
             &x,
             &w,
             &bias,
-            RouterCfg { s_n: 1, d_n, e_n, k, norm_topk: true, routed_scale: 2.5, min_share: 0.0 },
+            RouterCfg {
+                s_n: 1,
+                d_n,
+                e_n,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+                min_share: 0.0,
+            },
         );
         let ranks = route_ranks(&x, &w, &bias, d_n, e_n, k);
-        assert_eq!(ranks, full.idx[..k], "look-ahead ranking must be the router's selection order");
+        assert_eq!(
+            ranks,
+            full.idx[..k],
+            "look-ahead ranking must be the router's selection order"
+        );
         // A prefix request is the same prefix, not a re-ranking.
         assert_eq!(route_ranks(&x, &w, &bias, d_n, e_n, 3), full.idx[..3]);
     }
@@ -622,7 +920,11 @@ mod tests {
     fn route_ranks_is_bounded_and_refuses_a_malformed_call() {
         let (d_n, e_n) = (8usize, 16usize);
         let (x, w, bias) = synth_router(d_n, e_n);
-        assert_eq!(route_ranks(&x, &w, &bias, d_n, e_n, 99).len(), e_n, "clamped to the expert count");
+        assert_eq!(
+            route_ranks(&x, &w, &bias, d_n, e_n, 99).len(),
+            e_n,
+            "clamped to the expert count"
+        );
         assert!(route_ranks(&x, &w, &bias, d_n, e_n, 0).is_empty());
         // Short tensors return empty rather than indexing out of bounds — the
         // look-ahead is advisory, so a malformed call must degrade, not panic.
@@ -641,7 +943,11 @@ mod tests {
         let (x, w, bias) = synth_router(d_n, e_n);
         let before = gate_stats_snapshot();
         let ranks = route_ranks(&x, &w, &bias, d_n, e_n, 6);
-        assert_eq!(ranks.len(), 6, "the ranking is still produced — this asserts silence, not inaction");
+        assert_eq!(
+            ranks.len(),
+            6,
+            "the ranking is still produced — this asserts silence, not inaction"
+        );
         assert_eq!(before, gate_stats_snapshot());
     }
 
@@ -654,7 +960,10 @@ mod tests {
         // `NaN > x` is false, so nothing is ever "best" — `route` records a short
         // `keff` there and this must likewise come back short, never with a `-1`.
         let ranks = route_ranks(&x, &w, &bias, 2, e_n, 3);
-        assert!(ranks.is_empty(), "degenerate row selects nothing, got {ranks:?}");
+        assert!(
+            ranks.is_empty(),
+            "degenerate row selects nothing, got {ranks:?}"
+        );
     }
 
     #[test]
@@ -721,7 +1030,20 @@ mod tests {
         let x = [1.0f32];
         let router_w = [2.0f32, -1.0, 0.5, 3.0]; // [E=4, D=1]
         let bias = [0.0f32, 0.0, 0.0, -0.5];
-        let r = route(&x, &router_w, &bias, RouterCfg { s_n: 1, d_n: 1, e_n: 4, k: 2, norm_topk: true, routed_scale: 1.0, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &bias,
+            RouterCfg {
+                s_n: 1,
+                d_n: 1,
+                e_n: 4,
+                k: 2,
+                norm_topk: true,
+                routed_scale: 1.0,
+                min_share: 0.0,
+            },
+        );
 
         // choice = [σ2, σ-1, σ0.5, σ3-0.5] = [.8808,.2689,.6225,.4526]
         // top-2 → experts 0 and 2
@@ -739,7 +1061,20 @@ mod tests {
         let x = [1.0f32];
         let router_w = [2.0f32, 0.5];
         let bias = [0.0f32, 0.0];
-        let r = route(&x, &router_w, &bias, RouterCfg { s_n: 1, d_n: 1, e_n: 2, k: 2, norm_topk: true, routed_scale: 2.5, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &bias,
+            RouterCfg {
+                s_n: 1,
+                d_n: 1,
+                e_n: 2,
+                k: 2,
+                norm_topk: true,
+                routed_scale: 2.5,
+                min_share: 0.0,
+            },
+        );
         // normalized weights sum to 1, then ×2.5
         assert!((r.w[0] + r.w[1] - 2.5).abs() < 1e-5);
     }
@@ -765,14 +1100,25 @@ mod tests {
         };
         let (all_low, distinct) = union_all_low_gate(&r, 2, LOW_GATE_SHARE);
         assert_eq!(distinct, 3, "experts 0, 1 and 2 are read");
-        assert_eq!(all_low, 1, "only expert 1 is low-gate for every row that wants it");
+        assert_eq!(
+            all_low, 1,
+            "only expert 1 is low-gate for every row that wants it"
+        );
 
         // Alone, row 1 would license reading expert 0 at low precision. Batched
         // with row 0, it does not — the same expert, the same gate weights, a
         // different answer purely because of who it shares a read with.
-        let solo = Routed { idx: vec![0, 2], w: vec![0.001, 0.999], keff: vec![2], k: 2 };
+        let solo = Routed {
+            idx: vec![0, 2],
+            w: vec![0.001, 0.999],
+            keff: vec![2],
+            k: 2,
+        };
         let (alone, _) = union_all_low_gate(&solo, 1, LOW_GATE_SHARE);
-        assert_eq!(alone, 1, "expert 0 is low-gate when it is read for one row only");
+        assert_eq!(
+            alone, 1,
+            "expert 0 is low-gate when it is read for one row only"
+        );
         Ok(())
     }
 
@@ -782,12 +1128,26 @@ mod tests {
         // taken over the *kept* mass, or a truncated position would report
         // every survivor as more dominant than it is and hide the low-gate
         // tail this measurement exists to find.
-        let r = Routed { idx: vec![0, 1, -1, -1], w: vec![0.5, 0.5, 0.0, 0.0], keff: vec![2], k: 4 };
+        let r = Routed {
+            idx: vec![0, 1, -1, -1],
+            w: vec![0.5, 0.5, 0.0, 0.0],
+            keff: vec![2],
+            k: 4,
+        };
         let (all_low, distinct) = union_all_low_gate(&r, 1, LOW_GATE_SHARE);
-        assert_eq!((all_low, distinct), (0, 2), "two experts at 50% each, neither low");
+        assert_eq!(
+            (all_low, distinct),
+            (0, 2),
+            "two experts at 50% each, neither low"
+        );
         // A position with no kept experts contributes nothing rather than
         // dividing by zero.
-        let empty = Routed { idx: vec![0, 1], w: vec![0.0, 0.0], keff: vec![0], k: 2 };
+        let empty = Routed {
+            idx: vec![0, 1],
+            w: vec![0.0, 0.0],
+            keff: vec![0],
+            k: 2,
+        };
         assert_eq!(union_all_low_gate(&empty, 1, LOW_GATE_SHARE), (0, 0));
         Ok(())
     }
@@ -801,7 +1161,9 @@ mod tests {
         let (d_n, e_n) = (2048usize, 96usize); // above the parallel-dispatch threshold
         let mut lcg = 0x1234_5678_9abc_def0u64;
         let mut next = || {
-            lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lcg = lcg
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((lcg >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
         };
         let router_w: Vec<f32> = (0..e_n * d_n).map(|_| next()).collect();
@@ -811,7 +1173,20 @@ mod tests {
             // Reference: the serial kernel, computed directly.
             let mut want = vec![0f32; s_n * e_n];
             matmul_f32(&mut want, &x, &router_w, s_n, d_n, e_n);
-            let r = route(&x, &router_w, &bias, RouterCfg { s_n, d_n, e_n, k: 4, norm_topk: false, routed_scale: 1.0, min_share: 0.0 });
+            let r = route(
+                &x,
+                &router_w,
+                &bias,
+                RouterCfg {
+                    s_n,
+                    d_n,
+                    e_n,
+                    k: 4,
+                    norm_topk: false,
+                    routed_scale: 1.0,
+                    min_share: 0.0,
+                },
+            );
             // The routed weights are sigmoid(logit), so compare through it.
             for s in 0..s_n {
                 for kk in 0..r.keff[s] as usize {
@@ -826,7 +1201,12 @@ mod tests {
     #[test]
     fn batch_union_dedups() {
         // 2 positions, K=2: experts {0,2} and {2,3} → union {0,2,3}
-        let r = Routed { idx: vec![0, 2, 2, 3], w: vec![1.0; 4], keff: vec![2, 2], k: 2 };
+        let r = Routed {
+            idx: vec![0, 2, 2, 3],
+            w: vec![1.0; 4],
+            keff: vec![2, 2],
+            k: 2,
+        };
         let u = batch_union(&r, 2);
         assert_eq!(u, vec![0, 2, 3]); // first-seen order
     }
@@ -837,10 +1217,22 @@ mod tests {
         // "the knob is off" for "no sharing was observed". The knob is read
         // once into a OnceLock, so this asserts the shipped default rather than
         // trying to toggle it mid-process.
-        let r = Routed { idx: vec![0, 2, 2, 3], w: vec![1.0; 4], keff: vec![2, 2], k: 2 };
-        assert_eq!(batch_union(&r, 2).len(), 3, "the call still has to work with the tally off");
+        let r = Routed {
+            idx: vec![0, 2, 2, 3],
+            w: vec![1.0; 4],
+            keff: vec![2, 2],
+            k: 2,
+        };
+        assert_eq!(
+            batch_union(&r, 2).len(),
+            3,
+            "the call still has to work with the tally off"
+        );
         if std::env::var("COLI_UNION_STATS").is_err() {
-            assert!(union_stats_snapshot().is_none(), "off by default, and 'off' is not 'zero'");
+            assert!(
+                union_stats_snapshot().is_none(),
+                "off by default, and 'off' is not 'zero'"
+            );
         }
     }
 
@@ -850,7 +1242,12 @@ mod tests {
         // selections over 3 distinct experts → each read serves 4/3 selections.
         // This is the arithmetic behind the 4.4x-vs-1.26x disagreement, so it is
         // worth pinning even though the tally itself is env-gated.
-        let r = Routed { idx: vec![0, 2, 2, 3], w: vec![1.0; 4], keff: vec![2, 2], k: 2 };
+        let r = Routed {
+            idx: vec![0, 2, 2, 3],
+            w: vec![1.0; 4],
+            keff: vec![2, 2],
+            k: 2,
+        };
         let distinct = batch_union(&r, 2).len() as u64;
         let selections: u64 = (0..2).map(|s| r.keff[s].max(0) as u64).sum();
         assert_eq!((selections, distinct), (4, 3));
@@ -858,7 +1255,12 @@ mod tests {
 
         // Fully disjoint routing shares nothing: the factor is exactly 1.0, the
         // floor a disk-bound engine gets no amortization from.
-        let d = Routed { idx: vec![0, 1, 2, 3], w: vec![1.0; 4], keff: vec![2, 2], k: 2 };
+        let d = Routed {
+            idx: vec![0, 1, 2, 3],
+            w: vec![1.0; 4],
+            keff: vec![2, 2],
+            k: 2,
+        };
         assert_eq!(batch_union(&d, 2).len(), 4);
     }
 
@@ -870,9 +1272,26 @@ mod tests {
         let x = [1.0f32];
         let router_w = [1.0f32, 2.0];
         let bias = [0.0f32, 0.0];
-        let r = route(&x, &router_w, &bias, RouterCfg { s_n: 1, d_n: 1, e_n: 2, k: 4, norm_topk: false, routed_scale: 1.0, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &bias,
+            RouterCfg {
+                s_n: 1,
+                d_n: 1,
+                e_n: 2,
+                k: 4,
+                norm_topk: false,
+                routed_scale: 1.0,
+                min_share: 0.0,
+            },
+        );
         assert_eq!(r.keff[0], 2, "only two experts exist to keep");
-        assert!(r.idx.iter().all(|&e| e >= 0 && (e as usize) < 2), "no out-of-range expert ids: {:?}", r.idx);
+        assert!(
+            r.idx.iter().all(|&e| e >= 0 && (e as usize) < 2),
+            "no out-of-range expert ids: {:?}",
+            r.idx
+        );
         assert_eq!(&r.w[2..], &[0.0, 0.0], "unfilled slots carry zero weight");
     }
 
@@ -883,10 +1302,26 @@ mod tests {
         let x = [f32::NAN];
         let router_w = [1.0f32, 1.0];
         let bias = [0.0f32, 0.0];
-        let r = route(&x, &router_w, &bias, RouterCfg { s_n: 1, d_n: 1, e_n: 2, k: 2, norm_topk: false, routed_scale: 1.0, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &bias,
+            RouterCfg {
+                s_n: 1,
+                d_n: 1,
+                e_n: 2,
+                k: 2,
+                norm_topk: false,
+                routed_scale: 1.0,
+                min_share: 0.0,
+            },
+        );
         assert_eq!(r.keff[0], 0, "no selection is possible from NaN scores");
         assert!(r.idx.iter().all(|&e| e >= 0 && (e as usize) < 2));
-        assert!(super::batch_union(&r, 1).is_empty(), "no experts are routed");
+        assert!(
+            super::batch_union(&r, 1).is_empty(),
+            "no experts are routed"
+        );
     }
 
     #[test]
@@ -895,7 +1330,108 @@ mod tests {
         let x = [1.0f32];
         let router_w = [1.0f32, 1.0, 1.0];
         let bias = [0.0f32, 0.0, 0.0];
-        let r = route(&x, &router_w, &bias, RouterCfg { s_n: 1, d_n: 1, e_n: 3, k: 2, norm_topk: false, routed_scale: 1.0, min_share: 0.0 });
+        let r = route(
+            &x,
+            &router_w,
+            &bias,
+            RouterCfg {
+                s_n: 1,
+                d_n: 1,
+                e_n: 3,
+                k: 2,
+                norm_topk: false,
+                routed_scale: 1.0,
+                min_share: 0.0,
+            },
+        );
         assert_eq!(&r.idx[..], &[0, 1]);
+    }
+
+    #[test]
+    fn expert_budget_zero_is_a_noop() {
+        let mut r = Routed {
+            idx: vec![0, 1, 2, 3],
+            w: vec![0.4, 0.3, 0.2, 0.1],
+            keff: vec![2, 2],
+            k: 2,
+        };
+        assert_eq!(super::apply_expert_budget(&mut r, 2, 0, true, 1.0), 0);
+        assert_eq!(
+            (r.idx, r.w, r.keff),
+            (vec![0, 1, 2, 3], vec![0.4, 0.3, 0.2, 0.1], vec![2, 2])
+        );
+    }
+
+    #[test]
+    fn expert_budget_keeps_top_mass_and_renormalizes() {
+        // Mass {0:0.4, 1:0.1, 2:0.2, 3:0.1}; budget 2 keeps {0,2} by mass.
+        let mut r = Routed {
+            idx: vec![0, 1, 2, 3],
+            w: vec![0.4, 0.1, 0.2, 0.1],
+            keff: vec![2, 2],
+            k: 2,
+        };
+        let dropped = super::apply_expert_budget(&mut r, 2, 2, true, 1.0);
+        assert_eq!(dropped, 2);
+        assert_eq!(r.keff, vec![1, 1]);
+        assert_eq!(&r.idx[..], &[0, 0, 2, 0]);
+        let s0: f32 = r.w[..1].iter().sum();
+        let s1: f32 = r.w[2..3].iter().sum();
+        assert!(
+            (s0 - 1.0).abs() < 1e-6,
+            "survivors renormalize to routed_scale, got {s0}"
+        );
+        assert!(
+            (s1 - 1.0).abs() < 1e-6,
+            "survivors renormalize to routed_scale, got {s1}"
+        );
+    }
+
+    #[test]
+    fn expert_budget_fitting_union_is_a_noop() {
+        let mut r = Routed {
+            idx: vec![0, 2, 2, 3],
+            w: vec![1.0; 4],
+            keff: vec![2, 2],
+            k: 2,
+        };
+        assert_eq!(super::apply_expert_budget(&mut r, 2, 8, false, 1.0), 0);
+        assert_eq!(super::batch_union(&r, 2), vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn route_topp_off_is_a_noop() {
+        let mut r = Routed {
+            idx: vec![0, 1],
+            w: vec![0.9, 0.1],
+            keff: vec![2],
+            k: 2,
+        };
+        assert_eq!(super::apply_route_topp(&mut r, 1, 0.0, true, 1.0), 0);
+        assert_eq!((r.idx, r.w, r.keff), (vec![0, 1], vec![0.9, 0.1], vec![2]));
+    }
+
+    #[test]
+    fn route_topp_keeps_cumulative_prefix_and_renormalizes() {
+        // Weights [0.7, 0.2, 0.1], topp 0.8 → keep [0.7, 0.2] (cum 0.9 ≥ 0.8).
+        let mut r = Routed {
+            idx: vec![0, 1, 2],
+            w: vec![0.7, 0.2, 0.1],
+            keff: vec![3],
+            k: 3,
+        };
+        assert_eq!(super::apply_route_topp(&mut r, 1, 0.8, true, 1.0), 1);
+        assert_eq!(r.keff, vec![2]);
+        assert_eq!(&r.idx[..], &[0, 1, 0]);
+        let sum: f32 = r.w[..2].iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "survivors renormalize, got {sum}");
+        // Full mass keeps everything.
+        let mut full = Routed {
+            idx: vec![0, 1, 2],
+            w: vec![0.7, 0.2, 0.1],
+            keff: vec![3],
+            k: 3,
+        };
+        assert_eq!(super::apply_route_topp(&mut full, 1, 1.0, false, 1.0), 0);
     }
 }

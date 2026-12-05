@@ -45,20 +45,30 @@ fn trimmed(bytes: Vec<u8>) -> String {
 
 fn set(key: &str, value: &str) {
     // Newlines would end the directive; keep the value on one line.
-    let clean: String = value.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+    let clean: String = value
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
     println!("cargo:rustc-env={key}={clean}");
 }
 
 /// Emit every `PEREGRINE_BUILD_*` variable and the rerun triggers.
 pub fn emit() {
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into()));
     println!("cargo:rerun-if-env-changed=PEREGRINE_BUILD_GIT_REV");
     println!("cargo:rerun-if-env-changed=PEREGRINE_BUILD_GIT_DIRTY");
 
-    let root = git(&manifest_dir, &["rev-parse", "--show-toplevel"]).map(trimmed).map(PathBuf::from);
+    let root = git(&manifest_dir, &["rev-parse", "--show-toplevel"])
+        .map(trimmed)
+        .map(PathBuf::from);
 
-    let mut rev = std::env::var("PEREGRINE_BUILD_GIT_REV").ok().filter(|s| !s.trim().is_empty());
-    let mut dirty = std::env::var("PEREGRINE_BUILD_GIT_DIRTY").ok().filter(|s| !s.trim().is_empty());
+    let mut rev = std::env::var("PEREGRINE_BUILD_GIT_REV")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut dirty = std::env::var("PEREGRINE_BUILD_GIT_DIRTY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut diff_sha = String::from("unknown");
     let mut untracked_n = String::from("unknown");
     let mut untracked_sha = String::from("unknown");
@@ -68,7 +78,9 @@ pub fn emit() {
         // or any source file changes. The index is deliberately not watched:
         // the digest compares the work tree with HEAD, so staging changes
         // nothing it reports.
-        let git_dir = git(root, &["rev-parse", "--absolute-git-dir"]).map(trimmed).map(PathBuf::from);
+        let git_dir = git(root, &["rev-parse", "--absolute-git-dir"])
+            .map(trimmed)
+            .map(PathBuf::from);
         let common = git(root, &["rev-parse", "--git-common-dir"])
             .map(trimmed)
             .map(PathBuf::from)
@@ -97,7 +109,9 @@ pub fn emit() {
             }
         }
         if rev.is_none() {
-            rev = git(root, &["rev-parse", "HEAD"]).map(trimmed).filter(|s| !s.is_empty());
+            rev = git(root, &["rev-parse", "HEAD"])
+                .map(trimmed)
+                .filter(|s| !s.is_empty());
         }
         let mut diff_args = vec!["diff", "--binary", "HEAD", "--"];
         diff_args.extend(SOURCE_PATHS);
@@ -125,7 +139,14 @@ pub fn emit() {
             untracked_n = files.len().to_string();
             untracked_sha = h.finalize_hex();
             if dirty.is_none() {
-                dirty = Some(if diff.is_empty() && files.is_empty() { "false" } else { "true" }.to_string());
+                dirty = Some(
+                    if diff.is_empty() && files.is_empty() {
+                        "false"
+                    } else {
+                        "true"
+                    }
+                    .to_string(),
+                );
             }
         }
     }
@@ -148,21 +169,38 @@ pub fn emit() {
         .unwrap_or_else(|| "unknown".into());
 
     let mut features: Vec<String> = std::env::vars()
-        .filter_map(|(k, _)| k.strip_prefix("CARGO_FEATURE_").map(|f| f.to_ascii_lowercase()))
+        .filter_map(|(k, _)| {
+            k.strip_prefix("CARGO_FEATURE_")
+                .map(|f| f.to_ascii_lowercase())
+        })
         .collect();
     features.sort();
 
-    set("PEREGRINE_BUILD_GIT_REV", rev.as_deref().unwrap_or("unknown"));
-    set("PEREGRINE_BUILD_GIT_DIRTY", dirty.as_deref().unwrap_or("unknown"));
+    set(
+        "PEREGRINE_BUILD_GIT_REV",
+        rev.as_deref().unwrap_or("unknown"),
+    );
+    set(
+        "PEREGRINE_BUILD_GIT_DIRTY",
+        dirty.as_deref().unwrap_or("unknown"),
+    );
     set("PEREGRINE_BUILD_DIFF_SHA256", &diff_sha);
     set("PEREGRINE_BUILD_UNTRACKED", &untracked_n);
     set("PEREGRINE_BUILD_UNTRACKED_SHA256", &untracked_sha);
     set("PEREGRINE_BUILD_LOCK_SHA256", &lock_sha);
     set("PEREGRINE_BUILD_RUSTC", &rustc);
-    set("PEREGRINE_BUILD_PROFILE", &std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into()));
-    set("PEREGRINE_BUILD_TARGET", &std::env::var("TARGET").unwrap_or_else(|_| "unknown".into()));
+    set(
+        "PEREGRINE_BUILD_PROFILE",
+        &std::env::var("PROFILE").unwrap_or_else(|_| "unknown".into()),
+    );
+    set(
+        "PEREGRINE_BUILD_TARGET",
+        &std::env::var("TARGET").unwrap_or_else(|_| "unknown".into()),
+    );
     set("PEREGRINE_BUILD_FEATURES", &features.join(","));
     // CARGO_ENCODED_RUSTFLAGS separates flags with 0x1f.
-    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default().replace('\u{1f}', " ");
+    let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+        .unwrap_or_default()
+        .replace('\u{1f}', " ");
     set("PEREGRINE_BUILD_RUSTFLAGS", &flags);
 }

@@ -50,15 +50,24 @@ fn main() {
 
         let mut seed = 0xC0FFEEu64;
         let mut rnd = || {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         };
-        eprintln!("gpumlp: building a {inter}x{hidden} SwiGLU triple (~{:.0} MB int4)",
-                  (3.0 * inter as f64 * hidden as f64 / 2.0) / 1e6);
+        eprintln!(
+            "gpumlp: building a {inter}x{hidden} SwiGLU triple (~{:.0} MB int4)",
+            (3.0 * inter as f64 * hidden as f64 / 2.0) / 1e6
+        );
         let gf: Vec<f32> = (0..inter * hidden).map(|_| rnd() * 0.1).collect();
         let uf: Vec<f32> = (0..inter * hidden).map(|_| rnd() * 0.1).collect();
         let df: Vec<f32> = (0..hidden * inter).map(|_| rnd() * 0.1).collect();
-        let mlp = Mlp { gate: w4(&gf, inter, hidden), up: w4(&uf, inter, hidden), down: w4(&df, hidden, inter) };
+        let mlp = Mlp {
+            gate: w4(&gf, inter, hidden),
+            up: w4(&uf, inter, hidden),
+            down: w4(&df, hidden, inter),
+            limit: 0.0,
+        };
         drop((gf, uf, df));
         let x: Vec<f32> = (0..s_n * hidden).map(|_| rnd()).collect();
 
@@ -75,13 +84,20 @@ fn main() {
         };
         if !resident {
             let free = peregrine_cuda::mem_info(0).map(|(f, _)| f).unwrap_or(0);
-            eprintln!("gpumlp: layer did not fit ({:.2} GB free) — CPU numbers only", free as f64 / 1e9);
+            eprintln!(
+                "gpumlp: layer did not fit ({:.2} GB free) — CPU numbers only",
+                free as f64 / 1e9
+            );
         }
 
         let median = |mut v: Vec<f64>| -> (f64, f64) {
             v.sort_by(|p, q| p.partial_cmp(q).unwrap_or(std::cmp::Ordering::Equal));
             let m = v[v.len() / 2];
-            let spread = if m > 0.0 { (v[v.len() - 1] - v[0]) / m * 100.0 } else { 0.0 };
+            let spread = if m > 0.0 {
+                (v[v.len() - 1] - v[0]) / m * 100.0
+            } else {
+                0.0
+            };
             (m, spread)
         };
         let time = |f: &mut dyn FnMut()| -> Vec<f64> {

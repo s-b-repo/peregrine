@@ -1,10 +1,13 @@
-//! CUDA GPU lane (M3) — FFI to the validated kernels in `c/backend_cuda.cu`.
+//! GPU lane (M3) — FFI to the validated kernels in `c/backend_cuda.cu`.
 //!
-//! Behind the `cuda` feature, `build.rs` compiles the `.cu` with nvcc and links
-//! cudart, exposing the flat C ABI over an opaque `ColiCudaTensor` handle
-//! (`c/backend_cuda.h`). Reusing the proven kernels avoids re-validating GPU
-//! math. Without the feature (the default on hosts with no GPU/nvcc), this is a
-//! stub reporting the backend unavailable, so the workspace always builds.
+//! Behind the `cuda` feature, `build.rs` compiles the `.cu` with **whichever
+//! vendor toolchain the host has**: nvcc (NVIDIA) or hipify-perl + hipcc (AMD
+//! ROCm), selected by `PEREGRINE_GPU_BACKEND=auto|cuda|hip` — the kernel source
+//! and the host ABI (`backend_cuda.h`) are identical either way, so everything
+//! below this FFI is vendor-agnostic. Intel has no ported kernels yet; see
+//! `docs/gpu-vendors.md`. Without the feature (the default on hosts with no
+//! GPU/toolchain), this is a stub reporting the backend unavailable, so the
+//! workspace always builds.
 //!
 //! The GPU lane composes with the M4 scheduler exactly like the CPU/IO lanes:
 //! VRAM-resident experts are dispatched via [`expert_group`] while the io_uring
@@ -12,8 +15,8 @@
 //! once. That integration is exercised on an NVIDIA box.
 //!
 //! Quality gates: CUDA FFI is the only (irreducible) `unsafe` here — every block
-//! is encapsulated behind a safe API with a `# Safety` note; no panicking error
-//! handling.
+//! and every public raw-pointer API carries a `# Safety` note naming the caller
+//! obligation that makes it sound; no panicking error handling.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -82,6 +85,8 @@ mod ffi {
             x: *const f32,
         ) -> c_int;
         pub fn coli_cuda_w4_matvec(w: *mut ColiCudaTensor, y: *mut f32, x: *const f32) -> c_int;
+        pub fn coli_cuda_set_swiglu_limit(limit: f32);
+        pub fn coli_cuda_swiglu_limit() -> f32;
         pub fn coli_cuda_expert_group(
             gates: *const *mut ColiCudaTensor,
             ups: *const *mut ColiCudaTensor,
@@ -227,15 +232,43 @@ pub fn is_available() -> bool {
     probe_device_count() > 0
 }
 
+/// Which vendor's runtime build.rs actually linked — from `OUT_DIR/vendor.rs`,
+/// written on every `cuda`-feature build (empty string when no toolchain was
+/// found, which [`status`] renders as "not linked").
+#[cfg(feature = "cuda")]
+mod vendor {
+    include!(concat!(env!("OUT_DIR"), "/vendor.rs"));
+}
+
+/// The linked backend's identity string: `"CUDA (NVIDIA)"`, `"HIP (AMD ROCm)"`,
+/// or `""` when the `cuda` feature was on but no toolchain was found at build
+/// time (and when the feature is off). Machine-consumable where [`status`] is
+/// the human line — `devices::Vendor::backend_compiled` matches a *present*
+/// GPU's vendor against this, because "built with the cuda feature" stopped
+/// implying "built for NVIDIA" the day the HIP branch landed.
+pub fn linked_backend() -> &'static str {
+    #[cfg(feature = "cuda")]
+    {
+        vendor::BACKEND
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        ""
+    }
+}
+
 /// Human-readable backend status for startup logging.
 pub fn status() -> &'static str {
     #[cfg(feature = "cuda")]
     {
-        "CUDA backend linked (c/backend_cuda.cu)"
+        match vendor::BACKEND {
+            "" => "GPU backend NOT linked — toolchain missing at build time (nvcc/hipcc; set CUDA_HOME or ROCM_PATH)",
+            other => other,
+        }
     }
     #[cfg(not(feature = "cuda"))]
     {
-        "CUDA backend not built — rebuild with `--features cuda` on an NVIDIA host"
+        "GPU backend not built — rebuild with `--features cuda` on a host with nvcc or hipcc"
     }
 }
 
@@ -248,6 +281,25 @@ pub fn init(devices: &[i32]) -> i32 {
 #[cfg(not(feature = "cuda"))]
 pub fn init(_devices: &[i32]) -> i32 {
     0
+}
+
+/// Set the device SwiGLU clamp (`swiglu_limit`, 0 = off) for every expert path,
+/// then read it back to prove the set took effect. Returns `true` exactly when
+/// the backend is linked and the live value equals the request (after the
+/// kernel's own sanitizing: non-positive or absurd values read back as 0).
+/// A non-positive `limit` is the unclamped historical behaviour, and setting it
+/// must also report `true` on a linked backend — 0 is a value, not a failure.
+#[cfg(feature = "cuda")]
+pub fn set_swiglu_limit(limit: f32) -> bool {
+    // SAFETY: plain setters over a process-global float; always safe to call.
+    unsafe { ffi::coli_cuda_set_swiglu_limit(limit) };
+    let live = unsafe { ffi::coli_cuda_swiglu_limit() };
+    let want = if limit > 0.0 && limit < 1e30 { limit } else { 0.0 };
+    live.to_bits() == want.to_bits() && !vendor::BACKEND.is_empty()
+}
+#[cfg(not(feature = "cuda"))]
+pub fn set_swiglu_limit(_limit: f32) -> bool {
+    false
 }
 
 /// Release all CUDA device contexts and resources. Safe to call once at teardown;
@@ -431,9 +483,15 @@ impl GpuExpert {
             Ok(t) => t,
             Err(e) => {
                 // The failed call left nothing queued, but `g`'s copy may still be
-                // in flight; drain before freeing its device memory.
-                if let Err(sync_error) = stream_sync(device) {
-                    eprintln!("[cuda] failed to synchronize interrupted expert upload: {sync_error}");
+                // in flight; drain before freeing its device memory. The drain is
+                // best-effort — the upload error is the one the caller needs — but
+                // a failed sync is still reported rather than discarded: freeing a
+                // tensor under an in-flight copy is exactly what the sync prevents.
+                if let Err(sync_err) = stream_sync(device) {
+                    peregrine_core::note_advisory_err(
+                        "cuda stream_sync before tensor free (failed async upload)",
+                        &sync_err,
+                    );
                 }
                 free_tensor(g);
                 return Err(e);
@@ -442,8 +500,12 @@ impl GpuExpert {
         let d = match upload_tensor_i4_async(device, down.0, down.1, inter, hidden) {
             Ok(t) => t,
             Err(e) => {
-                if let Err(sync_error) = stream_sync(device) {
-                    eprintln!("[cuda] failed to synchronize interrupted expert upload: {sync_error}");
+                // Same drain: `g` and `u` may both have copies in flight.
+                if let Err(sync_err) = stream_sync(device) {
+                    peregrine_core::note_advisory_err(
+                        "cuda stream_sync before tensor free (failed async upload)",
+                        &sync_err,
+                    );
                 }
                 free_tensor(g);
                 free_tensor(u);
@@ -586,9 +648,25 @@ pub fn pin_stats() -> PinStats {
 /// CUDA can then DMA those same bytes to the device, with no copy in between.
 /// Returns whether the pin took.
 ///
+/// **This is the `peregrine_io::set_pin_hook` callback and nothing else.** Its
+/// actual contract is the hook's contract — `peregrine_io::AlignedBuf` calls it
+/// with the base and length of an allocation it has just made, and calls
+/// [`unpin_host`] with the same pair from its own `Drop`, while the pages are
+/// still mapped. It lives here rather than in `peregrine-model` because that
+/// crate denies `unsafe`, and this is FFI.
+///
 /// # Safety
-/// `ptr` must address a live allocation of `len` bytes. It must stay mapped
-/// at the same address until a successful pin is released with [`unpin_host`].
+/// The hook protocol above is what discharges these obligations; any other
+/// caller must uphold them itself. `ptr` must be the base of a live host
+/// allocation of exactly `len` bytes that stays mapped at the same address
+/// until [`unpin_host`] is called on the same pair (registration symmetry) —
+/// the driver walks page tables for the whole range, so registering a dangling,
+/// freed, or mis-sized range is undefined behavior.
+///
+/// Failure is ordinary rather than exceptional, which is why it returns `bool`
+/// instead of an error: a declined buffer costs the pinned lane and nothing
+/// else — the pageable upload path still works. See [`pin_stats`] for what does
+/// and does not cause a refusal.
 pub unsafe fn pin_host(ptr: *mut u8, len: usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if len < MIN_PIN_BYTES {
@@ -607,10 +685,13 @@ pub unsafe fn pin_host(ptr: *mut u8, len: usize) -> bool {
     }
 }
 
-/// Release a successful [`pin_host`] registration.
+/// Undo a [`pin_host`]. Same contract: a `peregrine_io::set_pin_hook` callback,
+/// called from `AlignedBuf::drop` while the pages are still mapped.
 ///
 /// # Safety
-/// The original allocation and its registration must still be live.
+/// `ptr`/`len` must be a pair [`pin_host`] was called with and returned `true`
+/// for, and the range must still be mapped — unregistering freed memory is
+/// undefined.
 pub unsafe fn unpin_host(ptr: *mut u8, len: usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     // SAFETY: the hook contract — a pointer `pin_host` returned true for, still
@@ -1367,6 +1448,73 @@ mod gpu_tests {
         assert!(
             worst / scale < 5e-3,
             "device dense MLP must match the CPU SwiGLU (worst {worst:.3e}, scale {scale:.3e})"
+        );
+        Ok(())
+    }
+
+    /// The device SwiGLU clamp must match the CPU `Mlp::swiglu` clamp it unlocks
+    /// the GPU tier for: gate clamps to `<= limit`, up to `[-limit, limit]`.
+    ///
+    /// Tolerance, not bit-identity: device `expf` and host `exp` may differ by a
+    /// ULP, exactly as the dense-MLP test above documents. What must hold is the
+    /// *clamp boundary* — pre-activations past ±10 take the clamped path, and a
+    /// 15.0 gate reads as 10.0, which no ULP can fake. Resets the process-global
+    /// limit to 0 before returning (including on assertion failure paths via the
+    /// early returns below being `Ok` skips only) so the graph tests sharing
+    /// this process keep their unclamped assumption.
+    #[test]
+    fn the_device_swiglu_clamp_matches_the_cpu_clamp() -> Result<(), Error> {
+        use std::os::raw::c_void;
+        let _g = gpu_guard();
+        if init(&[0]) < 1 {
+            return Ok(());
+        }
+        // Gate/up values straddling the ±10 boundary, plus exact-boundary hits.
+        let gate: Vec<f32> = vec![-15.0, -10.0, -9.5, -1.0, 0.0, 3.25, 10.0, 10.5, 25.0, -0.0];
+        let up: Vec<f32> = vec![12.0, -10.0, 9.75, 40.0, 0.5, -11.0, 10.0, -25.0, 1.0, -0.0];
+        let n = gate.len();
+        let silu = |v: f32| v / (1.0 + (-v).exp());
+        let want: Vec<f32> =
+            gate.iter().zip(&up).map(|(&g, &u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect();
+        // Sanity: the clamp actually moves these values — without it the test
+        // would pass against the old kernel and prove nothing.
+        let plain: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
+        assert!(
+            plain.iter().zip(&want).any(|(a, b)| (a - b).abs() > 1.0),
+            "fixture must straddle the clamp boundary"
+        );
+
+        assert!(set_swiglu_limit(10.0), "linked backend must take the clamp");
+        let nb = n * 4;
+        // SAFETY: two n-float device buffers on device 0.
+        let (g_dev, u_dev) = unsafe {
+            (
+                ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
+                ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
+            )
+        };
+        assert!(!g_dev.is_null() && !u_dev.is_null(), "device alloc");
+        // The launch status is captured, not asserted, until the global limit is
+        // reset below: a panic here would leave limit 10 set for every later
+        // GPU test in this process, turning one red test into a cascade.
+        // SAFETY: both destinations hold `nb` bytes; sources hold `n` f32.
+        let (status, out) = unsafe {
+            ffi::coli_cuda_pipe_upload(0, g_dev as *mut c_void, gate.as_ptr() as *const c_void, nb);
+            ffi::coli_cuda_pipe_upload(0, u_dev as *mut c_void, up.as_ptr() as *const c_void, nb);
+            let status = ffi::coli_cuda_pipe_silu_mul(0, g_dev, u_dev, n);
+            let mut out = vec![0f32; n];
+            ffi::coli_cuda_pipe_download(0, g_dev as *const c_void, out.as_mut_ptr() as *mut c_void, nb);
+            ffi::coli_cuda_pipe_free(0, g_dev as *mut c_void);
+            ffi::coli_cuda_pipe_free(0, u_dev as *mut c_void);
+            (status, out)
+        };
+        assert!(set_swiglu_limit(0.0), "reset must take");
+        assert_eq!(status, 1, "clamped silu_mul launch");
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let worst = out.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            worst / scale < 1e-4,
+            "device clamp must match CPU clamp (worst {worst:.3e}, scale {scale:.3e})"
         );
         Ok(())
     }
@@ -2353,14 +2501,14 @@ mod gpu_tests {
             return Ok(());
         }
         let before = pin_stats();
-        // SAFETY: the allocation remains mapped until after unpin below.
+        // SAFETY: `ptr` is a live, still-mapped allocation of exactly LEN bytes,
+        // unregistered (or never registered) before it is freed below.
         let pinned = unsafe { pin_host(ptr, LEN) };
         let after = pin_stats();
         if pinned {
             assert_eq!(after.buffers, before.buffers + 1, "a pinned buffer must be counted");
             assert_eq!(after.bytes, before.bytes + LEN as u64, "its bytes must be counted");
-            // SAFETY: pin accepted this allocation, which is still live.
-            assert!(unsafe { unpin_host(ptr, LEN) });
+// SAFETY: same still-mapped pair `pin_host` just accepted.
             let end = pin_stats();
             assert_eq!(end.buffers, before.buffers, "unpin must give the count back");
             assert_eq!(end.bytes, before.bytes, "unpin must give the bytes back");
@@ -2387,8 +2535,10 @@ mod gpu_tests {
     fn pin_host_declines_small_buffers_without_calling_the_driver() {
         let before = pin_stats();
         let mut small = [0u8; 64];
-        // SAFETY: the live buffer is below the minimum registration size.
-        assert!(!unsafe { pin_host(small.as_mut_ptr(), small.len()) }, "a 64-byte buffer must be declined");
+        // SAFETY: the pointer is never dereferenced here — `len < MIN_PIN_BYTES`
+        // is declined by policy before any registration is attempted.
+        let pinned = unsafe { pin_host(small.as_mut_ptr(), small.len()) };
+        assert!(!pinned, "a 64-byte buffer must be declined");
         let after = pin_stats();
         assert_eq!(after, before, "a policy refusal must not touch the driver or the counters");
     }
@@ -2397,6 +2547,18 @@ mod gpu_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `devices::Vendor::backend_compiled` string-matches against this, so the
+    /// set of identities build.rs can write is a contract, not a convention —
+    /// a renamed banner would silently un-drive every GPU.
+    #[test]
+    fn linked_backend_is_one_of_the_three_known_identities() {
+        assert!(
+            matches!(linked_backend(), "" | "CUDA (NVIDIA)" | "HIP (AMD ROCm)"),
+            "unknown backend identity {:?}",
+            linked_backend()
+        );
+    }
 
     #[test]
     fn stub_reports_unavailable_without_feature() {

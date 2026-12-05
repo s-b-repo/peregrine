@@ -21,7 +21,10 @@ pub struct QtMeta {
 
 /// Decode f32 scales from their little-endian byte region.
 fn scales_from_bytes(s: &[u8]) -> Vec<f32> {
-    s.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    // `as_chunks` (not `chunks_exact`) so each group is a real `[u8; 4]` the
+    // compiler can hand to `from_le_bytes` directly; the trailing partial group
+    // (`.1`) is discarded, matching `chunks_exact`'s behavior exactly.
+    s.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
 /// Rebuild one quantized weight from its streamed weight-bytes + scale-bytes.
@@ -46,5 +49,8 @@ pub fn mlp_from_segments(metas: &[QtMeta; 3], bufs: &[(Vec<u8>, Vec<u8>); 3]) ->
         gate: qt_from_raw(metas[0], &bufs[0].0, &bufs[0].1)?,
         up: qt_from_raw(metas[1], &bufs[1].0, &bufs[1].1)?,
         down: qt_from_raw(metas[2], &bufs[2].0, &bufs[2].1)?,
+        // This crate is the M4 GLM-5.2 scheduler; no clamped-SwiGLU model
+        // routes through it (Glm5Next streams via `concurrent.rs`).
+        limit: 0.0,
     })
 }

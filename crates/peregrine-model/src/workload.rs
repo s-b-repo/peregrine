@@ -38,8 +38,15 @@ pub fn classify_str(tail: &str) -> TokenClass {
     if tail.trim().is_empty() {
         return TokenClass::Prose;
     }
-    let (mut alpha, mut digits, mut punct, mut brace_curly, mut brace_paren, mut brace_bracket, mut ws) =
-        (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let (
+        mut alpha,
+        mut digits,
+        mut punct,
+        mut brace_curly,
+        mut brace_paren,
+        mut brace_bracket,
+        mut ws,
+    ) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     let mut math_ops = 0u32;
     for ch in tail.chars() {
         match ch {
@@ -89,13 +96,22 @@ mod tests {
 
     #[test]
     fn classify_json_and_code() {
-        assert_eq!(classify_str(r#"{"key": "value", "n": 42}"#), TokenClass::Json);
-        assert_eq!(classify_str("fn foo(x: i32) -> i32 { x + 1 }"), TokenClass::Code);
+        assert_eq!(
+            classify_str(r#"{"key": "value", "n": 42}"#),
+            TokenClass::Json
+        );
+        assert_eq!(
+            classify_str("fn foo(x: i32) -> i32 { x + 1 }"),
+            TokenClass::Code
+        );
     }
 
     #[test]
     fn classify_math_and_prose() {
         assert_eq!(classify_str("2 + 3 = 5 and 6 * 7 = 42"), TokenClass::Math);
-        assert_eq!(classify_str("The quick brown fox jumps over the lazy dog."), TokenClass::Prose);
+        assert_eq!(
+            classify_str("The quick brown fox jumps over the lazy dog."),
+            TokenClass::Prose
+        );
     }
 }

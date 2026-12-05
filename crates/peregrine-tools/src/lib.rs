@@ -44,12 +44,20 @@ pub fn read_routes(path: &Path) -> Result<Vec<Vec<Vec<i32>>>, Error> {
         let mut cur: Vec<Vec<i32>> = Vec::new();
         let mut last: Option<usize> = None;
         for f in frames {
-            let Some(layer) = f.get("layer").and_then(|l| l.as_u64()).map(|l| l as usize) else { continue };
+            let Some(layer) = f.get("layer").and_then(|l| l.as_u64()).map(|l| l as usize) else {
+                continue;
+            };
             // A frame with no `experts` array is malformed, not empty — skip it
             // rather than recording a routed set of nothing, which would read
             // downstream as "this layer routed no experts at this position".
-            let Some(ids) = f.get("experts").and_then(|e| e.as_array()) else { continue };
-            let ids: Vec<i32> = ids.iter().filter_map(|e| e.as_i64()).map(|e| e as i32).collect();
+            let Some(ids) = f.get("experts").and_then(|e| e.as_array()) else {
+                continue;
+            };
+            let ids: Vec<i32> = ids
+                .iter()
+                .filter_map(|e| e.as_i64())
+                .map(|e| e as i32)
+                .collect();
             if last.is_some_and(|l| layer <= l) {
                 out.push(std::mem::take(&mut cur));
             }
@@ -64,16 +72,24 @@ pub fn read_routes(path: &Path) -> Result<Vec<Vec<Vec<i32>>>, Error> {
         }
         return Ok(out);
     }
-    let arr = v.as_array().ok_or_else(|| Error::Format("routes JSON is not an array".to_string()))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| Error::Format("routes JSON is not an array".to_string()))?;
     let mut out: Vec<Vec<Vec<i32>>> = Vec::with_capacity(arr.len());
     for forward in arr {
-        let layers = forward.as_array().ok_or_else(|| Error::Format("forward is not an array".to_string()))?;
+        let layers = forward
+            .as_array()
+            .ok_or_else(|| Error::Format("forward is not an array".to_string()))?;
         let mut ls: Vec<Vec<i32>> = Vec::with_capacity(layers.len());
         for layer in layers {
-            let ids = layer.as_array().ok_or_else(|| Error::Format("layer is not an array".to_string()))?;
+            let ids = layer
+                .as_array()
+                .ok_or_else(|| Error::Format("layer is not an array".to_string()))?;
             let mut es: Vec<i32> = Vec::with_capacity(ids.len());
             for id in ids {
-                let n = id.as_i64().ok_or_else(|| Error::Format("expert id is not an integer".to_string()))?;
+                let n = id
+                    .as_i64()
+                    .ok_or_else(|| Error::Format("expert id is not an integer".to_string()))?;
                 es.push(n as i32);
             }
             ls.push(es);
@@ -104,10 +120,15 @@ pub fn order_experts(trace: &[Vec<Vec<i32>>], method: &str) -> Result<Vec<Vec<i3
 /// full trace. `matrix[a][b]` = number of forwards where both `a` and `b` were
 /// routed. Uses a HashMap to keep memory proportional to the observed expert
 /// set, not the vocabulary.
-pub fn build_cooccurrence(trace: &[Vec<Vec<i32>>], layer: usize) -> HashMap<i32, HashMap<i32, u32>> {
+pub fn build_cooccurrence(
+    trace: &[Vec<Vec<i32>>],
+    layer: usize,
+) -> HashMap<i32, HashMap<i32, u32>> {
     let mut w: HashMap<i32, HashMap<i32, u32>> = HashMap::new();
     for forward in trace {
-        let Some(set) = forward.get(layer) else { continue };
+        let Some(set) = forward.get(layer) else {
+            continue;
+        };
         for &a in set {
             if a < 0 {
                 continue;
@@ -204,7 +225,14 @@ pub fn louvain_blocks(w: &HashMap<i32, HashMap<i32, u32>>) -> Vec<Vec<i32>> {
     // Degree (sum of edge weights) per node, and total graph weight (2m).
     let node_deg: HashMap<i32, u64> = nodes
         .iter()
-        .map(|&n| (n, w.get(&n).map(|r| r.values().map(|&x| x as u64).sum::<u64>()).unwrap_or(0)))
+        .map(|&n| {
+            (
+                n,
+                w.get(&n)
+                    .map(|r| r.values().map(|&x| x as u64).sum::<u64>())
+                    .unwrap_or(0),
+            )
+        })
         .collect();
     let two_m: u64 = node_deg.values().sum();
     if two_m == 0 {
@@ -286,8 +314,11 @@ pub fn louvain_blocks(w: &HashMap<i32, HashMap<i32, u32>>) -> Vec<Vec<i32>> {
             .iter()
             .filter_map(|&n| {
                 let row = w.get(&n)?;
-                let restricted: HashMap<i32, u32> =
-                    row.iter().filter(|(&nb, _)| members.contains(&nb)).map(|(&k, &v)| (k, v)).collect();
+                let restricted: HashMap<i32, u32> = row
+                    .iter()
+                    .filter(|(&nb, _)| members.contains(&nb))
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
                 Some((n, restricted))
             })
             .collect();
@@ -324,7 +355,9 @@ pub fn spectral_order(w: &HashMap<i32, HashMap<i32, u32>>) -> Vec<i32> {
     let mut adj = vec![0f64; n * n];
     let mut deg = vec![0f64; n];
     for (&a, row) in w {
-        let (Some(&ia), true) = (index.get(&a), true) else { continue };
+        let (Some(&ia), true) = (index.get(&a), true) else {
+            continue;
+        };
         for (&b, &wt) in row {
             if let Some(&ib) = index.get(&b) {
                 adj[ia * n + ib] = wt as f64;
@@ -338,7 +371,9 @@ pub fn spectral_order(w: &HashMap<i32, HashMap<i32, u32>>) -> Vec<i32> {
     // second-smallest — the Fiedler vector.
     let c = deg.iter().fold(0f64, |m, &d| m.max(d)) + 1.0;
     // Deterministic non-constant start: alternating pattern indexed by position.
-    let mut v: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+    let mut v: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+        .collect();
     for _ in 0..200 {
         // deflate: remove the constant-vector component
         let mean: f64 = v.iter().sum::<f64>() / n as f64;
@@ -366,7 +401,11 @@ pub fn spectral_order(w: &HashMap<i32, HashMap<i32, u32>>) -> Vec<i32> {
     // Order by Fiedler value; ties (including whole disconnected components with
     // near-equal values) break by ascending expert id for determinism.
     let mut order: Vec<(i32, f64)> = nodes.iter().map(|&id| (id, v[index[&id]])).collect();
-    order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    order.sort_by(|a, b| {
+        a.1.partial_cmp(&b.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     order.into_iter().map(|(id, _)| id).collect()
 }
 
@@ -432,7 +471,8 @@ fn hilbert_d(side: u32, mut x: u32, mut y: u32) -> u64 {
 /// weight. Deterministic first-improvement scan, bounded at 8 full passes.
 /// The objective never decreases; returns the final objective value.
 pub fn two_opt(order: &mut [i32], w: &HashMap<i32, HashMap<i32, u32>>) -> u64 {
-    let weight = |a: i32, b: i32| -> u64 { w.get(&a).and_then(|r| r.get(&b)).copied().unwrap_or(0) as u64 };
+    let weight =
+        |a: i32, b: i32| -> u64 { w.get(&a).and_then(|r| r.get(&b)).copied().unwrap_or(0) as u64 };
     let n = order.len();
     if n < 4 {
         return (1..n).map(|i| weight(order[i - 1], order[i])).sum();
@@ -443,9 +483,17 @@ pub fn two_opt(order: &mut [i32], w: &HashMap<i32, HashMap<i32, u32>>) -> u64 {
         for i in 1..n - 1 {
             for j in i + 1..n {
                 let before = weight(order[i - 1], order[i])
-                    + if j + 1 < n { weight(order[j], order[j + 1]) } else { 0 };
+                    + if j + 1 < n {
+                        weight(order[j], order[j + 1])
+                    } else {
+                        0
+                    };
                 let after = weight(order[i - 1], order[j])
-                    + if j + 1 < n { weight(order[i], order[j + 1]) } else { 0 };
+                    + if j + 1 < n {
+                        weight(order[i], order[j + 1])
+                    } else {
+                        0
+                    };
                 if after > before {
                     order[i..=j].reverse();
                     improved = true;
@@ -495,13 +543,14 @@ pub fn assign_tiers(
     // A community's byte cost is now the sum of its members', not a count times
     // a constant. `.max(1)` per expert, not once over the total, so a single
     // expert the container cannot size cannot make a whole community free.
-    let block_bytes = |b: &Vec<i32>| -> u64 {
-        b.iter().map(|&e| bytes_of(e).max(1)).sum()
-    };
+    let block_bytes = |b: &Vec<i32>| -> u64 { b.iter().map(|&e| bytes_of(e).max(1)).sum() };
     // greedy by heat density, deterministic tie-break by first expert id
     let density = |b: &Vec<i32>| -> (u64, i32) {
         let h: u64 = b.iter().map(|e| heat.get(e).copied().unwrap_or(0)).sum();
-        (h * 1_000_000 / block_bytes(b).max(1), -b.first().copied().unwrap_or(0))
+        (
+            h * 1_000_000 / block_bytes(b).max(1),
+            -b.first().copied().unwrap_or(0),
+        )
     };
     blocks.sort_by_key(|b| std::cmp::Reverse(density(b)));
     let mut vram: Vec<i32> = Vec::new();
@@ -608,8 +657,14 @@ fn routed_set(trace: &[Vec<Vec<i32>>], pos: usize, layer: usize) -> BTreeSet<i32
 /// Positions whose routed set is empty (dense layers, or a layer the trace
 /// never exercised) are skipped rather than counted as zero-overlap, which
 /// would silently drag the mean toward 0.
-pub fn consecutive_overlap(trace: &[Vec<Vec<i32>>], layer: usize, n_experts: usize) -> OverlapStats {
-    let sets: Vec<BTreeSet<i32>> = (0..trace.len()).map(|p| routed_set(trace, p, layer)).collect();
+pub fn consecutive_overlap(
+    trace: &[Vec<Vec<i32>>],
+    layer: usize,
+    n_experts: usize,
+) -> OverlapStats {
+    let sets: Vec<BTreeSet<i32>> = (0..trace.len())
+        .map(|p| routed_set(trace, p, layer))
+        .collect();
     let (mut pairs, mut sum_ov, mut sum_ja, mut sum_sz, mut sz_n) = (0u64, 0f64, 0f64, 0f64, 0u64);
     for s in &sets {
         if !s.is_empty() {
@@ -629,12 +684,23 @@ pub fn consecutive_overlap(trace: &[Vec<Vec<i32>>], layer: usize, n_experts: usi
         pairs += 1;
     }
     let mean_set_size = if sz_n > 0 { sum_sz / sz_n as f64 } else { 0.0 };
-    let independent_null =
-        if n_experts > 0 { (mean_set_size / n_experts as f64).min(1.0) } else { 0.0 };
+    let independent_null = if n_experts > 0 {
+        (mean_set_size / n_experts as f64).min(1.0)
+    } else {
+        0.0
+    };
     OverlapStats {
         pairs,
-        mean_overlap: if pairs > 0 { sum_ov / pairs as f64 } else { 0.0 },
-        mean_jaccard: if pairs > 0 { sum_ja / pairs as f64 } else { 0.0 },
+        mean_overlap: if pairs > 0 {
+            sum_ov / pairs as f64
+        } else {
+            0.0
+        },
+        mean_jaccard: if pairs > 0 {
+            sum_ja / pairs as f64
+        } else {
+            0.0
+        },
         mean_set_size,
         independent_null,
     }
@@ -826,7 +892,10 @@ fn within_across(labels: &[usize], cores: &[BTreeSet<(usize, i32)>]) -> (f64, f6
             }
         }
     }
-    (if wn == 0 { 0.0 } else { ws / wn as f64 }, if an == 0 { 0.0 } else { a_s / an as f64 })
+    (
+        if wn == 0 { 0.0 } else { ws / wn as f64 },
+        if an == 0 { 0.0 } else { a_s / an as f64 },
+    )
 }
 
 /// Compare same-domain against cross-domain core similarity. `halves` is
@@ -842,15 +911,24 @@ pub fn separate_domains(
     let mut uniq: Vec<&String> = names.clone();
     uniq.sort();
     uniq.dedup();
-    let labels: Vec<usize> = names.iter().map(|n| uniq.iter().position(|u| u == n).unwrap_or(0)).collect();
-    let cores: Vec<BTreeSet<(usize, i32)>> =
-        halves.iter().map(|(_, t)| core_of(&slot_counts(t), core_k)).collect();
+    let labels: Vec<usize> = names
+        .iter()
+        .map(|n| uniq.iter().position(|u| u == n).unwrap_or(0))
+        .collect();
+    let cores: Vec<BTreeSet<(usize, i32)>> = halves
+        .iter()
+        .map(|(_, t)| core_of(&slot_counts(t), core_k))
+        .collect();
     let (within, across) = within_across(&labels, &cores);
 
     // Null: the same halves, the same positional drift, domain membership
     // permuted. xorshift64 so it is reproducible from `seed` without a
     // dependency — this crate links peregrine-core and serde_json only.
-    let mut st = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+    let mut st = if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    };
     let mut next = move || {
         st ^= st << 13;
         st ^= st >> 7;
@@ -866,13 +944,24 @@ pub fn separate_domains(
         let (w, a) = within_across(&perm, &cores);
         samples.push(w - a);
     }
-    let null_mean = if samples.is_empty() { 0.0 } else { samples.iter().sum::<f64>() / samples.len() as f64 };
+    let null_mean = if samples.is_empty() {
+        0.0
+    } else {
+        samples.iter().sum::<f64>() / samples.len() as f64
+    };
     let null_sd = if samples.len() < 2 {
         0.0
     } else {
-        (samples.iter().map(|v| (v - null_mean).powi(2)).sum::<f64>() / (samples.len() - 1) as f64).sqrt()
+        (samples.iter().map(|v| (v - null_mean).powi(2)).sum::<f64>() / (samples.len() - 1) as f64)
+            .sqrt()
     };
-    DomainSeparation { core_k, within, across, null_mean, null_sd }
+    DomainSeparation {
+        core_k,
+        within,
+        across,
+        null_mean,
+        null_sd,
+    }
 }
 
 /// Per-**pair** report: every domain pair's gap, at one core size.
@@ -897,10 +986,16 @@ pub fn format_domain_separation(
     let mut out = String::new();
     for n in &names {
         let chunks = halves.iter().filter(|(m, _)| m == n).count();
-        let pos: usize = halves.iter().filter(|(m, _)| m == n).map(|(_, t)| t.len()).sum();
+        let pos: usize = halves
+            .iter()
+            .filter(|(m, _)| m == n)
+            .map(|(_, t)| t.len())
+            .sum();
         out.push_str(&format!("{n:12} {chunks} chunks, {pos} positions\n"));
     }
-    out.push_str(&format!("\nlabel-permuted null over {reps} reps, seed {seed}\n"));
+    out.push_str(&format!(
+        "\nlabel-permuted null over {reps} reps, seed {seed}\n"
+    ));
     out.push_str("within = same-label chunk pairs, across = cross-label chunk pairs\n");
 
     for &k in ks {
@@ -929,9 +1024,13 @@ pub fn format_domain_separation(
     }
     out.push_str("\nreading it: a positive gap means same-label chunks resemble each other more\n");
     out.push_str("than cross-label chunks. That is NOT by itself specialization — chunks of one\n");
-    out.push_str("document are also adjacent, and positional drift alone produces a gap clearing\n");
+    out.push_str(
+        "document are also adjacent, and positional drift alone produces a gap clearing\n",
+    );
     out.push_str("z >= 2 (routing has 34.7% consecutive-position overlap against a 3.1% null).\n");
-    out.push_str("Compare each cross-domain pair against a same-domain, different-document pair:\n");
+    out.push_str(
+        "Compare each cross-domain pair against a same-domain, different-document pair:\n",
+    );
     out.push_str("only the excess over that control is a domain effect.\n");
     out
 }
@@ -939,11 +1038,20 @@ pub fn format_domain_separation(
 pub fn format_route_stats(trace: &[Vec<Vec<i32>>], n_experts: usize) -> String {
     let n_layers = trace.iter().map(|f| f.len()).max().unwrap_or(0);
     let mut out = String::new();
-    out.push_str(&format!("positions={} layers={} experts/layer={}\n", trace.len(), n_layers, n_experts));
+    out.push_str(&format!(
+        "positions={} layers={} experts/layer={}\n",
+        trace.len(),
+        n_layers,
+        n_experts
+    ));
 
     // Sparse layers only: a dense layer routes nothing and would report 0.0.
     let sparse: Vec<usize> = (0..n_layers)
-        .filter(|&l| trace.iter().any(|f| f.get(l).is_some_and(|s| !s.is_empty())))
+        .filter(|&l| {
+            trace
+                .iter()
+                .any(|f| f.get(l).is_some_and(|s| !s.is_empty()))
+        })
         .collect();
     let (mut ov, mut ja, mut null, mut sz) = (0f64, 0f64, 0f64, 0f64);
     for &l in &sparse {
@@ -956,9 +1064,17 @@ pub fn format_route_stats(trace: &[Vec<Vec<i32>>], n_experts: usize) -> String {
     let d = sparse.len().max(1) as f64;
     out.push_str("\nconsecutive-token routing overlap (mean over sparse layers)\n");
     out.push_str(&format!("  routed set size   {:.1}\n", sz / d));
-    out.push_str(&format!("  overlap |A∩B|/|A| {:.4}  ({:.2}%)\n", ov / d, 100.0 * ov / d));
+    out.push_str(&format!(
+        "  overlap |A∩B|/|A| {:.4}  ({:.2}%)\n",
+        ov / d,
+        100.0 * ov / d
+    ));
     out.push_str(&format!("  jaccard           {:.4}\n", ja / d));
-    out.push_str(&format!("  independence null {:.4}  ({:.2}%)\n", null / d, 100.0 * null / d));
+    out.push_str(&format!(
+        "  independence null {:.4}  ({:.2}%)\n",
+        null / d,
+        100.0 * null / d
+    ));
     out.push_str(
         "  NOTE: this is a routing statistic. It is NOT the 0.6% in benchmarks.md,\n\
          \x20       which is a warm-cache hit rate (58/9600 at a 10 GB cache).\n",
@@ -1019,7 +1135,9 @@ pub fn apply_layout_with(
     use peregrine_core::{pack, SafeTensors};
     let st = SafeTensors::open(model_dir).ctx(|| format!("open {}", model_dir.display()))?;
     if st.paths().len() != 1 {
-        return Err(Error::Format("apply_layout supports single-shard checkpoints only".to_string()));
+        return Err(Error::Format(
+            "apply_layout supports single-shard checkpoints only".to_string(),
+        ));
     }
     // Rank map: (layer, expert) → schedule position; unlisted experts keep
     // their relative position after the listed ones.
@@ -1055,12 +1173,15 @@ pub fn apply_layout_with(
     for &(_, _, _, i) in &keys {
         let t = &st.tensors()[i];
         let mut raw = vec![0u8; t.uncompressed_nbytes as usize];
-        st.read_raw_by_index(i, &mut raw).ctx(|| format!("read '{}'", t.name))?;
+        st.read_raw_by_index(i, &mut raw)
+            .ctx(|| format!("read '{}'", t.name))?;
         let dtype_str = match t.dtype {
             peregrine_core::Dtype::F32 => "F32",
             peregrine_core::Dtype::Bf16 => "BF16",
             peregrine_core::Dtype::F16 => "F16",
             peregrine_core::Dtype::U8 => "U8",
+            peregrine_core::Dtype::F8E4M3 => "F8_E4M3",
+            peregrine_core::Dtype::I64 => "I64",
         };
         let mut b = pack::Blob::new(t.name.clone(), dtype_str, t.shape.clone(), raw);
         b.compression = t.compression;
@@ -1087,7 +1208,8 @@ pub fn apply_layout_with(
     let written = tmp.join("model.safetensors");
     {
         let f = std::fs::File::open(&written).ctx(|| format!("open {}", written.display()))?;
-        f.sync_all().ctx(|| format!("fsync {}", written.display()))?;
+        f.sync_all()
+            .ctx(|| format!("fsync {}", written.display()))?;
     }
     peregrine_core::commit_atomic(&written, &model_dir.join("model.safetensors"))
         .ctx(|| "swap relayout in".to_string())?;
@@ -1115,7 +1237,13 @@ mod tests {
 
     /// Build a trace: `positions` positions, each routing `k` ids per sparse
     /// layer, drawn from `pool` with a deterministic walk.
-    fn synth(positions: usize, layers: usize, k: usize, pool: &[i32], seed: u64) -> Vec<Vec<Vec<i32>>> {
+    fn synth(
+        positions: usize,
+        layers: usize,
+        k: usize,
+        pool: &[i32],
+        seed: u64,
+    ) -> Vec<Vec<Vec<i32>>> {
         let mut st = seed | 1;
         let mut next = move || {
             st ^= st << 13;
@@ -1130,7 +1258,9 @@ mod tests {
                         if l == 0 {
                             return Vec::new(); // a dense layer routes nothing
                         }
-                        (0..k).map(|_| pool[(next() % pool.len() as u64) as usize]).collect()
+                        (0..k)
+                            .map(|_| pool[(next() % pool.len() as u64) as usize])
+                            .collect()
                     })
                     .collect()
             })
@@ -1149,24 +1279,40 @@ mod tests {
         // design, not of the data. Eight items is the minimum that resolves.
         let halves = |name: &str, pool: &[i32], seed: u64| {
             let t = synth(240, layers, 4, pool, seed);
-            split_contiguous(&t, 4).into_iter().map(|h| (name.to_string(), h)).collect::<Vec<_>>()
+            split_contiguous(&t, 4)
+                .into_iter()
+                .map(|h| (name.to_string(), h))
+                .collect::<Vec<_>>()
         };
 
         // Disjoint pools: same-domain halves must resemble each other more.
         let mut d: Vec<(String, Vec<Vec<Vec<i32>>>)> = halves("a", &a, 11);
         d.extend(halves("b", &b, 22));
         let sep = separate_domains(&d, 100, 200, 0x5EED);
-        assert!(sep.null_sd > 0.0, "null had no spread — the permutation is not permuting");
+        assert!(
+            sep.null_sd > 0.0,
+            "null had no spread — the permutation is not permuting"
+        );
         let z = sep.z().unwrap_or(0.0);
-        assert!(sep.gap() > 0.0, "disjoint pools must give within > across; gap={:.4}", sep.gap());
-        assert!(z >= 2.0, "disjoint pools must resolve as a domain effect; z={z:.2}");
+        assert!(
+            sep.gap() > 0.0,
+            "disjoint pools must give within > across; gap={:.4}",
+            sep.gap()
+        );
+        assert!(
+            z >= 2.0,
+            "disjoint pools must resolve as a domain effect; z={z:.2}"
+        );
 
         // One pool split into two "domains": nothing to find.
         let mut n: Vec<(String, Vec<Vec<Vec<i32>>>)> = halves("x", &a, 33);
         n.extend(halves("y", &a, 44));
         let flat = separate_domains(&n, 100, 200, 0x5EED);
         let z2 = flat.z().unwrap_or(0.0);
-        assert!(z2.abs() < 2.0, "one pool split two ways must read as unresolved; z={z2:.2}");
+        assert!(
+            z2.abs() < 2.0,
+            "one pool split two ways must read as unresolved; z={z2:.2}"
+        );
     }
 
     #[test]
@@ -1214,7 +1360,11 @@ mod tests {
             })
             .collect();
         let q = split_contiguous(&drift, 8);
-        assert_eq!(q.len(), 8, "eight contiguous chunks — enough items for the null to resolve with");
+        assert_eq!(
+            q.len(),
+            8,
+            "eight contiguous chunks — enough items for the null to resolve with"
+        );
         // First half of the document called one domain, second half the other.
         // The split is purely positional, so any "difference" is drift.
         let labelled: Vec<(String, Vec<Vec<Vec<i32>>>)> = q
@@ -1239,13 +1389,21 @@ mod tests {
         // Every count equal: without the `(layer, expert)` tie-break the core
         // would follow HashMap iteration order and no comparison would
         // reproduce.
-        let flat: Vec<Vec<Vec<i32>>> = (0..4).map(|_| vec![Vec::new(), vec![9, 8, 7, 6, 5]]).collect();
-        let t = vec![("f".to_string(), flat.clone()), ("f".to_string(), flat.clone()), ("g".to_string(), flat.clone()), ("g".to_string(), flat)];
+        let flat: Vec<Vec<Vec<i32>>> = (0..4)
+            .map(|_| vec![Vec::new(), vec![9, 8, 7, 6, 5]])
+            .collect();
+        let t = vec![
+            ("f".to_string(), flat.clone()),
+            ("f".to_string(), flat.clone()),
+            ("g".to_string(), flat.clone()),
+            ("g".to_string(), flat),
+        ];
         let first = separate_domains(&t, 3, 8, 1);
         for _ in 0..5 {
             let again = separate_domains(&t, 3, 8, 1);
             assert!(
-                (again.within - first.within).abs() < 1e-12 && (again.across - first.across).abs() < 1e-12,
+                (again.within - first.within).abs() < 1e-12
+                    && (again.across - first.across).abs() < 1e-12,
                 "core selection must not depend on hash order"
             );
         }
@@ -1322,7 +1480,10 @@ mod tests {
         // 8 experts of 256 → an independent draw would share 8/256 = 3.125%.
         // This is the number a measured overlap has to be read against; the
         // repo's "0.6%" is a cache hit rate and cannot be compared to it.
-        let t = vec![vec![vec![0, 1, 2, 3, 4, 5, 6, 7]], vec![vec![8, 9, 10, 11, 12, 13, 14, 15]]];
+        let t = vec![
+            vec![vec![0, 1, 2, 3, 4, 5, 6, 7]],
+            vec![vec![8, 9, 10, 11, 12, 13, 14, 15]],
+        ];
         let s = consecutive_overlap(&t, 0, 256);
         assert!((s.mean_set_size - 8.0).abs() < 1e-12);
         assert!((s.independent_null - 8.0 / 256.0).abs() < 1e-12);
@@ -1331,7 +1492,10 @@ mod tests {
         let neg = vec![vec![vec![1, -1, 2]], vec![vec![1, -1, 2]]];
         let s = consecutive_overlap(&neg, 0, 0);
         assert!((s.mean_set_size - 2.0).abs() < 1e-12);
-        assert_eq!(s.independent_null, 0.0, "pool 0 means no null, not a divide by zero");
+        assert_eq!(
+            s.independent_null, 0.0,
+            "pool 0 means no null, not a divide by zero"
+        );
     }
 
     #[test]
@@ -1343,7 +1507,10 @@ mod tests {
         let sparse = consecutive_overlap(&t, 0, 16);
         let dense = consecutive_overlap(&t, 1, 16);
         assert!((sparse.mean_overlap - 1.0).abs() < 1e-12);
-        assert_eq!(dense.pairs, 0, "a layer that never routes contributes no pairs");
+        assert_eq!(
+            dense.pairs, 0,
+            "a layer that never routes contributes no pairs"
+        );
         assert_eq!(dense.mean_overlap, 0.0);
     }
 
@@ -1352,12 +1519,18 @@ mod tests {
         // Identical sets every position → the union never grows: 1.0 for any w.
         let same = vec![vec![vec![1, 2]]; 8];
         for w in [2usize, 3, 6] {
-            assert!((union_growth_consecutive(&same, 0, w) - 1.0).abs() < 1e-12, "w={w}");
+            assert!(
+                (union_growth_consecutive(&same, 0, w) - 1.0).abs() < 1e-12,
+                "w={w}"
+            );
         }
         // Fully disjoint sets → the union is exactly w times one position.
         let disj: Vec<Vec<Vec<i32>>> = (0..8).map(|i| vec![vec![i * 2, i * 2 + 1]]).collect();
         for w in [2usize, 3, 4] {
-            assert!((union_growth_consecutive(&disj, 0, w) - w as f64).abs() < 1e-12, "w={w}");
+            assert!(
+                (union_growth_consecutive(&disj, 0, w) - w as f64).abs() < 1e-12,
+                "w={w}"
+            );
         }
     }
 
@@ -1377,22 +1550,39 @@ mod tests {
     fn union_growth_strided_is_deterministic_and_spreads() {
         // Period-2 alternation: consecutive positions are disjoint (growth 2),
         // but a stride of 2 lands on the same set every time (growth 1).
-        let t: Vec<Vec<Vec<i32>>> =
-            (0..8).map(|i| vec![if i % 2 == 0 { vec![1, 2] } else { vec![3, 4] }]).collect();
+        let t: Vec<Vec<Vec<i32>>> = (0..8)
+            .map(|i| vec![if i % 2 == 0 { vec![1, 2] } else { vec![3, 4] }])
+            .collect();
         assert!((union_growth_consecutive(&t, 0, 2) - 2.0).abs() < 1e-12);
-        assert!((union_growth_strided(&t, 0, 4) - 1.0).abs() < 1e-12, "stride 2 hits one phase");
+        assert!(
+            (union_growth_strided(&t, 0, 4) - 1.0).abs() < 1e-12,
+            "stride 2 hits one phase"
+        );
         // Same trace, same answer — the stride is derived, never sampled.
-        assert_eq!(union_growth_strided(&t, 0, 4), union_growth_strided(&t, 0, 4));
+        assert_eq!(
+            union_growth_strided(&t, 0, 4),
+            union_growth_strided(&t, 0, 4)
+        );
     }
 
     #[test]
     fn route_stats_report_distinguishes_itself_from_the_cache_hit_rate() {
         // The whole point of the report is that it is not the 0.6% figure, so
         // the disclaimer is part of the contract, not decoration.
-        let t = vec![vec![vec![1, 2, 3]], vec![vec![2, 3, 4]], vec![vec![3, 4, 5]]];
+        let t = vec![
+            vec![vec![1, 2, 3]],
+            vec![vec![2, 3, 4]],
+            vec![vec![3, 4, 5]],
+        ];
         let s = format_route_stats(&t, 64);
-        assert!(s.contains("warm-cache hit rate"), "report must disown the 0.6% gloss");
-        assert!(s.contains("independence null"), "a measured overlap is meaningless without its null");
+        assert!(
+            s.contains("warm-cache hit rate"),
+            "report must disown the 0.6% gloss"
+        );
+        assert!(
+            s.contains("independence null"),
+            "a measured overlap is meaningless without its null"
+        );
         assert!(s.contains("union growth"));
         assert!(s.contains("positions=3"));
     }
@@ -1421,18 +1611,31 @@ mod tests {
 
     #[test]
     fn two_opt_never_decreases_objective_and_is_deterministic() {
-        let trace = vec![vec![vec![1, 2]], vec![vec![2, 3]], vec![vec![3, 4]], vec![vec![1, 4]]];
+        let trace = vec![
+            vec![vec![1, 2]],
+            vec![vec![2, 3]],
+            vec![vec![3, 4]],
+            vec![vec![1, 4]],
+        ];
         let w = build_cooccurrence(&trace, 0);
         let weight = |o: &[i32]| -> u64 {
             (1..o.len())
-                .map(|i| w.get(&o[i - 1]).and_then(|r| r.get(&o[i])).copied().unwrap_or(0) as u64)
+                .map(|i| {
+                    w.get(&o[i - 1])
+                        .and_then(|r| r.get(&o[i]))
+                        .copied()
+                        .unwrap_or(0) as u64
+                })
                 .sum()
         };
         // deliberately bad starting order
         let mut order = vec![1, 3, 2, 4];
         let before = weight(&order);
         let after = two_opt(&mut order, &w);
-        assert!(after >= before, "2-opt must not lower the objective ({before} → {after})");
+        assert!(
+            after >= before,
+            "2-opt must not lower the objective ({before} → {after})"
+        );
         let mut order2 = vec![1, 3, 2, 4];
         two_opt(&mut order2, &w);
         assert_eq!(order, order2, "deterministic");
@@ -1456,7 +1659,11 @@ mod tests {
         assert_eq!(a, b, "deterministic");
         let mut sorted = a.clone();
         sorted.sort_unstable();
-        assert_eq!(sorted, vec![1, 2, 3, 10, 11, 12, 20, 21], "a permutation of all experts");
+        assert_eq!(
+            sorted,
+            vec![1, 2, 3, 10, 11, 12, 20, 21],
+            "a permutation of all experts"
+        );
     }
 
     #[test]
@@ -1469,8 +1676,9 @@ mod tests {
             trace.push(vec![vec![10, 11, 12]]);
         }
         let w = build_cooccurrence(&trace, 0);
-        let heat: HashMap<i32, u64> =
-            [(1, 100), (2, 90), (3, 80), (10, 5), (11, 4), (12, 3)].into_iter().collect();
+        let heat: HashMap<i32, u64> = [(1, 100), (2, 90), (3, 80), (10, 5), (11, 4), (12, 3)]
+            .into_iter()
+            .collect();
         // `|_| 10` is the old scalar behavior, so this pins that a uniform
         // container plans exactly as it always did.
         let (vram, ram) = assign_tiers(&w, &heat, |_| 10, 30, 30);
@@ -1495,22 +1703,31 @@ mod tests {
             trace.push(vec![vec![10, 11, 12]]);
         }
         let w = build_cooccurrence(&trace, 0);
-        let heat: HashMap<i32, u64> =
-            [(1, 100), (2, 90), (3, 80), (10, 5), (11, 4), (12, 3)].into_iter().collect();
+        let heat: HashMap<i32, u64> = [(1, 100), (2, 90), (3, 80), (10, 5), (11, 4), (12, 3)]
+            .into_iter()
+            .collect();
         // The hot community is stored at a wider precision — 30 bytes each — and
         // the cold one at 10. A VRAM budget of 30 fits the cold community only.
         let bytes_of = |e: i32| if (1..=3).contains(&e) { 30 } else { 10 };
         let (vram, _ram) = assign_tiers(&w, &heat, bytes_of, 30, 0);
         let mut v = vram.clone();
         v.sort_unstable();
-        assert_eq!(v, vec![10, 11, 12], "the community that actually fits is the one placed");
+        assert_eq!(
+            v,
+            vec![10, 11, 12],
+            "the community that actually fits is the one placed"
+        );
 
         // Same graph, same heat, same budget, uniform sizing → the *other*
         // answer. If these two ever agree, the closure has stopped being read.
         let (uniform_vram, _) = assign_tiers(&w, &heat, |_| 10, 30, 0);
         let mut uv = uniform_vram.clone();
         uv.sort_unstable();
-        assert_eq!(uv, vec![1, 2, 3], "uniform sizing places the hot community — and overcommits");
+        assert_eq!(
+            uv,
+            vec![1, 2, 3],
+            "uniform sizing places the hot community — and overcommits"
+        );
     }
 
     #[test]
@@ -1527,9 +1744,18 @@ mod tests {
         let order = spectral_order(&w);
         assert_eq!(order.len(), 6);
         let idx = |x: i32| order.iter().position(|&y| y == x).unwrap_or(usize::MAX);
-        let (a_min, a_max) = ([1, 2, 3].iter().map(|&x| idx(x)).min().unwrap_or(0), [1, 2, 3].iter().map(|&x| idx(x)).max().unwrap_or(0));
-        let (b_min, b_max) = ([10, 11, 12].iter().map(|&x| idx(x)).min().unwrap_or(0), [10, 11, 12].iter().map(|&x| idx(x)).max().unwrap_or(0));
-        assert!(a_max < b_min || b_max < a_min, "cliques must be contiguous; got {order:?}");
+        let (a_min, a_max) = (
+            [1, 2, 3].iter().map(|&x| idx(x)).min().unwrap_or(0),
+            [1, 2, 3].iter().map(|&x| idx(x)).max().unwrap_or(0),
+        );
+        let (b_min, b_max) = (
+            [10, 11, 12].iter().map(|&x| idx(x)).min().unwrap_or(0),
+            [10, 11, 12].iter().map(|&x| idx(x)).max().unwrap_or(0),
+        );
+        assert!(
+            a_max < b_min || b_max < a_min,
+            "cliques must be contiguous; got {order:?}"
+        );
     }
 
     #[test]
@@ -1559,9 +1785,18 @@ mod tests {
         // contiguous prefixes/suffixes — the "min index of clique A > max index
         // of clique B" (or vice versa) test.
         let idx = |x: i32| order.iter().position(|&y| y == x).unwrap_or(usize::MAX);
-        let (a_min, a_max) = ([1, 2, 3].iter().map(|&n| idx(n)).min().unwrap_or(0), [1, 2, 3].iter().map(|&n| idx(n)).max().unwrap_or(0));
-        let (b_min, b_max) = ([10, 11, 12].iter().map(|&n| idx(n)).min().unwrap_or(0), [10, 11, 12].iter().map(|&n| idx(n)).max().unwrap_or(0));
-        assert!(a_max < b_min || b_max < a_min, "cliques must be contiguous; got {order:?}");
+        let (a_min, a_max) = (
+            [1, 2, 3].iter().map(|&n| idx(n)).min().unwrap_or(0),
+            [1, 2, 3].iter().map(|&n| idx(n)).max().unwrap_or(0),
+        );
+        let (b_min, b_max) = (
+            [10, 11, 12].iter().map(|&n| idx(n)).min().unwrap_or(0),
+            [10, 11, 12].iter().map(|&n| idx(n)).max().unwrap_or(0),
+        );
+        assert!(
+            a_max < b_min || b_max < a_min,
+            "cliques must be contiguous; got {order:?}"
+        );
     }
 
     #[test]
@@ -1573,8 +1808,15 @@ mod tests {
         let trace = vec![vec![vec![1, 2]], vec![vec![7]]];
         let w = build_cooccurrence(&trace, 0);
         let order = greedy_nearest_neighbor(&w);
-        assert!(order.contains(&7), "7 must be appended even though it has no edges");
-        assert_eq!(order.last().copied(), Some(7), "isolated experts land at the tail");
+        assert!(
+            order.contains(&7),
+            "7 must be appended even though it has no edges"
+        );
+        assert_eq!(
+            order.last().copied(),
+            Some(7),
+            "isolated experts land at the tail"
+        );
         assert!(order.contains(&1) && order.contains(&2));
     }
 }

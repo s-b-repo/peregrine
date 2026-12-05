@@ -37,8 +37,10 @@
 //! **Lower `--shard-bytes` on a small machine**; the output is a directory of
 //! shards either way, so shard size is a memory knob, not a format choice.
 
-use peregrine_core::pack::{quant_i2, quant_i2_g64, quant_i3_g64, quant_i4, quant_i4_grouped, quant_i8, QtView};
 use peregrine_core::config::Cfg;
+use peregrine_core::pack::{
+    quant_i2, quant_i2_g64, quant_i3_g64, quant_i4, quant_i4_grouped, quant_i8, QtView,
+};
 use peregrine_core::qt::{QtFmt, QtInfo};
 use peregrine_core::safetensors::SafeTensors;
 use peregrine_core::{Context, Error};
@@ -94,10 +96,12 @@ impl Target {
             Target::Int4 | Target::Int4Grouped(_) => o * i.div_ceil(2),
             Target::Int2 => o * i.div_ceil(4),
             Target::Int3G64 => {
-                o * i.div_ceil(peregrine_core::pack::I3_GROUP) * peregrine_core::pack::I3_GROUP_BYTES
+                o * i.div_ceil(peregrine_core::pack::I3_GROUP)
+                    * peregrine_core::pack::I3_GROUP_BYTES
             }
             Target::Int2G64 => {
-                o * i.div_ceil(peregrine_core::pack::I2G_GROUP) * peregrine_core::pack::I2G_GROUP_BYTES
+                o * i.div_ceil(peregrine_core::pack::I2G_GROUP)
+                    * peregrine_core::pack::I2G_GROUP_BYTES
             }
         }
     }
@@ -109,7 +113,8 @@ impl Target {
             Target::Int3G64 => o * i.div_ceil(peregrine_core::pack::I3_GROUP),
             // Two f32 per group: scale and zero-point, interleaved.
             Target::Int2G64 => {
-                o * i.div_ceil(peregrine_core::pack::I2G_GROUP) * peregrine_core::pack::I2G_SCALES_PER_GROUP
+                o * i.div_ceil(peregrine_core::pack::I2G_GROUP)
+                    * peregrine_core::pack::I2G_SCALES_PER_GROUP
             }
             _ => o,
         }
@@ -161,7 +166,14 @@ impl Target {
     /// be measuring itself.
     pub fn roundtrip(&self, w: &[f32], o: usize, i: usize) -> Vec<f32> {
         let (q, scale) = self.quantize(w, o, i);
-        let view = QtView { fmt: self.fmt(), o, i, gs: self.group_size(), q: &q, scale: &scale };
+        let view = QtView {
+            fmt: self.fmt(),
+            o,
+            i,
+            gs: self.group_size(),
+            q: &q,
+            scale: &scale,
+        };
         let mut out = vec![0f32; o * i];
         let mut row = vec![0f32; i];
         for r in 0..o {
@@ -205,16 +217,23 @@ impl HeatTier {
     /// this container was built for, and the array length is validated against
     /// it, which is the property that matters (a wrong-length array would
     /// misalign every layer).
-    pub fn from_route_stats(dir: &Path, n_layers: usize, n_experts: usize) -> Result<Vec<u32>, Error> {
+    pub fn from_route_stats(
+        dir: &Path,
+        n_layers: usize,
+        n_experts: usize,
+    ) -> Result<Vec<u32>, Error> {
         let path = dir.join("route_stats.json");
         let bytes = std::fs::read(&path).ctx(|| format!("read {}", path.display()))?;
-        let v: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| Error::Format(format!("route_stats.json: {e}")))?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Format(format!("route_stats.json: {e}")))?;
         let arr = v
             .get("heat")
             .and_then(|h| h.as_array())
             .ok_or_else(|| Error::Format("route_stats.json has no `heat` array".into()))?;
-        let mut heat: Vec<u32> = arr.iter().filter_map(|x| x.as_u64().map(|n| n as u32)).collect();
+        let mut heat: Vec<u32> = arr
+            .iter()
+            .filter_map(|x| x.as_u64().map(|n| n as u32))
+            .collect();
         let want = n_layers * n_experts;
         // The producer is one row longer than the consumer wants. `HeatTable` is
         // built `n_layers + 1` rows (`model.rs`) because the MTP head sits at
@@ -274,7 +293,10 @@ impl HeatTier {
         if total_w == 0.0 {
             return 1.0;
         }
-        let (hb, cb) = (self.hot.payload_bytes(o, i) as f64, self.cold.payload_bytes(o, i) as f64);
+        let (hb, cb) = (
+            self.hot.payload_bytes(o, i) as f64,
+            self.cold.payload_bytes(o, i) as f64,
+        );
         let share = hot_w / total_w;
         (share * hb + (1.0 - share) * cb) / cb
     }
@@ -356,13 +378,19 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 pub fn load_calib(path: &Path) -> Result<CalibWeights, Error> {
     let bytes = std::fs::read(path).ctx(|| format!("read {}", path.display()))?;
     let fp = fnv1a64(&bytes);
-    let v: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
     if v.get("version").and_then(|n| n.as_u64()) != Some(1) {
-        return Err(Error::Format(format!("{}: unsupported calibration version", path.display())));
+        return Err(Error::Format(format!(
+            "{}: unsupported calibration version",
+            path.display()
+        )));
     }
     if v.get("stat").and_then(|s| s.as_str()) != Some("mean_abs") {
-        return Err(Error::Format(format!("{}: unknown stat (this build reads mean_abs)", path.display())));
+        return Err(Error::Format(format!(
+            "{}: unknown stat (this build reads mean_abs)",
+            path.display()
+        )));
     }
     let hidden = v.get("hidden").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
     let arr = v
@@ -371,9 +399,9 @@ pub fn load_calib(path: &Path) -> Result<CalibWeights, Error> {
         .ok_or_else(|| Error::Format(format!("{}: no `layers` array", path.display())))?;
     let mut layers = Vec::with_capacity(arr.len());
     for (l, entry) in arr.iter().enumerate() {
-        let row = entry
-            .as_array()
-            .ok_or_else(|| Error::Format(format!("{}: layer {l} is not an array", path.display())))?;
+        let row = entry.as_array().ok_or_else(|| {
+            Error::Format(format!("{}: layer {l} is not an array", path.display()))
+        })?;
         if !row.is_empty() && row.len() != hidden {
             return Err(Error::Format(format!(
                 "{}: layer {l} has {} channels, header says hidden={hidden} — a mis-sized \
@@ -382,14 +410,24 @@ pub fn load_calib(path: &Path) -> Result<CalibWeights, Error> {
                 row.len()
             )));
         }
-        let vals: Vec<f32> = row.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect();
+        let vals: Vec<f32> = row
+            .iter()
+            .filter_map(|x| x.as_f64())
+            .map(|x| x as f32)
+            .collect();
         if vals.len() != row.len() {
-            return Err(Error::Format(format!("{}: layer {l} has non-numeric entries", path.display())));
+            return Err(Error::Format(format!(
+                "{}: layer {l} has non-numeric entries",
+                path.display()
+            )));
         }
         layers.push(vals);
     }
     if layers.iter().all(|l| l.is_empty()) {
-        return Err(Error::Format(format!("{}: every layer is empty — nothing to calibrate with", path.display())));
+        return Err(Error::Format(format!(
+            "{}: every layer is empty — nothing to calibrate with",
+            path.display()
+        )));
     }
     Ok(CalibWeights { layers, fp })
 }
@@ -471,8 +509,12 @@ const PROGRESS_FILE: &str = ".requant-progress.json";
 /// half-finished directory interleaves two bit-widths in one container, which
 /// then loads without complaint and computes garbage.
 fn params_fingerprint(plan: &Plan) -> String {
-    let mut s =
-        format!("target={} include={} shard_bytes={}", plan.target.label(), plan.include, plan.shard_bytes);
+    let mut s = format!(
+        "target={} include={} shard_bytes={}",
+        plan.target.label(),
+        plan.include,
+        plan.shard_bytes
+    );
     // Appended only when non-default, so directories written before these knobs
     // existed still match their recorded spelling and remain resumable.
     if plan.down != DownPolicy::Same {
@@ -506,8 +548,8 @@ fn read_progress(dir: &Path, plan: &Plan) -> Result<Progress, Error> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Progress::default()),
         Err(e) => return Err(Error::Io(e)),
     };
-    let v: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| Error::Format(format!("{PROGRESS_FILE}: {e}")))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Format(format!("{PROGRESS_FILE}: {e}")))?;
     let want = params_fingerprint(plan);
     let got = v.get("params").and_then(|p| p.as_str()).unwrap_or("");
     if got != want {
@@ -533,7 +575,8 @@ fn write_progress(dir: &Path, plan: &Plan, p: Progress) -> Result<(), Error> {
         "tensors_done": p.tensors_done,
         "shards": p.shards,
     });
-    let bytes = serde_json::to_vec_pretty(&v).map_err(|e| Error::Format(format!("progress: {e}")))?;
+    let bytes =
+        serde_json::to_vec_pretty(&v).map_err(|e| Error::Format(format!("progress: {e}")))?;
     peregrine_core::durable::write_atomic(&dir.join(PROGRESS_FILE), &bytes)
 }
 
@@ -586,12 +629,24 @@ impl ShardWriter {
 
     /// Shard file this index would produce — also the resume probe.
     pub fn shard_path(&self, index: usize) -> PathBuf {
-        self.dir.join(format!("{}-{index:05}.safetensors", self.prefix))
+        self.dir
+            .join(format!("{}-{index:05}.safetensors", self.prefix))
     }
 
-    pub fn push(&mut self, name: &str, dtype: &'static str, shape: Vec<i64>, bytes: Vec<u8>) -> Result<(), Error> {
+    pub fn push(
+        &mut self,
+        name: &str,
+        dtype: &'static str,
+        shape: Vec<i64>,
+        bytes: Vec<u8>,
+    ) -> Result<(), Error> {
         self.pending_bytes += bytes.len() as u64;
-        self.pending.push(Piece { name: name.to_string(), dtype, shape, bytes });
+        self.pending.push(Piece {
+            name: name.to_string(),
+            dtype,
+            shape,
+            bytes,
+        });
         if self.pending_bytes >= self.shard_bytes {
             self.flush()?;
         }
@@ -622,7 +677,8 @@ impl ShardWriter {
             .collect();
         let pending = &self.pending;
         crate::stwrite::write_streaming(&path, &self.meta, &pieces, |i, w| {
-            w.write_all(&pending[i].bytes).ctx(|| format!("write payload for '{}'", pending[i].name))
+            w.write_all(&pending[i].bytes)
+                .ctx(|| format!("write payload for '{}'", pending[i].name))
         })?;
         self.written.push(path);
         self.pending.clear();
@@ -701,7 +757,8 @@ pub fn plan_sizes(indir: &Path, plan: &Plan) -> Result<Report, Error> {
                             rep.tensors_calibrated += 1;
                         }
                     }
-                    rep.bytes_out += (target.payload_bytes(o, i) + target.scale_count(o, i) * 4) as u64;
+                    rep.bytes_out +=
+                        (target.payload_bytes(o, i) + target.scale_count(o, i) * 4) as u64;
                 }
                 None => {
                     rep.bytes_out += nbytes;
@@ -742,7 +799,12 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
         );
     }
     let mut scheme = match &plan.tier {
-        Some(t) => format!("heat-tiered hot={} cold={} hot_frac={}", t.hot.label(), t.cold.label(), t.hot_frac),
+        Some(t) => format!(
+            "heat-tiered hot={} cold={} hot_frac={}",
+            t.hot.label(),
+            t.cold.label(),
+            t.hot_frac
+        ),
         None => plan.target.label(),
     };
     if plan.down != DownPolicy::Same {
@@ -760,7 +822,10 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
     let mut w = ShardWriter::new(outdir, "out", plan.shard_bytes).with_metadata(vec![
         ("peregrine.requantize.scheme".into(), scheme),
         ("peregrine.requantize.include".into(), plan.include.clone()),
-        ("peregrine.requantize.source".into(), indir.display().to_string()),
+        (
+            "peregrine.requantize.source".into(),
+            indir.display().to_string(),
+        ),
         // Deliberately absent until measured: a `flip_rate` key. Stamping an
         // unmeasured one would be worse than none.
     ]);
@@ -769,7 +834,13 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
     let meta: Vec<(String, Vec<i64>, String)> = st
         .tensors()
         .iter()
-        .map(|t| (t.name.clone(), t.shape.clone(), format!("{:?}", t.dtype).to_uppercase()))
+        .map(|t| {
+            (
+                t.name.clone(),
+                t.shape.clone(),
+                format!("{:?}", t.dtype).to_uppercase(),
+            )
+        })
         .collect();
 
     let mut shards_seen = 0usize;
@@ -811,7 +882,14 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
                     st.read_raw(name, &mut q)?;
                     let mut scale = vec![0f32; info.scale_count as usize];
                     st.read_f32(&format!("{name}.qs"), &mut scale)?;
-                    let view = QtView { fmt: info.fmt, o, i, gs: info.gs as usize, q: &q, scale: &scale };
+                    let view = QtView {
+                        fmt: info.fmt,
+                        o,
+                        i,
+                        gs: info.gs as usize,
+                        q: &q,
+                        scale: &scale,
+                    };
 
                     // Dequantize row-by-row into a reusable scratch: peak RAM is
                     // one row plus the two packed copies, never a dense [o, i].
@@ -842,7 +920,12 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
                     let out_rb = (nq.len() / o.max(1)) as i64;
                     w.push(name, "U8", vec![o as i64, out_rb], nq)?;
                     let sc_bytes: Vec<u8> = nsc.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    w.push(&format!("{name}.qs"), "F32", vec![nsc.len() as i64], sc_bytes)?;
+                    w.push(
+                        &format!("{name}.qs"),
+                        "F32",
+                        vec![nsc.len() as i64],
+                        sc_bytes,
+                    )?;
                     continue;
                 }
                 None => {
@@ -878,17 +961,36 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
         // complete, so `tensors_done` is exactly what the shards on disk cover.
         if w.written.len() != shards_seen {
             shards_seen = w.written.len();
-            write_progress(outdir, plan, Progress { tensors_done: idx + 1, shards: w.index })?;
+            write_progress(
+                outdir,
+                plan,
+                Progress {
+                    tensors_done: idx + 1,
+                    shards: w.index,
+                },
+            )?;
         }
     }
     w.flush()?;
-    write_progress(outdir, plan, Progress { tensors_done: meta.len(), shards: w.index })?;
+    write_progress(
+        outdir,
+        plan,
+        Progress {
+            tensors_done: meta.len(),
+            shards: w.index,
+        },
+    )?;
 
     // A directory of shards is not a model. `Cfg::load` needs `config.json`, and
     // serving needs `tokenizer.json`; without them the output cannot be loaded at
     // all, and hand-copying a *mismatched* config silently decodes every expert
     // wrong, since `expert_dims` resolves logical [O, I] from it.
-    for side in ["config.json", "tokenizer.json", "generation_config.json", "tokenizer_config.json"] {
+    for side in [
+        "config.json",
+        "tokenizer.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+    ] {
         let src = indir.join(side);
         if src.exists() {
             std::fs::copy(&src, outdir.join(side)).ctx(|| format!("copy {side}"))?;
@@ -927,7 +1029,12 @@ fn check_writable(plan: &Plan, cfg: &Cfg) -> Result<(), Error> {
         DownPolicy::Target(t) => Some(t),
         _ => None,
     };
-    let targets = [Some(plan.target), down, plan.tier.as_ref().map(|t| t.hot), plan.tier.as_ref().map(|t| t.cold)];
+    let targets = [
+        Some(plan.target),
+        down,
+        plan.tier.as_ref().map(|t| t.hot),
+        plan.tier.as_ref().map(|t| t.cold),
+    ];
     if !targets.iter().flatten().any(|t| *t == Target::Int2G64) {
         return Ok(());
     }
@@ -1026,8 +1133,20 @@ fn expert_dims(name: &str, cfg: &Cfg) -> Option<(usize, usize)> {
 /// Note `.mlp.shared_experts.` does not contain the `.mlp.experts.` needle, so
 /// shared experts stay trunk here just as they are skipped there.
 pub fn expert_coords(name: &str) -> Option<(usize, usize)> {
-    let layer = name.split("model.layers.").nth(1)?.split('.').next()?.parse().ok()?;
-    let expert = name.split(".mlp.experts.").nth(1)?.split('.').next()?.parse().ok()?;
+    let layer = name
+        .split("model.layers.")
+        .nth(1)?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
+    let expert = name
+        .split(".mlp.experts.")
+        .nth(1)?
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
     Some((layer, expert))
 }
 
@@ -1064,9 +1183,17 @@ mod tests {
         assert_eq!(Target::parse("int4"), Some(Target::Int4));
         assert_eq!(Target::parse("int8"), Some(Target::Int8));
         assert_eq!(Target::parse("int4-g64"), Some(Target::Int4Grouped(64)));
-        assert_eq!(Target::parse("int4-g63"), None, "group size must be a multiple of 16");
+        assert_eq!(
+            Target::parse("int4-g63"),
+            None,
+            "group size must be a multiple of 16"
+        );
         assert_eq!(Target::parse("int3-g64"), Some(Target::Int3G64));
-        assert_eq!(Target::parse("int3"), None, "the group size is part of the format name");
+        assert_eq!(
+            Target::parse("int3"),
+            None,
+            "the group size is part of the format name"
+        );
         assert_eq!(Target::parse("nonsense"), None);
     }
 
@@ -1104,11 +1231,27 @@ mod tests {
             "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
         }))?;
         let p = "model.layers.4.mlp.experts.7.";
-        assert_eq!(expert_dims(&format!("{p}gate_proj.weight"), &cfg), Some((2048, 6144)));
-        assert_eq!(expert_dims(&format!("{p}up_proj.weight"), &cfg), Some((2048, 6144)));
-        assert_eq!(expert_dims(&format!("{p}down_proj.weight"), &cfg), Some((6144, 2048)));
-        assert_eq!(expert_dims("model.layers.4.self_attn.o_proj.weight", &cfg), None, "not an expert");
-        assert_eq!(expert_dims("model.layers.4.mlp.shared_experts.up_proj.weight", &cfg), None);
+        assert_eq!(
+            expert_dims(&format!("{p}gate_proj.weight"), &cfg),
+            Some((2048, 6144))
+        );
+        assert_eq!(
+            expert_dims(&format!("{p}up_proj.weight"), &cfg),
+            Some((2048, 6144))
+        );
+        assert_eq!(
+            expert_dims(&format!("{p}down_proj.weight"), &cfg),
+            Some((6144, 2048))
+        );
+        assert_eq!(
+            expert_dims("model.layers.4.self_attn.o_proj.weight", &cfg),
+            None,
+            "not an expert"
+        );
+        assert_eq!(
+            expert_dims("model.layers.4.mlp.shared_experts.up_proj.weight", &cfg),
+            None
+        );
         Ok(())
     }
 
@@ -1119,7 +1262,11 @@ mod tests {
         // engine's own reader rather than trusting the bytes we just wrote.
         let dir = std::env::temp_dir().join(format!("peregrine_requant_w_{}", std::process::id()));
         if let Err(e) = std::fs::remove_dir_all(&dir) {
-            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "stale fixture must be removable: {e}");
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "stale fixture must be removable: {e}"
+            );
         }
         let mut w = ShardWriter::new(&dir, "out", 1 << 30);
         let a: Vec<u8> = (0..=255u8).collect();
@@ -1144,15 +1291,29 @@ mod tests {
         // 3 layers x 4 experts, decaying heat: 100, 75, 50, 25 per layer.
         let n_experts = 4;
         let heat: Vec<u32> = (0..3).flat_map(|_| (0..4).map(|e| 100 - e * 25)).collect();
-        HeatTier { hot_frac, hot: Target::Int4, cold: Target::Int2, heat, n_experts }
+        HeatTier {
+            hot_frac,
+            hot: Target::Int4,
+            cold: Target::Int2,
+            heat,
+            n_experts,
+        }
     }
 
     #[test]
     fn heat_tiering_promotes_by_rank_within_a_layer() {
         let t = tier_fixture(0.25); // keep 1 of 4
-        assert_eq!(t.target_for(0, 0), Target::Int4, "hottest expert kept at int4");
+        assert_eq!(
+            t.target_for(0, 0),
+            Target::Int4,
+            "hottest expert kept at int4"
+        );
         for e in 1..4 {
-            assert_eq!(t.target_for(0, e), Target::Int2, "expert {e} is not in the hot quarter");
+            assert_eq!(
+                t.target_for(0, e),
+                Target::Int2,
+                "expert {e} is not in the hot quarter"
+            );
         }
         // Ranking is per layer, not global — layer 2's hottest is also promoted.
         assert_eq!(t.target_for(2, 0), Target::Int4);
@@ -1165,7 +1326,11 @@ mod tests {
         let mut t = tier_fixture(0.5);
         t.heat = vec![0; 12];
         for e in 0..4 {
-            assert_eq!(t.target_for(0, e), Target::Int2, "expert {e} has no heat to justify int4");
+            assert_eq!(
+                t.target_for(0, e),
+                Target::Int2,
+                "expert {e} has no heat to justify int4"
+            );
         }
     }
 
@@ -1178,7 +1343,10 @@ mod tests {
         let t = tier_fixture(0.25);
         let (o, i) = (2048usize, 6144usize);
         let ratio = t.weighted_ratio(o, i);
-        assert!(ratio > 1.3 && ratio < 1.5, "expected ~1.4x an all-int2 checkpoint, got {ratio}");
+        assert!(
+            ratio > 1.3 && ratio < 1.5,
+            "expected ~1.4x an all-int2 checkpoint, got {ratio}"
+        );
         // Sanity: promoting nothing is exactly the cold checkpoint.
         assert!((tier_fixture(0.0).weighted_ratio(o, i) - 1.0).abs() < 1e-9);
     }
@@ -1192,7 +1360,10 @@ mod tests {
         let (dir, out) = fixture_dirs("loadable")?;
         peregrine_model::testkit::build_tiny_model(&dir)?;
         let rep = requantize(&dir, &out, &Plan::default())?;
-        assert!(rep.sidecars.iter().any(|s| s == "config.json"), "config.json must travel with the shards");
+        assert!(
+            rep.sidecars.iter().any(|s| s == "config.json"),
+            "config.json must travel with the shards"
+        );
         assert!(out.join("config.json").exists(), "and actually be there");
         peregrine_core::config::Cfg::load(&out)?; // the check that used to fail
         std::fs::remove_dir_all(&dir)?;
@@ -1208,36 +1379,66 @@ mod tests {
         // directory that could not be opened at all.
         let (dir, out) = fixture_dirs("resume")?;
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let plan = Plan { shard_bytes: 4000, ..Plan::default() };
+        let plan = Plan {
+            shard_bytes: 4000,
+            ..Plan::default()
+        };
 
         let first = requantize(&dir, &out, &plan)?;
         assert!(first.shards > 1, "small budget must roll several shards");
         assert!(first.tensors_requantized > 0, "first run does the work");
 
         let again = requantize(&dir, &out, &plan)?;
-        assert_eq!(again.tensors_requantized, 0, "a completed run re-does nothing");
+        assert_eq!(
+            again.tensors_requantized, 0,
+            "a completed run re-does nothing"
+        );
         assert_eq!(again.shards, first.shards, "and adds no shards");
         // The decisive check: the directory is still openable, i.e. no tensor
         // name landed in two shards.
         let st = SafeTensors::open(&out)?;
-        assert!(!st.tensors().is_empty(), "output remains readable after a re-run");
+        assert!(
+            !st.tensors().is_empty(),
+            "output remains readable after a re-run"
+        );
 
         // A different scheme over the same directory must be refused, not merged.
-        let other = Plan { target: Target::Int8, ..plan.clone() };
+        let other = Plan {
+            target: Target::Int8,
+            ..plan.clone()
+        };
         let verdict = requantize(&dir, &out, &other);
-        assert!(verdict.is_err(), "changing the scheme mid-directory must not proceed");
+        assert!(
+            verdict.is_err(),
+            "changing the scheme mid-directory must not proceed"
+        );
         if let Err(e) = verdict {
             let msg = format!("{e}");
-            assert!(msg.contains("different settings"), "explains what clashed: {msg}");
+            assert!(
+                msg.contains("different settings"),
+                "explains what clashed: {msg}"
+            );
         }
 
         // The asymmetric knobs are part of the identity too: mixing a
         // `--down keep` continuation into a default-plan directory would
         // interleave two recipes just as surely as a changed --target.
-        let asym = Plan { down: DownPolicy::Keep, ..plan.clone() };
-        assert!(requantize(&dir, &out, &asym).is_err(), "changing --down mid-directory must not proceed");
-        let tail = Plan { keep_last_layers: 1, ..plan.clone() };
-        assert!(requantize(&dir, &out, &tail).is_err(), "changing --keep-last-layers mid-directory must not proceed");
+        let asym = Plan {
+            down: DownPolicy::Keep,
+            ..plan.clone()
+        };
+        assert!(
+            requantize(&dir, &out, &asym).is_err(),
+            "changing --down mid-directory must not proceed"
+        );
+        let tail = Plan {
+            keep_last_layers: 1,
+            ..plan.clone()
+        };
+        assert!(
+            requantize(&dir, &out, &tail).is_err(),
+            "changing --keep-last-layers mid-directory must not proceed"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1249,7 +1450,8 @@ mod tests {
         // otherwise it is a guess dressed as a forecast. Build a small container,
         // predict it, convert it, compare. (On the real GLM-5.2 shard both paths
         // report 2.69 GB -> 1.35 GB, 426 tensors.)
-        let dir = std::env::temp_dir().join(format!("peregrine_requant_dry_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_requant_dry_{}", std::process::id()));
         let out = dir.with_extension("out");
         for d in [&dir, &out] {
             if let Err(e) = std::fs::remove_dir_all(d) {
@@ -1257,13 +1459,25 @@ mod tests {
             }
         }
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let plan = Plan { target: Target::Int2, ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int2,
+            ..Plan::default()
+        };
         let predicted = plan_sizes(&dir, &plan)?;
         let actual = requantize(&dir, &out, &plan)?;
-        assert_eq!(predicted.tensors_total, actual.tensors_total, "tensor count");
-        assert_eq!(predicted.tensors_requantized, actual.tensors_requantized, "requantized count");
+        assert_eq!(
+            predicted.tensors_total, actual.tensors_total,
+            "tensor count"
+        );
+        assert_eq!(
+            predicted.tensors_requantized, actual.tensors_requantized,
+            "requantized count"
+        );
         assert_eq!(predicted.bytes_in, actual.bytes_in, "input bytes");
-        assert_eq!(predicted.bytes_out, actual.bytes_out, "predicted output bytes must be exact");
+        assert_eq!(
+            predicted.bytes_out, actual.bytes_out,
+            "predicted output bytes must be exact"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1287,27 +1501,63 @@ mod tests {
         let name = |l: usize| format!("model.layers.{l}.mlp.experts.0.gate_proj.weight");
 
         // Head layer takes the override; an ordinary expert layer does not.
-        let plan = Plan { target: Target::Int4, mtp_target: Some(Target::Int2), ..Plan::default() };
-        assert_eq!(plan_target(&plan, &name(head), &cfg), Some(Target::Int2), "the head layer takes --mtp-target");
-        assert_eq!(plan_target(&plan, &name(1), &cfg), Some(Target::Int4), "an ordinary layer keeps --target");
+        let plan = Plan {
+            target: Target::Int4,
+            mtp_target: Some(Target::Int2),
+            ..Plan::default()
+        };
+        assert_eq!(
+            plan_target(&plan, &name(head), &cfg),
+            Some(Target::Int2),
+            "the head layer takes --mtp-target"
+        );
+        assert_eq!(
+            plan_target(&plan, &name(1), &cfg),
+            Some(Target::Int4),
+            "an ordinary layer keeps --target"
+        );
 
         // …even when the keep window covers it, and even under --down keep,
         // both of which would otherwise claim that layer.
-        let covered =
-            Plan { keep_last_layers: 2, down: DownPolicy::Keep, mtp_target: Some(Target::Int2), ..plan.clone() };
+        let covered = Plan {
+            keep_last_layers: 2,
+            down: DownPolicy::Keep,
+            mtp_target: Some(Target::Int2),
+            ..plan.clone()
+        };
         assert_eq!(
             plan_target(&covered, &name(head), &cfg),
             Some(Target::Int2),
             "an override naming one layer must beat a window that merely covers it"
         );
         let down = format!("model.layers.{head}.mlp.experts.0.down_proj.weight");
-        assert_eq!(plan_target(&covered, &down, &cfg), Some(Target::Int2), "the override covers all three projections");
+        assert_eq!(
+            plan_target(&covered, &down, &cfg),
+            Some(Target::Int2),
+            "the override covers all three projections"
+        );
         // Without the override the window still wins, as it always did.
-        let windowed = Plan { keep_last_layers: 2, mtp_target: None, ..plan.clone() };
-        assert_eq!(plan_target(&windowed, &name(head), &cfg), None, "no override: the keep window is unchanged");
+        let windowed = Plan {
+            keep_last_layers: 2,
+            mtp_target: None,
+            ..plan.clone()
+        };
+        assert_eq!(
+            plan_target(&windowed, &name(head), &cfg),
+            None,
+            "no override: the keep window is unchanged"
+        );
 
         // And it actually converts: the head layer shrinks, layer 1 does not.
-        let rep = requantize(&dir, &out, &Plan { target: Target::Int4, mtp_target: Some(Target::Int2), ..Plan::default() })?;
+        let rep = requantize(
+            &dir,
+            &out,
+            &Plan {
+                target: Target::Int4,
+                mtp_target: Some(Target::Int2),
+                ..Plan::default()
+            },
+        )?;
         assert!(rep.tensors_requantized > 0);
         let (src, dst) = (SafeTensors::open(&dir)?, SafeTensors::open(&out)?);
         let sz = |st: &SafeTensors, n: &str| st.uncompressed_nbytes(n).unwrap_or(0).max(0) as usize;
@@ -1329,7 +1579,11 @@ mod tests {
         // it would keep layers 1–2 instead and quantize the drafts' experts.
         let (dir, out) = fixture_dirs("keeplast")?;
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let plan = Plan { target: Target::Int2, keep_last_layers: 2, ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int2,
+            keep_last_layers: 2,
+            ..Plan::default()
+        };
         let rep = requantize(&dir, &out, &plan)?;
         assert!(rep.tensors_requantized > 0, "layer 1 must still convert");
 
@@ -1337,11 +1591,17 @@ mod tests {
         let dst = SafeTensors::open(&out)?;
         let mut kept = 0usize;
         for t in src.tensors() {
-            let Some((layer, _)) = expert_coords(&t.name) else { continue };
+            let Some((layer, _)) = expert_coords(&t.name) else {
+                continue;
+            };
             let n = src.uncompressed_nbytes(&t.name).unwrap_or(0).max(0) as usize;
             let m = dst.uncompressed_nbytes(&t.name).unwrap_or(0).max(0) as usize;
             if layer >= 2 {
-                assert_eq!(n, m, "{}: kept layer changed size, so it was rewritten", t.name);
+                assert_eq!(
+                    n, m,
+                    "{}: kept layer changed size, so it was rewritten",
+                    t.name
+                );
                 let mut a = vec![0u8; n];
                 let mut b = vec![0u8; m];
                 src.read_raw(&t.name, &mut a)?;
@@ -1354,7 +1614,10 @@ mod tests {
                 assert!(m < n, "{}: converted layer must have shrunk", t.name);
             }
         }
-        assert!(kept > 0, "fixture must actually have tail-layer experts to protect");
+        assert!(
+            kept > 0,
+            "fixture must actually have tail-layer experts to protect"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1364,7 +1627,11 @@ mod tests {
     fn down_keep_leaves_down_proj_untouched_while_gate_up_shrink() -> Result<(), Error> {
         let (dir, out) = fixture_dirs("downkeep")?;
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let plan = Plan { target: Target::Int2, down: DownPolicy::Keep, ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int2,
+            down: DownPolicy::Keep,
+            ..Plan::default()
+        };
         let rep = requantize(&dir, &out, &plan)?;
 
         let src = SafeTensors::open(&dir)?;
@@ -1389,9 +1656,15 @@ mod tests {
                 shrunk += 1;
             }
         }
-        assert!(kept_down > 0 && shrunk > 0, "fixture must exercise both arms");
+        assert!(
+            kept_down > 0 && shrunk > 0,
+            "fixture must exercise both arms"
+        );
         // The report reflects the split: only gate/up count as requantized.
-        assert_eq!(rep.tensors_requantized, shrunk, "kept down_proj must not be counted as requantized");
+        assert_eq!(
+            rep.tensors_requantized, shrunk,
+            "kept down_proj must not be counted as requantized"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1404,12 +1677,22 @@ mod tests {
         // and run the way the tier arm once did.
         let (dir, out) = fixture_dirs("dryasym")?;
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let plan =
-            Plan { target: Target::Int2, down: DownPolicy::Keep, keep_last_layers: 2, ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int2,
+            down: DownPolicy::Keep,
+            keep_last_layers: 2,
+            ..Plan::default()
+        };
         let predicted = plan_sizes(&dir, &plan)?;
         let actual = requantize(&dir, &out, &plan)?;
-        assert_eq!(predicted.tensors_requantized, actual.tensors_requantized, "requantized count");
-        assert_eq!(predicted.bytes_out, actual.bytes_out, "asymmetric prediction must be exact");
+        assert_eq!(
+            predicted.tensors_requantized, actual.tensors_requantized,
+            "requantized count"
+        );
+        assert_eq!(
+            predicted.bytes_out, actual.bytes_out,
+            "asymmetric prediction must be exact"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1420,7 +1703,10 @@ mod tests {
     /// the scale search provably moves on 16-wide ragged groups.
     fn tiny_calib(fp: u64) -> CalibWeights {
         let skew: Vec<f32> = (0..16).map(|k| if k == 0 { 1e6 } else { 1e-3 }).collect();
-        CalibWeights { layers: vec![Vec::new(), skew.clone(), skew.clone(), skew], fp }
+        CalibWeights {
+            layers: vec![Vec::new(), skew.clone(), skew.clone(), skew],
+            fp,
+        }
     }
 
     #[test]
@@ -1432,17 +1718,30 @@ mod tests {
         }
         peregrine_model::testkit::build_tiny_model(&dir)?;
 
-        let plain = Plan { target: Target::Int3G64, ..Plan::default() };
-        let cal = Plan { target: Target::Int3G64, calib: Some(tiny_calib(7)), ..Plan::default() };
+        let plain = Plan {
+            target: Target::Int3G64,
+            ..Plan::default()
+        };
+        let cal = Plan {
+            target: Target::Int3G64,
+            calib: Some(tiny_calib(7)),
+            ..Plan::default()
+        };
         let rep_plain = requantize(&dir, &out_plain, &plain)?;
         let rep_cal = requantize(&dir, &out_cal, &cal)?;
 
         // Same bytes, same tensor set — only the rounding objective differed.
-        assert_eq!(rep_plain.bytes_out, rep_cal.bytes_out, "the format must not change size");
+        assert_eq!(
+            rep_plain.bytes_out, rep_cal.bytes_out,
+            "the format must not change size"
+        );
         assert_eq!(rep_plain.tensors_requantized, rep_cal.tensors_requantized);
         assert_eq!(rep_plain.tensors_calibrated, 0);
         // gate/up on expert layers 1..=3: 3 layers × 4 experts × 2 projections.
-        assert_eq!(rep_cal.tensors_calibrated, 24, "every gate/up got the weights, nothing else");
+        assert_eq!(
+            rep_cal.tensors_calibrated, 24,
+            "every gate/up got the weights, nothing else"
+        );
 
         // The forecast counts calibrated tensors with the converter's own
         // predicate — drift here is the tier bug all over again.
@@ -1471,8 +1770,14 @@ mod tests {
                 gate_up_moved += 1;
             }
         }
-        assert!(down_same > 0, "fixture must have down_proj tensors to protect");
-        assert!(gate_up_moved > 0, "an extreme salient channel must move at least one gate/up rounding");
+        assert!(
+            down_same > 0,
+            "fixture must have down_proj tensors to protect"
+        );
+        assert!(
+            gate_up_moved > 0,
+            "an extreme salient channel must move at least one gate/up rounding"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out_plain)?;
         std::fs::remove_dir_all(&out_cal)?;
@@ -1485,7 +1790,11 @@ mod tests {
         peregrine_model::testkit::build_tiny_model(&dir)?;
 
         // Not int3-g64 → loud plan-time error, not a silently uncalibrated run.
-        let wrong = Plan { target: Target::Int2, calib: Some(tiny_calib(1)), ..Plan::default() };
+        let wrong = Plan {
+            target: Target::Int2,
+            calib: Some(tiny_calib(1)),
+            ..Plan::default()
+        };
         let msg = match requantize(&dir, &out, &wrong) {
             Err(e) => e.to_string(),
             Ok(_) => String::new(),
@@ -1494,12 +1803,29 @@ mod tests {
 
         // A finished calibrated run must refuse a re-run under different
         // calibration bytes — same interleaving hazard as a changed --target.
-        let cal_a = Plan { target: Target::Int3G64, calib: Some(tiny_calib(1)), ..Plan::default() };
+        let cal_a = Plan {
+            target: Target::Int3G64,
+            calib: Some(tiny_calib(1)),
+            ..Plan::default()
+        };
         requantize(&dir, &out, &cal_a)?;
-        let cal_b = Plan { target: Target::Int3G64, calib: Some(tiny_calib(2)), ..Plan::default() };
-        assert!(requantize(&dir, &out, &cal_b).is_err(), "a different calibration must not proceed");
-        let uncal = Plan { target: Target::Int3G64, ..Plan::default() };
-        assert!(requantize(&dir, &out, &uncal).is_err(), "dropping --calib must not proceed either");
+        let cal_b = Plan {
+            target: Target::Int3G64,
+            calib: Some(tiny_calib(2)),
+            ..Plan::default()
+        };
+        assert!(
+            requantize(&dir, &out, &cal_b).is_err(),
+            "a different calibration must not proceed"
+        );
+        let uncal = Plan {
+            target: Target::Int3G64,
+            ..Plan::default()
+        };
+        assert!(
+            requantize(&dir, &out, &uncal).is_err(),
+            "dropping --calib must not proceed either"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1525,11 +1851,21 @@ mod tests {
         assert!(cal.layers[0].is_empty() && cal.layers[3].is_empty());
         assert_eq!(cal.layers[1].len(), 16);
 
-        let plan = Plan { target: Target::Int3G64, calib: Some(cal), ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int3G64,
+            calib: Some(cal),
+            ..Plan::default()
+        };
         let predicted = plan_sizes(&dir, &plan)?;
         let rep = requantize(&dir, &out, &plan)?;
-        assert_eq!(rep.tensors_calibrated, 16, "layers 1–2 calibrate; dense and MTP fall back");
-        assert_eq!(predicted.tensors_calibrated, rep.tensors_calibrated, "forecast matches the run");
+        assert_eq!(
+            rep.tensors_calibrated, 16,
+            "layers 1–2 calibrate; dense and MTP fall back"
+        );
+        assert_eq!(
+            predicted.tensors_calibrated, rep.tensors_calibrated,
+            "forecast matches the run"
+        );
         peregrine_core::config::Cfg::load(&out)?;
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
@@ -1538,7 +1874,8 @@ mod tests {
 
     #[test]
     fn load_calib_accepts_the_sidecar_shape_and_refuses_mis_sized_layers() -> Result<(), Error> {
-        let dir = std::env::temp_dir().join(format!("peregrine_rq_calibjson_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_rq_calibjson_{}", std::process::id()));
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "stale fixture: {e}");
         }
@@ -1552,14 +1889,32 @@ mod tests {
         let c = load_calib(&p)?;
         assert_eq!(c.layers.len(), 3);
         assert!(c.layers[0].is_empty() && c.layers[1].len() == 4);
-        assert_ne!(c.fp, 0, "the sidecar bytes fingerprint the conversion identity");
+        assert_ne!(
+            c.fp, 0,
+            "the sidecar bytes fingerprint the conversion identity"
+        );
 
-        std::fs::write(&p, r#"{"version":2,"stat":"mean_abs","hidden":4,"layers":[[1,1,1,1]]}"#)?;
+        std::fs::write(
+            &p,
+            r#"{"version":2,"stat":"mean_abs","hidden":4,"layers":[[1,1,1,1]]}"#,
+        )?;
         assert!(load_calib(&p).is_err(), "unknown version must be refused");
-        std::fs::write(&p, r#"{"version":1,"stat":"mean_abs","hidden":4,"layers":[[1,1]]}"#)?;
-        assert!(load_calib(&p).is_err(), "a mis-sized layer would weight the wrong channels");
-        std::fs::write(&p, r#"{"version":1,"stat":"mean_abs","hidden":4,"layers":[[],[]]}"#)?;
-        assert!(load_calib(&p).is_err(), "an all-empty sidecar calibrates nothing");
+        std::fs::write(
+            &p,
+            r#"{"version":1,"stat":"mean_abs","hidden":4,"layers":[[1,1]]}"#,
+        )?;
+        assert!(
+            load_calib(&p).is_err(),
+            "a mis-sized layer would weight the wrong channels"
+        );
+        std::fs::write(
+            &p,
+            r#"{"version":1,"stat":"mean_abs","hidden":4,"layers":[[],[]]}"#,
+        )?;
+        assert!(
+            load_calib(&p).is_err(),
+            "an all-empty sidecar calibrates nothing"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -1578,7 +1933,8 @@ mod tests {
         // `.mlp.experts.` and a projection suffix. That is a guarantee worth
         // pinning: a future `include` widened to `.mlp.` must not quietly start
         // rewriting it.
-        let dir = std::env::temp_dir().join(format!("peregrine_requant_router_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_requant_router_{}", std::process::id()));
         let out = dir.with_extension("out");
         for d in [&dir, &out] {
             if let Err(e) = std::fs::remove_dir_all(d) {
@@ -1587,19 +1943,34 @@ mod tests {
         }
         peregrine_model::testkit::build_tiny_model(&dir)?;
         let src = SafeTensors::open(&dir)?;
-        let routers: Vec<String> =
-            src.tensors().iter().map(|t| t.name.clone()).filter(|n| n.contains(".mlp.gate")).collect();
-        assert!(!routers.is_empty(), "fixture must actually contain a router to protect");
+        let routers: Vec<String> = src
+            .tensors()
+            .iter()
+            .map(|t| t.name.clone())
+            .filter(|n| n.contains(".mlp.gate"))
+            .collect();
+        assert!(
+            !routers.is_empty(),
+            "fixture must actually contain a router to protect"
+        );
 
         // Deliberately hostile filter: `.mlp.` matches the router by substring.
-        let plan = Plan { target: Target::Int2, include: ".mlp.".into(), ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int2,
+            include: ".mlp.".into(),
+            ..Plan::default()
+        };
         requantize(&dir, &out, &plan)?;
 
         let dst = SafeTensors::open(&out)?;
         for name in &routers {
             let mut a = vec![0u8; src.uncompressed_nbytes(name).unwrap_or(0).max(0) as usize];
             let mut b = vec![0u8; dst.uncompressed_nbytes(name).unwrap_or(0).max(0) as usize];
-            assert_eq!(a.len(), b.len(), "{name}: size changed, so it was rewritten");
+            assert_eq!(
+                a.len(),
+                b.len(),
+                "{name}: size changed, so it was rewritten"
+            );
             src.read_raw(name, &mut a)?;
             dst.read_raw(name, &mut b)?;
             assert_eq!(a, b, "{name}: router bytes must survive byte-for-byte");
@@ -1620,26 +1991,47 @@ mod tests {
         for (o, i) in [(8usize, 128usize), (4, 192), (3, 100), (5, 1536)] {
             let w: Vec<f32> = (0..o * i).map(|k| (k % 23) as f32 * 0.1 - 1.0).collect();
             let (q, sc) = peregrine_core::pack::quant_i2_g64(&w, o, i);
-            assert_eq!(q.len(), Target::Int2G64.payload_bytes(o, i), "payload bytes for [{o},{i}]");
-            assert_eq!(sc.len(), Target::Int2G64.scale_count(o, i), "scale count for [{o},{i}]");
+            assert_eq!(
+                q.len(),
+                Target::Int2G64.payload_bytes(o, i),
+                "payload bytes for [{o},{i}]"
+            );
+            assert_eq!(
+                sc.len(),
+                Target::Int2G64.scale_count(o, i),
+                "scale count for [{o},{i}]"
+            );
         }
         // And it must be the cheapest scheme on offer at GLM-5.2 expert widths,
         // scales included — the whole reason to add it.
         let (o, i) = (1536usize, 5120usize);
         let bytes = |t: Target| t.payload_bytes(o, i) + t.scale_count(o, i) * 4;
-        assert!(bytes(Target::Int2G64) < bytes(Target::Int3G64), "int2-g64 must beat int3-g64");
-        assert!(bytes(Target::Int3G64) < bytes(Target::Int4), "int3-g64 must beat int4");
+        assert!(
+            bytes(Target::Int2G64) < bytes(Target::Int3G64),
+            "int2-g64 must beat int3-g64"
+        );
+        assert!(
+            bytes(Target::Int3G64) < bytes(Target::Int4),
+            "int3-g64 must beat int4"
+        );
         // **3.0 bits/weight, not 2.** The two f32 per group are 8 bytes per 64
         // values — a full extra bit/weight on top of the 2-bit payload. Pinned
         // here because "2-bit" describes the payload and the container is 50%
         // larger than that name suggests; an f16 scale pair would reach ~2.5.
         let bpw = 8.0 * bytes(Target::Int2G64) as f64 / (o * i) as f64;
-        assert!((2.9..3.1).contains(&bpw), "expected ~3.0 bits/weight, got {bpw:.3}");
+        assert!(
+            (2.9..3.1).contains(&bpw),
+            "expected ~3.0 bits/weight, got {bpw:.3}"
+        );
         // The saving against int4 is therefore ~25%, not the ~50% the payload
         // width alone implies — the same "count the scales" correction int3-g64
         // documents (12.7%, not 25%).
         let cut = 1.0 - bytes(Target::Int2G64) as f64 / bytes(Target::Int4) as f64;
-        assert!((0.20..0.30).contains(&cut), "expected ~25% smaller than int4, got {:.1}%", 100.0 * cut);
+        assert!(
+            (0.20..0.30).contains(&cut),
+            "expected ~25% smaller than int4, got {:.1}%",
+            100.0 * cut
+        );
     }
 
     #[test]
@@ -1649,7 +2041,8 @@ mod tests {
         // byte-and-scale-identical to grouped int4, so on a narrow model the
         // run must fail up front rather than produce something that decodes
         // garbage without complaint. The tiny fixture is 16 wide — one group.
-        let dir = std::env::temp_dir().join(format!("peregrine_requant_i2g_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_requant_i2g_{}", std::process::id()));
         let out = dir.with_extension("out");
         for d in [&dir, &out] {
             if let Err(e) = std::fs::remove_dir_all(d) {
@@ -1657,21 +2050,39 @@ mod tests {
             }
         }
         peregrine_model::testkit::build_tiny_model(&dir)?;
-        let plan = Plan { target: Target::Int2G64, ..Plan::default() };
+        let plan = Plan {
+            target: Target::Int2G64,
+            ..Plan::default()
+        };
         let msg = match requantize(&dir, &out, &plan) {
             Err(e) => e.to_string(),
             Ok(_) => String::new(),
         };
-        assert!(!msg.is_empty(), "a single-group int2-g64 run must refuse, not write an undetectable container");
-        assert!(msg.contains("two"), "the error must say what the requirement is: {msg}");
-        assert!(msg.contains("int3-g64"), "…and point at a format that does work: {msg}");
+        assert!(
+            !msg.is_empty(),
+            "a single-group int2-g64 run must refuse, not write an undetectable container"
+        );
+        assert!(
+            msg.contains("two"),
+            "the error must say what the requirement is: {msg}"
+        );
+        assert!(
+            msg.contains("int3-g64"),
+            "…and point at a format that does work: {msg}"
+        );
 
         // Every other target still converts the same fixture, so the guard is
         // specific to the format that needs it rather than a blanket refusal.
-        let ok = Plan { target: Target::Int3G64, ..Plan::default() };
+        let ok = Plan {
+            target: Target::Int3G64,
+            ..Plan::default()
+        };
         let predicted = plan_sizes(&dir, &ok)?;
         let actual = requantize(&dir, &out, &ok)?;
-        assert_eq!(predicted.bytes_out, actual.bytes_out, "int3-g64 prediction must be exact");
+        assert_eq!(
+            predicted.bytes_out, actual.bytes_out,
+            "int3-g64 prediction must be exact"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1681,7 +2092,11 @@ mod tests {
     fn the_shard_budget_rolls_files() -> Result<(), Error> {
         let dir = std::env::temp_dir().join(format!("peregrine_requant_r_{}", std::process::id()));
         if let Err(e) = std::fs::remove_dir_all(&dir) {
-            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "stale fixture must be removable: {e}");
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "stale fixture must be removable: {e}"
+            );
         }
         let mut w = ShardWriter::new(&dir, "out", 1024);
         for k in 0..4 {
@@ -1691,7 +2106,11 @@ mod tests {
         assert_eq!(w.written.len(), 2, "4 x 512 B at a 1 KiB budget = 2 shards");
         // Every shard must be independently readable, and no `.part` may survive.
         let st = SafeTensors::open(&dir)?;
-        assert_eq!(st.tensors().len(), 4, "all four tensors visible across shards");
+        assert_eq!(
+            st.tensors().len(),
+            4,
+            "all four tensors visible across shards"
+        );
         let leftovers = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().is_some_and(|x| x == "part"))

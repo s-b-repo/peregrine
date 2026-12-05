@@ -60,7 +60,10 @@ const PREFILL_CHUNK: usize = 64;
 /// see [`prefill_chunk`], whose math is what this default buys. `0` restores
 /// the historical fixed [`PREFILL_CHUNK`] exactly.
 fn prefill_chunk_div() -> usize {
-    std::env::var("COLI_PREFILL_CHUNK_DIV").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(4)
+    std::env::var("COLI_PREFILL_CHUNK_DIV")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(4)
 }
 
 /// How many prompt tokens to prefill in one step, given how many are already cached.
@@ -140,7 +143,14 @@ struct PrefixCache {
 
 impl PrefixCache {
     fn new(budget: usize) -> PrefixCache {
-        PrefixCache { entries: Vec::new(), budget, used: 0, clock: 0, hits: 0, tokens_saved: 0 }
+        PrefixCache {
+            entries: Vec::new(),
+            budget,
+            used: 0,
+            clock: 0,
+            hits: 0,
+            tokens_saved: 0,
+        }
     }
 
     fn enabled(&self) -> bool {
@@ -157,7 +167,14 @@ impl PrefixCache {
         let cap = prompt.len() - 1;
         let mut best: Option<(usize, usize)> = None; // (entry index, prefix len)
         for (i, e) in self.entries.iter().enumerate() {
-            let n = e.tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count().min(cap).min(e.kv.len());
+            let n = e
+                .tokens
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(cap)
+                .min(e.kv.len());
             if n > 0 && best.is_none_or(|(_, b)| n > b) {
                 best = Some((i, n));
             }
@@ -188,7 +205,11 @@ impl PrefixCache {
         if !self.enabled() || prompt.len() < PREFIX_CACHE_MIN_TOKENS || kv.len() < prompt.len() {
             return;
         }
-        if self.entries.iter().any(|e| e.tokens.len() >= prompt.len() && e.tokens.starts_with(prompt)) {
+        if self
+            .entries
+            .iter()
+            .any(|e| e.tokens.len() >= prompt.len() && e.tokens.starts_with(prompt))
+        {
             return;
         }
         // Entries the new one strictly covers are redundant — any lookup they
@@ -209,7 +230,12 @@ impl PrefixCache {
             return; // a single sequence larger than the whole budget
         }
         self.clock += 1;
-        self.entries.push(PrefixEntry { tokens: prompt.to_vec(), kv: snapshot, bytes, used: self.clock });
+        self.entries.push(PrefixEntry {
+            tokens: prompt.to_vec(),
+            kv: snapshot,
+            bytes,
+            used: self.clock,
+        });
         self.used += bytes;
         while self.used > self.budget && self.entries.len() > 1 {
             let Some(victim) = self
@@ -238,7 +264,10 @@ struct PrefixStore {
 
 impl PrefixStore {
     fn new(mem_budget: usize, disk: Option<crate::kvstore::KvSessionStore>) -> PrefixStore {
-        PrefixStore { mem: PrefixCache::new(mem_budget), disk }
+        PrefixStore {
+            mem: PrefixCache::new(mem_budget),
+            disk,
+        }
     }
 
     /// Memory first. The disk is consulted only when its index says it can
@@ -260,7 +289,9 @@ impl PrefixStore {
                 }
             }
         }
-        self.mem.lookup(prompt).map(|(kv, n)| (kv, n, ReuseSource::PrefixCache))
+        self.mem
+            .lookup(prompt)
+            .map(|(kv, n)| (kv, n, ReuseSource::PrefixCache))
     }
 
     /// Every insert is offered to the disk first (its own floor, trim, and
@@ -379,7 +410,11 @@ impl RequestAttribution {
     /// `(admitted, prefix_cache_tokens, kvstore_tokens)`.
     pub fn snapshot(&self) -> (bool, usize, usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        (self.admitted.load(Relaxed), self.prefix_cache_tokens.load(Relaxed), self.kvstore_tokens.load(Relaxed))
+        (
+            self.admitted.load(Relaxed),
+            self.prefix_cache_tokens.load(Relaxed),
+            self.kvstore_tokens.load(Relaxed),
+        )
     }
 }
 
@@ -620,7 +655,11 @@ impl EngineHandle {
             Priority::High => &self.tx_high,
             Priority::Normal => &self.tx_normal,
         };
-        ch.send(Queued { req, at: std::time::Instant::now() }).map_err(|error| {
+        ch.send(Queued {
+            req,
+            at: std::time::Instant::now(),
+        })
+        .map_err(|error| {
             release_queue_slot(&self.queued);
             SubmitRefused::Down(error.to_string())
         })
@@ -774,17 +813,33 @@ pub(crate) fn spawn_with_knobs(
     let cap = max_batch.max(1);
     let telemetry = std::sync::Arc::new(parking_lot::Mutex::new(EngineTelemetry::default()));
     let queued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let shared = EngineShared { telemetry: telemetry.clone(), queued: queued.clone() };
+    let shared = EngineShared {
+        telemetry: telemetry.clone(),
+        queued: queued.clone(),
+    };
     let join = std::thread::Builder::new()
         .name("peregrine-batch".to_string())
         .spawn(move || run(model, rx_normal, rx_high, cap, knobs, shared))
         .map_err(|e| Error::Format(format!("spawn batch engine thread: {e}")))?;
-    Ok((EngineHandle { tx_normal, tx_high, telemetry, queued, queue_cap: knobs.queue_depth_cap }, join))
+    Ok((
+        EngineHandle {
+            tx_normal,
+            tx_high,
+            telemetry,
+            queued,
+            queue_cap: knobs.queue_depth_cap,
+        },
+        join,
+    ))
 }
 
 /// [`spawn`] with the prefill/decode fusion forced on or off (test knob override).
 #[cfg(test)]
-fn spawn_fused(model: Model, max_batch: usize, fuse: bool) -> Result<(EngineHandle, JoinHandle<()>), Error> {
+fn spawn_fused(
+    model: Model,
+    max_batch: usize,
+    fuse: bool,
+) -> Result<(EngineHandle, JoinHandle<()>), Error> {
     spawn_tuned(model, max_batch, fuse, None)
 }
 
@@ -819,7 +874,15 @@ fn spawn_tuned(
     fuse: bool,
     depth: Option<usize>,
 ) -> Result<(EngineHandle, JoinHandle<()>), Error> {
-    spawn_spec(model, max_batch, fuse, SpecOverride { depth, ..SpecOverride::default() })
+    spawn_spec(
+        model,
+        max_batch,
+        fuse,
+        SpecOverride {
+            depth,
+            ..SpecOverride::default()
+        },
+    )
 }
 
 /// [`spawn_tuned`] with the sampled-speculation knob forced too.
@@ -861,7 +924,10 @@ fn spawn_spec(
 /// shrinks the working batch cap on p95-latency overrun and grows it back when
 /// slack appears. Unset → static `max_batch` (the historical default).
 fn batch_sla_ms() -> Option<u64> {
-    std::env::var("COLI_BATCH_SLA_MS").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|&n| n > 0)
+    std::env::var("COLI_BATCH_SLA_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
 }
 
 /// Prompt-lookup draft depth in *suffix length* (`COLI_DRAFT_NGRAM=<max_n>`,
@@ -889,7 +955,10 @@ fn batch_sla_ms() -> Option<u64> {
 /// Needs `COLI_DRAFT` non-zero for the depth, but **not** an MTP head: a
 /// checkpoint converted without `--mtp` can speculate through this alone.
 fn draft_ngram() -> usize {
-    std::env::var("COLI_DRAFT_NGRAM").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0)
+    std::env::var("COLI_DRAFT_NGRAM")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// Verify both draft sources as a **token tree** instead of choosing one
@@ -927,7 +996,10 @@ fn draft_ngram() -> usize {
 /// Greedy requests only: a sampled request needs `accept_run_sampled` and the
 /// `q` each draft was drawn from, and there is no tree analogue of that rule.
 fn draft_tree() -> bool {
-    matches!(std::env::var("COLI_DRAFT_TREE").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_DRAFT_TREE").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// Ceiling on the routed-expert union a single tick may cost, in expert-read
@@ -964,7 +1036,10 @@ fn draft_tree() -> bool {
 /// picking a ceiling before that exists would be tuning against a quantity
 /// nobody has measured, which is the failure `docs/measurement.md` opens with.
 fn spec_union_max() -> u64 {
-    std::env::var("COLI_SPEC_UNION_MAX").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
+    std::env::var("COLI_SPEC_UNION_MAX")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 /// Speculation on a **recurrent** architecture (`COLI_SPEC_GDN`). Default
@@ -984,7 +1059,10 @@ fn spec_union_max() -> u64 {
 /// either way — `accept_run` still pins the greedy stream — so this is a
 /// throughput decision, and it has to be measured per batch width.
 fn spec_gdn() -> bool {
-    matches!(std::env::var("COLI_SPEC_GDN").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_SPEC_GDN").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// Batch width above which recurrent speculation switches itself off
@@ -997,7 +1075,10 @@ fn spec_gdn() -> bool {
 /// `gdn_snapshot_bytes` counter says where the crossover actually is on this
 /// box, instead of leaving it to be guessed.
 fn spec_gdn_max_b() -> usize {
-    std::env::var("COLI_SPEC_GDN_MAX_B").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0)
+    std::env::var("COLI_SPEC_GDN_MAX_B")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// Speculative draft depth for the batched engine (`COLI_DRAFT`). `0`/unset is
@@ -1007,7 +1088,10 @@ fn spec_gdn_max_b() -> usize {
 /// model class came from a depth-2 fork where 2.46 accepted was already 82% of
 /// that configuration's ceiling of 3.
 fn draft_depth() -> usize {
-    std::env::var("COLI_DRAFT").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0)
+    std::env::var("COLI_DRAFT")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// Confidence floor for the MTP draft (`COLI_SPEC_CONF`, clamped to `[0, 1)`).
@@ -1049,7 +1133,10 @@ fn spec_conf() -> f32 {
 /// head is a good proposal distribution at temperature is a modelling question,
 /// and a bad one costs acceptance rate rather than correctness.
 fn draft_sampled() -> bool {
-    matches!(std::env::var("COLI_DRAFT_SAMPLED").ok().as_deref(), Some("1") | Some("true"))
+    matches!(
+        std::env::var("COLI_DRAFT_SAMPLED").ok().as_deref(),
+        Some("1") | Some("true")
+    )
 }
 
 /// How deep this sequence may speculate.
@@ -1065,7 +1152,13 @@ fn draft_sampled() -> bool {
 /// with no special casing anywhere else.
 ///
 /// Pure so the policy is testable without a model.
-fn draft_depth_for(global: usize, has_mtp: bool, temp: f32, budget_left: usize, sampled: bool) -> usize {
+fn draft_depth_for(
+    global: usize,
+    has_mtp: bool,
+    temp: f32,
+    budget_left: usize,
+    sampled: bool,
+) -> usize {
     if global == 0 || !has_mtp || (temp > 0.0 && !sampled) {
         return 0;
     }
@@ -1085,12 +1178,27 @@ fn draft_depth_for(global: usize, has_mtp: bool, temp: f32, budget_left: usize, 
 /// first token the branches are not alternatives, and a tree over them would
 /// pay two rows at depth 1 to verify the same candidate twice. Falling back to
 /// the longer chain is strictly better there.
-fn hedge_tree(root: i32, ngram: &[i32], head: &[i32]) -> (Option<peregrine_model::CandidateTree>, Vec<i32>) {
+fn hedge_tree(
+    root: i32,
+    ngram: &[i32],
+    head: &[i32],
+) -> (Option<peregrine_model::CandidateTree>, Vec<i32>) {
     let (Some(&a0), Some(&b0)) = (ngram.first(), head.first()) else {
-        return (None, if ngram.is_empty() { head.to_vec() } else { ngram.to_vec() });
+        return (
+            None,
+            if ngram.is_empty() {
+                head.to_vec()
+            } else {
+                ngram.to_vec()
+            },
+        );
     };
     if a0 == b0 {
-        let longer = if ngram.len() >= head.len() { ngram } else { head };
+        let longer = if ngram.len() >= head.len() {
+            ngram
+        } else {
+            head
+        };
         return (None, longer.to_vec());
     }
     // DFS: root, then all of branch A, then all of branch B. Parents precede
@@ -1150,7 +1258,11 @@ fn union_depth_cap(cap: u64, per_row: f64, n_active: usize) -> usize {
     let rows_afforded = cap as f64 / per_row / n_active as f64;
     // `as usize` on a non-finite or huge float saturates rather than wrapping,
     // but clamp explicitly so the intent does not depend on that.
-    let rows = if rows_afforded >= usize::MAX as f64 { usize::MAX } else { rows_afforded as usize };
+    let rows = if rows_afforded >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        rows_afforded as usize
+    };
     rows.max(1) - 1
 }
 
@@ -1171,7 +1283,10 @@ fn union_depth_cap(cap: u64, per_row: f64, n_active: usize) -> usize {
 /// (`COLI_UNION_STATS`); the serve-path A/B recipe is in
 /// `docs/validation-runbook.md`.
 fn fuse_prefill() -> bool {
-    !matches!(std::env::var("COLI_FUSE_PREFILL").ok().as_deref(), Some("0") | Some("false"))
+    !matches!(
+        std::env::var("COLI_FUSE_PREFILL").ok().as_deref(),
+        Some("0") | Some("false")
+    )
 }
 
 /// Ceiling on rows in one fused forward (`COLI_MAX_BATCH_ROWS`); `0`/unset =
@@ -1183,7 +1298,10 @@ fn fuse_prefill() -> bool {
 /// bounds next-tick draft depth so the decode block itself fits. Purely a
 /// scheduling bound — which rows run when — never which tokens come out.
 fn max_batch_rows() -> usize {
-    std::env::var("COLI_MAX_BATCH_ROWS").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(0)
+    std::env::var("COLI_MAX_BATCH_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 /// Admission-queue depth cap (`COLI_QUEUE_DEPTH`); defaults to 128, with `0`
@@ -1192,7 +1310,10 @@ fn max_batch_rows() -> usize {
 /// overload becomes visible backpressure rather than unbounded memory and a
 /// client timeout long after the fact.
 fn queue_depth_cap() -> usize {
-    std::env::var("COLI_QUEUE_DEPTH").ok().and_then(|s| s.trim().parse::<usize>().ok()).unwrap_or(128)
+    std::env::var("COLI_QUEUE_DEPTH")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(128)
 }
 
 /// Number of decode ticks per prefill tick when the adaptive window is on.
@@ -1263,7 +1384,12 @@ fn kv_admits(resident: usize, budget: usize, in_flight: usize) -> bool {
 /// entry no in-flight sequence is using — that lives under the separate
 /// `COLI_PREFIX_CACHE_MB` budget, as it did before sharing existed.
 fn resident_kv(active: &[SeqState], pending: &VecDeque<Prefilling>) -> usize {
-    resident_kv_of(active.iter().map(|s| &s.seq).chain(pending.iter().map(|p| &p.seq)))
+    resident_kv_of(
+        active
+            .iter()
+            .map(|s| &s.seq)
+            .chain(pending.iter().map(|p| &p.seq)),
+    )
 }
 
 /// [`resident_kv`] over any set of sequences.
@@ -1465,7 +1591,11 @@ fn run(
     // (Track C phase 2a) — budget 0 is the prefix cache's documented off state.
     let cacheable = model.prefix_cachable();
     let mut prefix = PrefixStore::new(
-        if cacheable { knobs.prefix_cache_budget } else { 0 },
+        if cacheable {
+            knobs.prefix_cache_budget
+        } else {
+            0
+        },
         if cacheable {
             crate::kvstore::KvSessionStore::from_env(&model, PREFIX_CACHE_MIN_TOKENS)
         } else {
@@ -1486,7 +1616,10 @@ fn run(
     // Owned by this thread — it never crosses `spawn` boundaries. Without it
     // the loop degrades to the spin-recv path below, so build failure is
     // advisory, not fatal.
-    let idle_rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+    let idle_rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => Some(rt),
         Err(e) => {
             peregrine_core::note_advisory_err("batch: idle-recv runtime build", &e);
@@ -1503,7 +1636,9 @@ fn run(
         // and by the KV byte budget so a long-context workload backpressures on
         // memory rather than only on sequence count. Re-evaluated each iteration
         // because every admission grows the resident set.
-        while active.len() + pending.len() < working_cap && kv_headroom(&active, &pending, kv_budget) {
+        while active.len() + pending.len() < working_cap
+            && kv_headroom(&active, &pending, kv_budget)
+        {
             match rx_high.try_recv() {
                 Ok(q) => note_wait(
                     admit_pending(&model, &mut pending, q, &mut prefix, &queued),
@@ -1515,7 +1650,9 @@ fn run(
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
             }
         }
-        while active.len() + pending.len() < working_cap && kv_headroom(&active, &pending, kv_budget) {
+        while active.len() + pending.len() < working_cap
+            && kv_headroom(&active, &pending, kv_budget)
+        {
             match rx_normal.try_recv() {
                 Ok(q) => note_wait(
                     admit_pending(&model, &mut pending, q, &mut prefix, &queued),
@@ -1539,18 +1676,32 @@ fn run(
                 match rx_high.try_recv() {
                     Ok(q) => {
                         let w = admit_pending(&model, &mut pending, q, &mut prefix, &queued);
-                        note_wait(w, &mut queue_wait_us, &mut queue_admits, &mut queue_wait_max_us);
+                        note_wait(
+                            w,
+                            &mut queue_wait_us,
+                            &mut queue_admits,
+                            &mut queue_wait_max_us,
+                        );
                         break;
                     }
-                    Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {}
+                    Err(
+                        mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected,
+                    ) => {}
                 }
                 match rx_normal.try_recv() {
                     Ok(q) => {
                         let w = admit_pending(&model, &mut pending, q, &mut prefix, &queued);
-                        note_wait(w, &mut queue_wait_us, &mut queue_admits, &mut queue_wait_max_us);
+                        note_wait(
+                            w,
+                            &mut queue_wait_us,
+                            &mut queue_admits,
+                            &mut queue_wait_max_us,
+                        );
                         break;
                     }
-                    Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {}
+                    Err(
+                        mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected,
+                    ) => {}
                 }
             }
             if !pending.is_empty() {
@@ -1559,7 +1710,12 @@ fn run(
             match recv_priority(idle_rt.as_ref(), &mut rx_high, &mut rx_normal) {
                 Some(q) => {
                     let w = admit_pending(&model, &mut pending, q, &mut prefix, &queued);
-                    note_wait(w, &mut queue_wait_us, &mut queue_admits, &mut queue_wait_max_us);
+                    note_wait(
+                        w,
+                        &mut queue_wait_us,
+                        &mut queue_admits,
+                        &mut queue_wait_max_us,
+                    );
                     continue;
                 }
                 None => break,
@@ -1594,9 +1750,15 @@ fn run(
                 None => {
                     // A promoted sequence emits its first token here, and it
                     // counts: the ratio this feeds is per *served* token.
-                    tokens_emitted +=
-                        prefill_step(&model, &mut pending, &mut active, vocab, &stop_ids, chunk_div, &mut prefix)
-                            as u64;
+                    tokens_emitted += prefill_step(
+                        &model,
+                        &mut pending,
+                        &mut active,
+                        vocab,
+                        &stop_ids,
+                        chunk_div,
+                        &mut prefix,
+                    ) as u64;
                 }
             }
         }
@@ -1672,8 +1834,8 @@ fn run(
                 tokens.push(t);
                 pos_of.push(p.pos + j);
                 owner.push(n_dec); // the prefilling sequence is appended after the decoders (owners are per *sequence*, not per row)
-                // A prefill chunk is ordinary causal rows: slot == position, and
-                // dense attention over the whole prefix.
+                                   // A prefill chunk is ordinary causal rows: slot == position, and
+                                   // dense attention over the whole prefix.
                 rope_of.push(p.pos + j);
                 sel.push(None);
             }
@@ -1686,11 +1848,21 @@ fn run(
         // re-advanced below. Taken for any sequence carrying a draft — never
         // gated on the batch width, because a cap that changed between the
         // draft and its verify would silently skip a snapshot that was needed.
-        let gdn_snaps: Vec<Option<Vec<(usize, peregrine_model::gdn::GdnSnapshot)>>> = if gdn_rollback {
-            active.iter().map(|s| if s.draft.is_empty() { None } else { s.seq.gdn_snapshot() }).collect()
-        } else {
-            Vec::new()
-        };
+        let gdn_snaps: Vec<Option<Vec<(usize, peregrine_model::gdn::GdnSnapshot)>>> =
+            if gdn_rollback {
+                active
+                    .iter()
+                    .map(|s| {
+                        if s.draft.is_empty() {
+                            None
+                        } else {
+                            s.seq.gdn_snapshot()
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         for snaps in gdn_snaps.iter().flatten() {
             gdn_snapshot_bytes += snaps.iter().map(|(_, sn)| sn.bytes() as u64).sum::<u64>();
         }
@@ -1737,8 +1909,18 @@ fn run(
                 }
             }
             let out = if any_tree {
-                let rows = peregrine_model::TreeRows { rope_pos: &rope_of, sel: &sel };
-                model.forward_tree_rows_hidden(&tokens, &owner, &mut refs, &pos_of, rows, Some(&hists))
+                let rows = peregrine_model::TreeRows {
+                    rope_pos: &rope_of,
+                    sel: &sel,
+                };
+                model.forward_tree_rows_hidden(
+                    &tokens,
+                    &owner,
+                    &mut refs,
+                    &pos_of,
+                    rows,
+                    Some(&hists),
+                )
             } else {
                 model.forward_rows_batched_hidden(&tokens, &owner, &mut refs, &pos_of, Some(&hists))
             };
@@ -1747,13 +1929,19 @@ fn run(
                 Err(e) => {
                     for s in &active {
                         if s.out.send(EngineOut::Error(e.to_string())).is_err() {
-                            peregrine_core::note_advisory_err("batch error forward", &"client already disconnected");
+                            peregrine_core::note_advisory_err(
+                                "batch error forward",
+                                &"client already disconnected",
+                            );
                         }
                     }
                     active.clear();
                     if let Some((p, _)) = fused {
                         if p.out.send(EngineOut::Error(e.to_string())).is_err() {
-                            peregrine_core::note_advisory_err("fused prefill error", &"client already disconnected");
+                            peregrine_core::note_advisory_err(
+                                "fused prefill error",
+                                &"client already disconnected",
+                            );
                         }
                     }
                     continue;
@@ -1771,8 +1959,11 @@ fn run(
             if delta > 0 {
                 let per_row = delta as f64 / rows;
                 // α = 0.3, the same smoothing the decode-time EWMA uses.
-                union_per_row_ewma =
-                    if union_per_row_ewma == 0.0 { per_row } else { union_per_row_ewma * 0.7 + per_row * 0.3 };
+                union_per_row_ewma = if union_per_row_ewma == 0.0 {
+                    per_row
+                } else {
+                    union_per_row_ewma * 0.7 + per_row * 0.3
+                };
             }
         }
         let decode_us = t_decode.elapsed().as_micros() as u64;
@@ -1851,12 +2042,16 @@ fn run(
             // taken. Empty for a chain, where the path is implicit.
             let mut path: Vec<usize> = Vec::new();
             let (k, spec_next) = if let Some(t) = s.tree.as_ref().filter(|_| g > 0) {
-                let rows = logits.get(base * vocab..(base + g + 1) * vocab).unwrap_or(&[]);
+                let rows = logits
+                    .get(base * vocab..(base + g + 1) * vocab)
+                    .unwrap_or(&[]);
                 let (p, next) = peregrine_model::accept_tree(rows, vocab, t);
                 path = p;
                 (path.len(), next)
             } else if g > 0 {
-                let rows = logits.get(base * vocab..(base + g + 1) * vocab).unwrap_or(&[]);
+                let rows = logits
+                    .get(base * vocab..(base + g + 1) * vocab)
+                    .unwrap_or(&[]);
                 if s.sampler.temp > 0.0 {
                     // `take`, not borrow: a `q` must never be scored against a
                     // different forward's rows, so a tick that somehow skipped
@@ -1905,7 +2100,12 @@ fn run(
                 // row recomputes the argmax from *refined* logits — a different
                 // footing, not a second sample from the same one.)
                 if s.sampler.temp <= 0.0 {
-                    let rows = ForwardRows { logits: &logits, hidden: &hidden, vocab, d_hidden };
+                    let rows = ForwardRows {
+                        logits: &logits,
+                        hidden: &hidden,
+                        vocab,
+                        d_hidden,
+                    };
                     let decision_row = match s.tree.as_ref() {
                         Some(_) => base + path.last().copied().unwrap_or(0),
                         None => base + k,
@@ -1924,7 +2124,12 @@ fn run(
                 let lo = base * vocab;
                 match logits.get(lo..lo + vocab) {
                     Some(r) => {
-                        let rows = ForwardRows { logits: &logits, hidden: &hidden, vocab, d_hidden };
+                        let rows = ForwardRows {
+                            logits: &logits,
+                            hidden: &hidden,
+                            vocab,
+                            d_hidden,
+                        };
                         match rlm_refine_row(&model, &s.seq, s.pos, &rows, base, s.sampler.temp) {
                             Some((lg, h)) => {
                                 refined_hidden = Some(h);
@@ -1988,7 +2193,11 @@ fn run(
             // back to the same boundary, and the replay forward below carries
             // both to `s.pos` over exactly the rows the client was sent.
             let overshot = alive && g > 0 && drafts_emitted < g;
-            match gdn_snaps.get(i).and_then(Option::as_ref).filter(|_| overshot) {
+            match gdn_snaps
+                .get(i)
+                .and_then(Option::as_ref)
+                .filter(|_| overshot)
+            {
                 Some(snap) => match s.seq.gdn_restore(snap) {
                     Ok(()) => {
                         s.seq.truncate(pos0);
@@ -2014,7 +2223,10 @@ fn run(
                         // The cache is now neither shape. Retire rather than
                         // serve on a history nothing else can detect is wrong.
                         if let Err(send_error) = s.out.send(EngineOut::Error(e.to_string())) {
-                            peregrine_core::note_advisory_err("report tree commit error", &send_error);
+                            peregrine_core::note_advisory_err(
+                                "report tree commit error",
+                                &send_error,
+                            );
                         }
                         keep.push(false);
                         continue;
@@ -2038,7 +2250,10 @@ fn run(
             // offset within the block is its DFS index — not `drafts_emitted`,
             // which is a count and not a slot once a branch was taken.
             let last_node = match s.tree.as_ref() {
-                Some(_) => path.get(drafts_emitted.wrapping_sub(1)).copied().unwrap_or(0),
+                Some(_) => path
+                    .get(drafts_emitted.wrapping_sub(1))
+                    .copied()
+                    .unwrap_or(0),
                 None => drafts_emitted,
             };
             let hrow = (base + last_node) * d_hidden;
@@ -2080,8 +2295,17 @@ fn run(
         for (i, e) in &gdn_failed {
             if let (Some(k), Some(st)) = (keep.get_mut(*i), active.get(*i)) {
                 *k = false;
-                if st.out.send(EngineOut::Error(format!("recurrent state rollback failed: {e}"))).is_err() {
-                    peregrine_core::note_advisory_err("gdn restore", &"client already disconnected");
+                if st
+                    .out
+                    .send(EngineOut::Error(format!(
+                        "recurrent state rollback failed: {e}"
+                    )))
+                    .is_err()
+                {
+                    peregrine_core::note_advisory_err(
+                        "gdn restore",
+                        &"client already disconnected",
+                    );
                 }
             }
         }
@@ -2127,7 +2351,10 @@ fn run(
                     if let (Some(k), Some(st)) = (keep.get_mut(i), active.get(i)) {
                         *k = false;
                         if st.out.send(EngineOut::Error(e.to_string())).is_err() {
-                            peregrine_core::note_advisory_err("gdn replay", &"client already disconnected");
+                            peregrine_core::note_advisory_err(
+                                "gdn replay",
+                                &"client already disconnected",
+                            );
                         }
                     }
                 }
@@ -2184,7 +2411,8 @@ fn run(
             // Trees are MLA-only — a recurrent layer would chain siblings and
             // the batched GQA path ignores a key set — so the arch check is a
             // gate here rather than an error at the forward.
-            let may_tree = knobs.draft_tree && may_draft && may_ngram && model.supports_token_trees();
+            let may_tree =
+                knobs.draft_tree && may_draft && may_ngram && model.supports_token_trees();
             // Greedy sequences that fall through to the head draft *together*
             // in one call below: the MTP layer is sparse, so a per-sequence
             // loop streams one routed-expert union per sequence per step where
@@ -2193,8 +2421,14 @@ fn run(
             let mut head_batch: Vec<(usize, usize)> = Vec::new();
             for (i, s) in active.iter_mut().enumerate() {
                 let budget_left = s.max_new - s.produced.min(s.max_new);
-                let want = draft_depth_for(depth, may_draft || may_ngram, s.sampler.temp, budget_left, sampled)
-                    .min(depth_cap);
+                let want = draft_depth_for(
+                    depth,
+                    may_draft || may_ngram,
+                    s.sampler.temp,
+                    budget_left,
+                    sampled,
+                )
+                .min(depth_cap);
                 let g = want.min(union_cap);
                 if g < want {
                     // The byte budget bit, not the row cap or the token budget —
@@ -2251,12 +2485,12 @@ fn run(
                 // it can hand to the verifier; a greedy one needs argmax, and
                 // handing it a sampled draft would break `accept_run`'s
                 // sequence-identity with greedy decoding.
-                let drafted = model.mtp_draft_sampled(s.next_tok, g, &s.hlast, conf_floor, &mut s.sampler).map(
-                    |(d, q)| {
+                let drafted = model
+                    .mtp_draft_sampled(s.next_tok, g, &s.hlast, conf_floor, &mut s.sampler)
+                    .map(|(d, q)| {
                         s.draft_q = q;
                         d
-                    },
-                );
+                    });
                 match drafted {
                     Ok(d) => {
                         // A draft shorter than requested under an active floor
@@ -2284,8 +2518,14 @@ fn run(
             // a nearly-finished request leaves the batch at its own depth
             // rather than being drafted deep and truncated.
             if !head_batch.is_empty() {
-                let nexts: Vec<i32> = head_batch.iter().map(|&(i, _)| active[i].next_tok).collect();
-                let hids: Vec<&[f32]> = head_batch.iter().map(|&(i, _)| active[i].hlast.as_slice()).collect();
+                let nexts: Vec<i32> = head_batch
+                    .iter()
+                    .map(|&(i, _)| active[i].next_tok)
+                    .collect();
+                let hids: Vec<&[f32]> = head_batch
+                    .iter()
+                    .map(|&(i, _)| active[i].hlast.as_slice())
+                    .collect();
                 let depths: Vec<usize> = head_batch.iter().map(|&(_, g)| g).collect();
                 match model.mtp_draft_batched(&nexts, &hids, &depths, conf_floor) {
                     Ok(drafts) => {
@@ -2298,7 +2538,11 @@ fn run(
                                 spec_conf_stops += 1;
                             }
                             if let Some(s) = active.get_mut(i) {
-                                match (may_tree && s.draft_from_ngram, s.draft.is_empty(), d.is_empty()) {
+                                match (
+                                    may_tree && s.draft_from_ngram,
+                                    s.draft.is_empty(),
+                                    d.is_empty(),
+                                ) {
                                     // Both sources spoke: verify both. Branch A
                                     // is the n-gram run already in `s.draft`,
                                     // branch B the head's chain — two children
@@ -2333,10 +2577,19 @@ fn run(
         // through the same `finish_prefill_chunk` the unfused path uses, is what
         // keeps the two ticks observationally identical.
         if let Some((p, end)) = fused {
-            let out_cfg = OutputCfg { vocab, stop_ids: &stop_ids };
-            tokens_emitted +=
-                finish_prefill_chunk(p, end, &logits[n_dec_rows * vocab..], &mut pending, &mut active, out_cfg, &mut prefix)
-                    as u64;
+            let out_cfg = OutputCfg {
+                vocab,
+                stop_ids: &stop_ids,
+            };
+            tokens_emitted += finish_prefill_chunk(
+                p,
+                end,
+                &logits[n_dec_rows * vocab..],
+                &mut pending,
+                &mut active,
+                out_cfg,
+                &mut prefix,
+            ) as u64;
         }
 
         // Periodically migrate the hottest experts into VRAM (heat-ranked
@@ -2386,7 +2639,10 @@ fn run(
             spec_tree_branch_wins,
             energy_uj,
             rlm: model.rlm_stats(),
-            kvstore: prefix.disk.as_ref().map(|d| (d.saved, d.loaded, d.tokens_restored)),
+            kvstore: prefix
+                .disk
+                .as_ref()
+                .map(|d| (d.saved, d.loaded, d.tokens_restored)),
             io_slab_in_use: model.io_slab_in_use(),
         };
     }
@@ -2468,7 +2724,11 @@ fn run(
         eprintln!(
             "[workingset] {:.2} GB per token; prefetch-protect {}",
             per_token as f64 / (1u64 << 30) as f64,
-            if protect { "on (budget cannot hold a pass)" } else { "off (budget holds a pass)" }
+            if protect {
+                "on (budget cannot hold a pass)"
+            } else {
+                "off (budget holds a pass)"
+            }
         );
     }
     // Where the time actually went. The four lane counters have always been
@@ -2544,12 +2804,18 @@ fn run(
     if let Some((h, m, d)) = model.ecache_stats() {
         let hr = 100.0 * h as f64 / (h + m).max(1) as f64;
         let pf = model.ecache_prefetch_reads().unwrap_or(0);
-        eprintln!("[ecache] hits={h} misses={m} disk_reads={d} prefetch_reads={pf} hit_rate={hr:.1}%");
+        eprintln!(
+            "[ecache] hits={h} misses={m} disk_reads={d} prefetch_reads={pf} hit_rate={hr:.1}%"
+        );
         // Occupancy, because a ~0% hit rate has two opposite causes and the line
         // above cannot distinguish them: a full cache is evicting the working set
         // before it can be reused; an empty one is not admitting in the first place.
         if let Some((slots, used, budget)) = model.ecache_occupancy() {
-            let fill = if budget > 0 { 100.0 * used as f64 / budget as f64 } else { 0.0 };
+            let fill = if budget > 0 {
+                100.0 * used as f64 / budget as f64
+            } else {
+                0.0
+            };
             eprintln!(
                 "[ecache] resident: {slots} slots, {:.2} GB of {:.2} GB budget ({fill:.1}% full)",
                 used as f64 / 1e9,
@@ -2572,7 +2838,11 @@ fn run(
         // the same used/wasted pair, so it is steering on the classified slice only.
         // Whether that biases the tuner is a real question and not answered here.
         let unclassified = pf.saturating_sub(used + wasted);
-        let yield_pct = if pf > 0 { 100.0 * used as f64 / pf as f64 } else { 0.0 };
+        let yield_pct = if pf > 0 {
+            100.0 * used as f64 / pf as f64
+        } else {
+            0.0
+        };
         // `stale_dropped` is *not* part of `issued`: those items never reached a
         // read, so they are disk bandwidth the gate returned to the demand lane.
         let sd = model.ecache_prefetch_stale_dropped().unwrap_or(0);
@@ -2586,7 +2856,11 @@ fn run(
         // above, as bytes. This is the quantity that competes with demand data for
         // the budget, and no counter reported it before 2026-08-09.
         if let Some((bytes, slots, budget)) = model.ecache_speculative_resident() {
-            let share = if budget > 0 { 100.0 * bytes as f64 / budget as f64 } else { 0.0 };
+            let share = if budget > 0 {
+                100.0 * bytes as f64 / budget as f64
+            } else {
+                0.0
+            };
             eprintln!(
                 "[prefetch] resident-unused: {slots} slots, {:.2} GB of {:.2} GB budget ({share:.1}%)",
                 bytes as f64 / 1e9,
@@ -2744,17 +3018,34 @@ fn prefill_step(
     let end = chunk_end(p.pos, p.prompt.len(), chunk_div);
     // The chunk is a plain slice of the prompt; `seq` is a disjoint field, so no
     // per-step copy is needed to satisfy the borrow checker.
-    let Prefilling { seq, prompt, pos, out, .. } = &mut p;
+    let Prefilling {
+        seq,
+        prompt,
+        pos,
+        out,
+        ..
+    } = &mut p;
     let logits = match model.forward_prefill_seq(&prompt[*pos..end], seq, *pos) {
         Ok(l) => l,
         Err(e) => {
             if out.send(EngineOut::Error(e.to_string())).is_err() {
-                peregrine_core::note_advisory_err("prefill error forward", &"client already disconnected");
+                peregrine_core::note_advisory_err(
+                    "prefill error forward",
+                    &"client already disconnected",
+                );
             }
             return 0; // drop this sequence
         }
     };
-    finish_prefill_chunk(p, end, &logits, pending, active, OutputCfg { vocab, stop_ids }, prefix)
+    finish_prefill_chunk(
+        p,
+        end,
+        &logits,
+        pending,
+        active,
+        OutputCfg { vocab, stop_ids },
+        prefix,
+    )
 }
 
 /// The two things sampling needs, together — they are read as a pair
@@ -2808,7 +3099,9 @@ fn rlm_refine_row(
         return None;
     }
     let r = rows.logits.get(row * rows.vocab..(row + 1) * rows.vocab)?;
-    let hsrc = rows.hidden.get(row * rows.d_hidden..(row + 1) * rows.d_hidden)?;
+    let hsrc = rows
+        .hidden
+        .get(row * rows.d_hidden..(row + 1) * rows.d_hidden)?;
     let mut lg = r.to_vec();
     let mut h = hsrc.to_vec();
     match model.rlm_refine_external(seq, pos, &mut h, &mut lg, temp) {
@@ -2831,11 +3124,31 @@ fn finish_prefill_chunk(
     prefix: &mut PrefixStore,
 ) -> usize {
     let OutputCfg { vocab, stop_ids } = out_cfg;
-    let Prefilling { seq, prompt, pos, mut sampler, out, max_new, hist, seq_id, class } = p;
+    let Prefilling {
+        seq,
+        prompt,
+        pos,
+        mut sampler,
+        out,
+        max_new,
+        hist,
+        seq_id,
+        class,
+    } = p;
     let chunk_len = end - pos;
     if end < prompt.len() {
         // more chunks to go — round-robin with the others
-        pending.push_back(Prefilling { seq, prompt, pos: end, sampler, out, max_new, hist, seq_id, class });
+        pending.push_back(Prefilling {
+            seq,
+            prompt,
+            pos: end,
+            sampler,
+            out,
+            max_new,
+            hist,
+            seq_id,
+            class,
+        });
         return 0;
     }
     // Prefill complete. Snapshot it before the KV moves into the active set, so
@@ -2895,7 +3208,10 @@ mod tests {
         // shipped: no byte can refuse an admission when the budget is 0.
         for resident in [0usize, 1, usize::MAX] {
             for in_flight in [0usize, 1, 32] {
-                assert!(kv_admits(resident, 0, in_flight), "budget 0 must never refuse");
+                assert!(
+                    kv_admits(resident, 0, in_flight),
+                    "budget 0 must never refuse"
+                );
             }
         }
     }
@@ -2907,20 +3223,34 @@ mod tests {
         // concurrent request would refuse admissions over RAM that was never
         // allocated. Four sequences, three of them sharing one 900-byte prefix.
         let shared = Some((0xA11CE, 900));
-        let seqs = [(10, shared), (20, shared), (30, shared), (40, Some((0xB0B, 500)))];
-        assert_eq!(dedup_kv_bytes(seqs.into_iter()), 10 + 20 + 30 + 40 + 900 + 500);
+        let seqs = [
+            (10, shared),
+            (20, shared),
+            (30, shared),
+            (40, Some((0xB0B, 500))),
+        ];
+        assert_eq!(
+            dedup_kv_bytes(seqs.into_iter()),
+            10 + 20 + 30 + 40 + 900 + 500
+        );
         // Sequences owning their KV privately are unaffected — the historical case.
         assert_eq!(dedup_kv_bytes([(10, None), (20, None)].into_iter()), 30);
         assert_eq!(dedup_kv_bytes(std::iter::empty()), 0);
         // Distinct allocations are never merged, even at equal sizes.
-        assert_eq!(dedup_kv_bytes([(0, Some((1, 700))), (0, Some((2, 700)))].into_iter()), 1400);
+        assert_eq!(
+            dedup_kv_bytes([(0, Some((1, 700))), (0, Some((2, 700)))].into_iter()),
+            1400
+        );
     }
 
     #[test]
     fn kv_budget_refuses_once_resident_crosses_it() {
         let budget = 1000;
         assert!(kv_admits(999, budget, 4), "under budget admits");
-        assert!(!kv_admits(1000, budget, 4), "at budget refuses — this is a high-water gate");
+        assert!(
+            !kv_admits(1000, budget, 4),
+            "at budget refuses — this is a high-water gate"
+        );
         assert!(!kv_admits(5000, budget, 4), "over budget refuses");
     }
 
@@ -2930,12 +3260,19 @@ mod tests {
         // exceeds the whole budget: it would be refused forever, and refusing
         // forever is a worse failure than overshooting once. Same "keep at least
         // one" shape as the warm cache's eviction guard.
-        assert!(kv_admits(usize::MAX, 1, 0), "nothing in flight must still admit");
-        assert!(!kv_admits(usize::MAX, 1, 1), "…but only while nothing is in flight");
+        assert!(
+            kv_admits(usize::MAX, 1, 0),
+            "nothing in flight must still admit"
+        );
+        assert!(
+            !kv_admits(usize::MAX, 1, 1),
+            "…but only while nothing is in flight"
+        );
     }
 
     fn tiny_dir(tag: &str) -> Result<std::path::PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_batch_{}_{}", std::process::id(), tag));
+        let d =
+            std::env::temp_dir().join(format!("peregrine_batch_{}_{}", std::process::id(), tag));
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
@@ -3018,13 +3355,19 @@ mod tests {
         let (r3, _k3) = req();
         assert!(handle.submit(r1).is_ok(), "under the cap admits");
         assert!(handle.submit(r2).is_ok(), "at cap-1 admits");
-        assert!(matches!(handle.submit(r3), Err(SubmitRefused::Full)), "at the cap refuses Full");
+        assert!(
+            matches!(handle.submit(r3), Err(SubmitRefused::Full)),
+            "at the cap refuses Full"
+        );
         // The engine draining one request makes room for exactly one more.
         queued.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         let (r4, _k4) = req();
         let (r5, _k5) = req();
         assert!(handle.submit(r4).is_ok(), "drain restores one admission");
-        assert!(matches!(handle.submit(r5), Err(SubmitRefused::Full)), "and only one");
+        assert!(
+            matches!(handle.submit(r5), Err(SubmitRefused::Full)),
+            "and only one"
+        );
     }
 
     #[test]
@@ -3053,30 +3396,47 @@ mod tests {
         let last = (prompt.len() - 1) * vocab;
         let mut tok = argmax(&logits[last..last + vocab]) as i32;
         let mut toks = prompt.clone();
-        let mut pos = prompt.len();
-        for _ in 0..4 {
+        for pos in prompt.len()..prompt.len() + 4 {
             let mut one: [&mut SeqKv; 1] = [&mut seq];
             let lg = model.forward_step_batched(&[tok], &mut one, &[pos], None)?;
             toks.push(tok);
-            pos += 1;
             tok = argmax(&lg[..vocab]) as i32;
         }
         assert_eq!(toks.len(), seq.len(), "fed-token log stays row-aligned");
 
         // Retire: insert prompt+output. The prompt-only entry is now covered.
         prefix.insert(&toks, &seq);
-        assert_eq!(prefix.entries.len(), 1, "covered prompt-only entry dropped, not accumulated");
-        assert_eq!(prefix.entries[0].tokens, toks, "surviving entry is prompt+output");
+        assert_eq!(
+            prefix.entries.len(),
+            1,
+            "covered prompt-only entry dropped, not accumulated"
+        );
+        assert_eq!(
+            prefix.entries[0].tokens, toks,
+            "surviving entry is prompt+output"
+        );
         let bytes_sum: usize = prefix.entries.iter().map(|e| e.bytes).sum();
-        assert_eq!(prefix.used, bytes_sum, "used-bytes accounting survives the cleanup");
+        assert_eq!(
+            prefix.used, bytes_sum,
+            "used-bytes accounting survives the cleanup"
+        );
 
         // The next turn resends prompt+output plus new user tokens: the match
         // must run past the original prompt — that is the whole point.
         let mut next_turn = toks.clone();
         next_turn.extend_from_slice(&[1, 2, 3]);
-        let (seeded, n) = prefix.lookup(&next_turn).ok_or(Error::Format("lookup must hit".into()))?;
-        assert_eq!(n, toks.len(), "match depth covers the generated tokens, not just the prompt");
-        assert!(n > prompt.len(), "deeper than any prompt-only entry could reach");
+        let (seeded, n) = prefix
+            .lookup(&next_turn)
+            .ok_or(Error::Format("lookup must hit".into()))?;
+        assert_eq!(
+            n,
+            toks.len(),
+            "match depth covers the generated tokens, not just the prompt"
+        );
+        assert!(
+            n > prompt.len(),
+            "deeper than any prompt-only entry could reach"
+        );
         assert_eq!(seeded.len(), n, "seeded KV length equals the match");
         Ok(())
     }
@@ -3119,7 +3479,10 @@ mod tests {
         }
         let ids: Vec<usize> = pending.iter().map(|p| p.seq_id).collect();
         assert_eq!(ids.len(), 3, "three admissions");
-        assert!(ids[0] < ids[1] && ids[1] < ids[2], "admission order gives increasing ids, got {ids:?}");
+        assert!(
+            ids[0] < ids[1] && ids[1] < ids[2],
+            "admission order gives increasing ids, got {ids:?}"
+        );
 
         // Promote them the way `finish_prefill_chunk` does — the point is that the
         // id set at admission is what reaches `active`, not a fresh one.
@@ -3139,12 +3502,16 @@ mod tests {
                 draft: Vec::new(),
                 draft_q: Vec::new(),
                 draft_from_ngram: false,
-        tree: None,
+                tree: None,
                 hlast: Vec::new(),
                 toks: p.prompt,
             })
             .collect();
-        assert_eq!(active.iter().map(|s| s.seq_id).collect::<Vec<_>>(), ids, "promotion preserves the id");
+        assert_eq!(
+            active.iter().map(|s| s.seq_id).collect::<Vec<_>>(),
+            ids,
+            "promotion preserves the id"
+        );
 
         // The middle stream retires, exactly as the decode loop's `retain` does.
         let keep = [true, false, true];
@@ -3155,8 +3522,15 @@ mod tests {
         assert_eq!(active[0].seq_id, ids[0], "the leader is untouched");
         // The survivor *did* slide down an index — that is the compaction the old
         // scheme keyed on — but its lane key is still the one it was admitted with.
-        assert_eq!(active.iter().position(|s| s.seq_id == ids[2]), Some(1), "it slid to index 1");
-        assert_eq!(active[1].seq_id, ids[2], "…and kept its lane across the retire");
+        assert_eq!(
+            active.iter().position(|s| s.seq_id == ids[2]),
+            Some(1),
+            "it slid to index 1"
+        );
+        assert_eq!(
+            active[1].seq_id, ids[2],
+            "…and kept its lane across the retire"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -3176,7 +3550,10 @@ mod tests {
         let n = 6usize;
         let want = {
             let m = Model::load(&d)?;
-            assert!(!m.prefix_cachable(), "hybrid must opt out of prefix caching in 2a");
+            assert!(
+                !m.prefix_cachable(),
+                "hybrid must opt out of prefix caching in 2a"
+            );
             ref_decode(&m, &prompt, n)?
         };
         assert!(!want.is_empty(), "reference must produce tokens");
@@ -3202,7 +3579,7 @@ mod tests {
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
                     EngineOut::Token(t) => toks.push(t),
-                    EngineOut::Finished(_) => {},
+                    EngineOut::Finished(_) => {}
                     EngineOut::Error(e) => return Err(Error::Format(e)),
                 }
             }
@@ -3213,7 +3590,10 @@ mod tests {
             return Err(Error::Format("engine thread panicked".into()));
         }
         for (i, o) in outs.iter().enumerate() {
-            assert_eq!(o, &want, "hybrid batched request {i} must match the reference decode");
+            assert_eq!(
+                o, &want,
+                "hybrid batched request {i} must match the reference decode"
+            );
         }
         std::fs::remove_dir_all(&d)?;
         Ok(())
@@ -3255,7 +3635,7 @@ mod tests {
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
                     EngineOut::Token(t) => toks.push(t),
-                    EngineOut::Finished(_) => {},
+                    EngineOut::Finished(_) => {}
                     EngineOut::Error(e) => return Err(Error::Format(e)),
                 }
             }
@@ -3267,7 +3647,10 @@ mod tests {
         }
 
         for (i, o) in outs.iter().enumerate() {
-            assert_eq!(o, &want, "batched request {i} must match the reference decode");
+            assert_eq!(
+                o, &want,
+                "batched request {i} must match the reference decode"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -3316,10 +3699,19 @@ mod tests {
         let fixed = total_reconstructed(n, 0);
         let adaptive = total_reconstructed(n, 4);
         // Fixed chunking is the quadratic: ~N²/(2·64) = ~524k rows for N=8192.
-        assert!(fixed > 500_000, "fixed-chunk reconstruction should be quadratic, got {fixed}");
+        assert!(
+            fixed > 500_000,
+            "fixed-chunk reconstruction should be quadratic, got {fixed}"
+        );
         // Adaptive keeps it within a small constant factor of N.
-        assert!(adaptive < 8 * n, "adaptive reconstruction should be ~linear, got {adaptive}");
-        assert!(fixed / adaptive.max(1) > 8, "expected a large reduction, got {fixed} vs {adaptive}");
+        assert!(
+            adaptive < 8 * n,
+            "adaptive reconstruction should be ~linear, got {adaptive}"
+        );
+        assert!(
+            fixed / adaptive.max(1) > 8,
+            "expected a large reduction, got {fixed} vs {adaptive}"
+        );
     }
 
     #[test]
@@ -3332,8 +3724,14 @@ mod tests {
         let mut seq = SeqKv::new(&model.cfg);
         model.forward_prefill_seq(&prompt, &mut seq, 0)?;
         off.insert(&prompt, &seq);
-        assert!(off.entries.is_empty(), "a disabled cache must store nothing");
-        assert!(off.lookup(&prompt).is_none(), "a disabled cache must never hit");
+        assert!(
+            off.entries.is_empty(),
+            "a disabled cache must store nothing"
+        );
+        assert!(
+            off.lookup(&prompt).is_none(),
+            "a disabled cache must never hit"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -3363,16 +3761,26 @@ mod tests {
         model.forward_prefill_seq(&first, &mut s1, 0)?;
         cache.insert(&first, &s1);
 
-        let (mut s2, pos) = cache.lookup(&second).ok_or_else(|| Error::Format("expected a hit".into()))?;
+        let (mut s2, pos) = cache
+            .lookup(&second)
+            .ok_or_else(|| Error::Format("expected a hit".into()))?;
         assert_eq!(pos, shared.len(), "the shared head is the reusable prefix");
-        assert_eq!(s2.len(), pos, "seeded cache holds exactly the shared positions");
+        assert_eq!(
+            s2.len(),
+            pos,
+            "seeded cache holds exactly the shared positions"
+        );
         let got = model.forward_prefill_seq(&second[pos..], &mut s2, pos)?;
 
         // Compare the prompt's final position — the row both paths share.
         let vocab = model.cfg.vocab as usize;
         let (g, w) = (&got[got.len() - vocab..], &want[want.len() - vocab..]);
         for (i, (a, b)) in g.iter().zip(w).enumerate() {
-            assert_eq!(a.to_bits(), b.to_bits(), "logit {i} differs after a prefix-cache hit");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "logit {i} differs after a prefix-cache hit"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -3392,11 +3800,20 @@ mod tests {
         model.forward_prefill_seq(&a, &mut s, 0)?;
         cache.insert(&a, &s);
         // `b` shares no leading token with `a`, so there is nothing to reuse.
-        assert!(cache.lookup(&b).is_none(), "a non-matching prompt must miss");
+        assert!(
+            cache.lookup(&b).is_none(),
+            "a non-matching prompt must miss"
+        );
         // And a hit never consumes the whole prompt — prefill must still run at
         // least one position to produce the logits the first token comes from.
-        let (_, n) = cache.lookup(&a).ok_or_else(|| Error::Format("self-lookup should hit".into()))?;
-        assert_eq!(n, a.len() - 1, "a hit always leaves at least one position to prefill");
+        let (_, n) = cache
+            .lookup(&a)
+            .ok_or_else(|| Error::Format("self-lookup should hit".into()))?;
+        assert_eq!(
+            n,
+            a.len() - 1,
+            "a hit always leaves at least one position to prefill"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -3423,9 +3840,20 @@ mod tests {
             model.forward_prefill_seq(&p, &mut s, 0)?;
             cache.insert(&p, &s);
         }
-        assert!(cache.used <= cache.budget, "used {} over budget {}", cache.used, cache.budget);
-        assert!(!cache.entries.is_empty(), "eviction must not empty the cache");
-        assert!(cache.entries.len() < 4, "some entries must have been evicted");
+        assert!(
+            cache.used <= cache.budget,
+            "used {} over budget {}",
+            cache.used,
+            cache.budget
+        );
+        assert!(
+            !cache.entries.is_empty(),
+            "eviction must not empty the cache"
+        );
+        assert!(
+            cache.entries.len() < 4,
+            "some entries must have been evicted"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -3483,9 +3911,18 @@ mod tests {
     #[test]
     fn engine_publishes_telemetry_for_metrics() -> Result<(), Error> {
         let dir = tiny_dir("metrics_pub")?;
-        let (handle, join) = spawn_tuned(Model::load_streaming_ecache(&dir, true, 8 << 20)?, 4, false, Some(0))?;
+        let (handle, join) = spawn_tuned(
+            Model::load_streaming_ecache(&dir, true, 8 << 20)?,
+            4,
+            false,
+            Some(0),
+        )?;
         // Before any tick, the snapshot is all zeros — the honest answer.
-        assert_eq!(handle.telemetry().steps, 0, "no steps published before the first tick");
+        assert_eq!(
+            handle.telemetry().steps,
+            0,
+            "no steps published before the first tick"
+        );
 
         let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
         handle.submit(EngineRequest {
@@ -3502,7 +3939,7 @@ mod tests {
         while let Some(msg) = rx.blocking_recv() {
             match msg {
                 EngineOut::Token(_) => produced += 1,
-                EngineOut::Finished(_) => {},
+                EngineOut::Finished(_) => {}
                 EngineOut::Error(e) => return Err(Error::Format(e)),
             }
         }
@@ -3517,7 +3954,11 @@ mod tests {
         std::fs::remove_dir_all(&dir)?;
 
         assert!(produced > 0, "sanity: the request decoded something");
-        assert!(t.steps > 0, "the engine must publish its step count; got {}", t.steps);
+        assert!(
+            t.steps > 0,
+            "the engine must publish its step count; got {}",
+            t.steps
+        );
         // Lane timings come from the model, so a non-zero value proves the
         // publish path reaches `Model`, not just that a counter incremented.
         assert!(
@@ -3541,7 +3982,10 @@ mod tests {
         // The prompt repeats a run so prompt-lookup fires; the head is a random
         // tiny fixture, so the two disagree and the hedge is genuinely taken.
         let dir = tiny_dir("hedge_tree")?;
-        let prompts = [vec![1i32, 5, 9, 2, 7, 1, 5, 9, 2], vec![3i32, 8, 4, 3, 8, 4]];
+        let prompts = [
+            vec![1i32, 5, 9, 2, 7, 1, 5, 9, 2],
+            vec![3i32, 8, 4, 3, 8, 4],
+        ];
         let n = 32usize;
 
         let run = |spec: SpecOverride| -> Result<(Vec<Vec<u32>>, EngineTelemetry), Error> {
@@ -3566,7 +4010,7 @@ mod tests {
                 while let Some(msg) = rx.blocking_recv() {
                     match msg {
                         EngineOut::Token(t) => toks.push(t),
-                        EngineOut::Finished(_) => {},
+                        EngineOut::Finished(_) => {}
                         EngineOut::Error(e) => return Err(Error::Format(e)),
                     }
                 }
@@ -3583,20 +4027,48 @@ mod tests {
         // An independent decode, not the engine with the knob off.
         let want: Vec<Vec<u32>> = {
             let m = Model::load(&dir)?;
-            prompts.iter().map(|p| ref_decode(&m, p, n)).collect::<Result<_, Error>>()?
+            prompts
+                .iter()
+                .map(|p| ref_decode(&m, p, n))
+                .collect::<Result<_, Error>>()?
         };
 
-        let base = SpecOverride { depth: Some(4), ngram: Some(3), ..SpecOverride::default() };
-        let (off, t_off) = run(SpecOverride { tree: Some(false), ..base })?;
-        assert_eq!(off, want, "the un-hedged engine already disagrees with a plain greedy decode");
-        assert_eq!(t_off.spec_trees, 0, "no trees may be built with the knob off");
+        let base = SpecOverride {
+            depth: Some(4),
+            ngram: Some(3),
+            ..SpecOverride::default()
+        };
+        let (off, t_off) = run(SpecOverride {
+            tree: Some(false),
+            ..base
+        })?;
+        assert_eq!(
+            off, want,
+            "the un-hedged engine already disagrees with a plain greedy decode"
+        );
+        assert_eq!(
+            t_off.spec_trees, 0,
+            "no trees may be built with the knob off"
+        );
 
-        let (on, t_on) = run(SpecOverride { tree: Some(true), ..base })?;
-        assert!(on.iter().all(|s| !s.is_empty()), "COLI_DRAFT_TREE=1: nothing generated");
-        assert_eq!(on, want, "COLI_DRAFT_TREE=1 changed the served token stream");
+        let (on, t_on) = run(SpecOverride {
+            tree: Some(true),
+            ..base
+        })?;
+        assert!(
+            on.iter().all(|s| !s.is_empty()),
+            "COLI_DRAFT_TREE=1: nothing generated"
+        );
+        assert_eq!(
+            on, want,
+            "COLI_DRAFT_TREE=1 changed the served token stream"
+        );
         // Without this the test would pass on a run where the hedge never fired
         // and no tree row was ever built — which is most of what could go wrong.
-        assert!(t_on.spec_trees > 0, "the two sources must actually have disagreed; trees=0");
+        assert!(
+            t_on.spec_trees > 0,
+            "the two sources must actually have disagreed; trees=0"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -3610,9 +4082,21 @@ mod tests {
         //
         // "No opinion" cases: off, nothing decoding, nothing measured yet.
         assert_eq!(union_depth_cap(0, 8.0, 4), usize::MAX, "cap 0 is off");
-        assert_eq!(union_depth_cap(1000, 8.0, 0), usize::MAX, "no sequences, no opinion");
-        assert_eq!(union_depth_cap(1000, 0.0, 4), usize::MAX, "no measurement yet, no opinion");
-        assert_eq!(union_depth_cap(1000, f64::NAN, 4), usize::MAX, "a NaN EWMA must not become a cap");
+        assert_eq!(
+            union_depth_cap(1000, 8.0, 0),
+            usize::MAX,
+            "no sequences, no opinion"
+        );
+        assert_eq!(
+            union_depth_cap(1000, 0.0, 4),
+            usize::MAX,
+            "no measurement yet, no opinion"
+        );
+        assert_eq!(
+            union_depth_cap(1000, f64::NAN, 4),
+            usize::MAX,
+            "a NaN EWMA must not become a cap"
+        );
 
         // 800 entries at 8 per row over 4 sequences = 25 rows each → depth 24
         // (one of those rows is the committed token, which is not a draft).
@@ -3629,9 +4113,21 @@ mod tests {
         // The floor, which is the case that matters: a budget affording exactly
         // one row per sequence permits depth 0 — speculation stops, decoding
         // does not.
-        assert_eq!(union_depth_cap(32, 8.0, 4), 0, "one row each: no drafts, still decodes");
-        assert_eq!(union_depth_cap(8, 8.0, 4), 0, "a quarter of a row each must not underflow");
-        assert_eq!(union_depth_cap(1, 1e9, 64), 0, "an absurd ceiling still yields a legal depth");
+        assert_eq!(
+            union_depth_cap(32, 8.0, 4),
+            0,
+            "one row each: no drafts, still decodes"
+        );
+        assert_eq!(
+            union_depth_cap(8, 8.0, 4),
+            0,
+            "a quarter of a row each must not underflow"
+        );
+        assert_eq!(
+            union_depth_cap(1, 1e9, 64),
+            0,
+            "an absurd ceiling still yields a legal depth"
+        );
     }
 
     #[test]
@@ -3654,7 +4150,11 @@ mod tests {
                 Model::load(&dir)?,
                 8,
                 false,
-                SpecOverride { depth: Some(4), union_max: Some(cap), ..SpecOverride::default() },
+                SpecOverride {
+                    depth: Some(4),
+                    union_max: Some(cap),
+                    ..SpecOverride::default()
+                },
             )?;
             let mut rxs = Vec::new();
             for p in &prompts {
@@ -3676,7 +4176,7 @@ mod tests {
                 while let Some(msg) = rx.blocking_recv() {
                     match msg {
                         EngineOut::Token(t) => toks.push(t),
-                        EngineOut::Finished(_) => {},
+                        EngineOut::Finished(_) => {}
                         EngineOut::Error(e) => return Err(Error::Format(e)),
                     }
                 }
@@ -3693,14 +4193,26 @@ mod tests {
         // An independent decode, not the engine with the knob off.
         let want: Vec<Vec<u32>> = {
             let m = Model::load(&dir)?;
-            prompts.iter().map(|p| ref_decode(&m, p, n)).collect::<Result<_, Error>>()?
+            prompts
+                .iter()
+                .map(|p| ref_decode(&m, p, n))
+                .collect::<Result<_, Error>>()?
         };
         for cap in [0u64, 1, 8, 64, 100_000] {
             let (got, t) = run(cap)?;
-            assert!(got.iter().all(|s| !s.is_empty()), "cap {cap}: nothing generated");
-            assert_eq!(got, want, "COLI_SPEC_UNION_MAX={cap} changed the served token stream");
+            assert!(
+                got.iter().all(|s| !s.is_empty()),
+                "cap {cap}: nothing generated"
+            );
+            assert_eq!(
+                got, want,
+                "COLI_SPEC_UNION_MAX={cap} changed the served token stream"
+            );
             if cap == 0 {
-                assert_eq!(t.spec_union_stops, 0, "the ceiling is off at 0 and must never bite");
+                assert_eq!(
+                    t.spec_union_stops, 0,
+                    "the ceiling is off at 0 and must never bite"
+                );
             }
         }
         std::fs::remove_dir_all(&dir)?;
@@ -3749,7 +4261,10 @@ mod tests {
         // Counted per admission, not per submit: a request refused at the door
         // never waited for anything, and averaging a refusal in as a zero would
         // flatter the mean exactly when the server is most overloaded.
-        assert_eq!(t.queue_admits, 3, "every admitted request must be counted once");
+        assert_eq!(
+            t.queue_admits, 3,
+            "every admitted request must be counted once"
+        );
         assert!(
             t.queue_wait_max_us >= t.queue_wait_us / t.queue_admits,
             "the max must bound the mean: max={} mean={}",
@@ -3759,13 +4274,17 @@ mod tests {
         // With `max_batch = 1` at least one request demonstrably waited behind
         // another, so a counter stuck at zero is a wiring failure, not a fast
         // machine.
-        assert!(t.queue_wait_max_us > 0, "serialized admissions must show a non-zero wait");
+        assert!(
+            t.queue_wait_max_us > 0,
+            "serialized admissions must show a non-zero wait"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 
     #[test]
-    fn the_topic_map_accumulates_on_the_batched_path_and_credits_the_right_class() -> Result<(), Error> {
+    fn the_topic_map_accumulates_on_the_batched_path_and_credits_the_right_class(
+    ) -> Result<(), Error> {
         // Two defects in one test, because they compound and the second is only
         // reachable once the first is fixed.
         //
@@ -3802,12 +4321,22 @@ mod tests {
         // heavy punctuation) *before* the Code rule, and a braced function body
         // trips it. Parens alone put this in Code.
         let code = "let v = compute(a, b) + scale(c, d) - offset(e);";
-        let prose = "The river had been the town s reason for existing long before anyone wrote it down";
-        assert_eq!(peregrine_model::classify_str(code), peregrine_model::TokenClass::Code);
-        assert_eq!(peregrine_model::classify_str(prose), peregrine_model::TokenClass::Prose);
+        let prose =
+            "The river had been the town s reason for existing long before anyone wrote it down";
+        assert_eq!(
+            peregrine_model::classify_str(code),
+            peregrine_model::TokenClass::Code
+        );
+        assert_eq!(
+            peregrine_model::classify_str(prose),
+            peregrine_model::TokenClass::Prose
+        );
 
         let mut rxs = Vec::new();
-        for (text, class) in [(code, peregrine_model::TokenClass::Code), (prose, peregrine_model::TokenClass::Prose)] {
+        for (text, class) in [
+            (code, peregrine_model::TokenClass::Code),
+            (prose, peregrine_model::TokenClass::Prose),
+        ] {
             let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
             handle.submit(EngineRequest {
                 // The engine never re-classifies; the HTTP layer does, and it is
@@ -3841,8 +4370,8 @@ mod tests {
         // persistence that made the defect invisible.
         let raw = std::fs::read(dir.join("topic_profiles.json"))
             .map_err(|e| Error::Format(format!("no topic_profiles.json written: {e}")))?;
-        let doc: serde_json::Value =
-            serde_json::from_slice(&raw).map_err(|e| Error::Format(format!("bad profile json: {e}")))?;
+        let doc: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| Error::Format(format!("bad profile json: {e}")))?;
         let total = |want: &str| -> u64 {
             doc["classes"]
                 .as_array()
@@ -3855,15 +4384,25 @@ mod tests {
         };
 
         // Something was learned at all — this is defect (1).
-        assert!(total("Code") > 0, "the batched path must feed the topic map; Code counters are all zero");
-        assert!(total("Prose") > 0, "the batched path must feed the topic map; Prose counters are all zero");
+        assert!(
+            total("Code") > 0,
+            "the batched path must feed the topic map; Code counters are all zero"
+        );
+        assert!(
+            total("Prose") > 0,
+            "the batched path must feed the topic map; Prose counters are all zero"
+        );
 
         // And nothing leaked into a class no request carried — this is defect
         // (2). With a single process-wide key, whichever class was admitted last
         // would hold *both* requests' routing and the other would be empty; with
         // per-sequence attribution, a class nobody asked for stays at zero.
         for unused in ["Json", "Math", "Mixed"] {
-            assert_eq!(total(unused), 0, "{unused} was credited routing, but no request carried that class");
+            assert_eq!(
+                total(unused),
+                0,
+                "{unused} was credited routing, but no request carried that class"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -3904,7 +4443,7 @@ mod tests {
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
                     EngineOut::Token(_) => received += 1,
-                    EngineOut::Finished(_) => {},
+                    EngineOut::Finished(_) => {}
                     EngineOut::Error(e) => return Err(Error::Format(e)),
                 }
             }
@@ -3959,7 +4498,10 @@ mod tests {
         // measuring nothing, which is what the `ngram_proposed > 0` assertion
         // below refuses to allow.
         let dir = tiny_dir("ngram_engine")?;
-        let prompts = [vec![1i32, 5, 9, 2, 7, 1, 5, 9, 2], vec![3i32, 8, 4, 3, 8, 4]];
+        let prompts = [
+            vec![1i32, 5, 9, 2, 7, 1, 5, 9, 2],
+            vec![3i32, 8, 4, 3, 8, 4],
+        ];
         // Long enough that suffix repeats have somewhere to land: `draft_depth_for`
         // clamps to `budget_left - 1`, so the last couple of positions never
         // draft at all and a short run can spend its whole match window there.
@@ -3987,7 +4529,7 @@ mod tests {
                 while let Some(msg) = rx.blocking_recv() {
                     match msg {
                         EngineOut::Token(t) => toks.push(t),
-                        EngineOut::Finished(_) => {},
+                        EngineOut::Finished(_) => {}
                         EngineOut::Error(e) => return Err(Error::Format(e)),
                     }
                 }
@@ -4004,18 +4546,44 @@ mod tests {
         // An independent decode, not the engine with the knob off.
         let want: Vec<Vec<u32>> = {
             let m = Model::load(&dir)?;
-            prompts.iter().map(|p| ref_decode(&m, p, n)).collect::<Result<_, Error>>()?
+            prompts
+                .iter()
+                .map(|p| ref_decode(&m, p, n))
+                .collect::<Result<_, Error>>()?
         };
 
-        let (got, t) = run(SpecOverride { depth: Some(4), ngram: Some(3), ..SpecOverride::default() })?;
-        assert!(got.iter().all(|t| !t.is_empty()), "COLI_DRAFT_NGRAM=3: nothing generated");
-        assert_eq!(got, want, "COLI_DRAFT_NGRAM=3 changed the served token stream");
-        assert!(t.ngram_proposed > 0, "the repeated prompt must produce suffix matches; proposed=0");
+        let (got, t) = run(SpecOverride {
+            depth: Some(4),
+            ngram: Some(3),
+            ..SpecOverride::default()
+        })?;
+        assert!(
+            got.iter().all(|t| !t.is_empty()),
+            "COLI_DRAFT_NGRAM=3: nothing generated"
+        );
+        assert_eq!(
+            got, want,
+            "COLI_DRAFT_NGRAM=3 changed the served token stream"
+        );
+        assert!(
+            t.ngram_proposed > 0,
+            "the repeated prompt must produce suffix matches; proposed=0"
+        );
 
         // Off is the historical path, and must land in the same place.
-        let (off, t_off) = run(SpecOverride { depth: Some(4), ngram: Some(0), ..SpecOverride::default() })?;
-        assert_eq!(off, want, "the un-lookahead engine already disagrees with a plain greedy decode");
-        assert_eq!(t_off.ngram_proposed, 0, "COLI_DRAFT_NGRAM=0 must propose nothing");
+        let (off, t_off) = run(SpecOverride {
+            depth: Some(4),
+            ngram: Some(0),
+            ..SpecOverride::default()
+        })?;
+        assert_eq!(
+            off, want,
+            "the un-lookahead engine already disagrees with a plain greedy decode"
+        );
+        assert_eq!(
+            t_off.ngram_proposed, 0,
+            "COLI_DRAFT_NGRAM=0 must propose nothing"
+        );
         Ok(())
     }
 
@@ -4035,7 +4603,10 @@ mod tests {
         let n = 8usize;
 
         let m = Model::load(&dir)?;
-        assert!(!m.has_mtp(), "this fixture must have no head, or the test proves nothing");
+        assert!(
+            !m.has_mtp(),
+            "this fixture must have no head, or the test proves nothing"
+        );
         let want = ref_decode(&m, &prompt, n)?;
         drop(m);
 
@@ -4043,7 +4614,12 @@ mod tests {
             Model::load(&dir)?,
             4,
             false,
-            SpecOverride { depth: Some(4), ngram: Some(3), gdn: Some(true), ..SpecOverride::default() },
+            SpecOverride {
+                depth: Some(4),
+                ngram: Some(3),
+                gdn: Some(true),
+                ..SpecOverride::default()
+            },
         )?;
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineOut>();
         handle.submit(EngineRequest {
@@ -4059,7 +4635,7 @@ mod tests {
         while let Some(msg) = rx.blocking_recv() {
             match msg {
                 EngineOut::Token(t) => got.push(t),
-                EngineOut::Finished(_) => {},
+                EngineOut::Finished(_) => {}
                 EngineOut::Error(e) => return Err(Error::Format(e)),
             }
         }
@@ -4068,9 +4644,18 @@ mod tests {
         if join.join().is_err() {
             return Err(Error::Format("engine thread panicked".into()));
         }
-        assert_eq!(got, want, "prompt-lookup changed the stream on a headless checkpoint");
-        assert!(t.ngram_proposed > 0, "a headless checkpoint must still draft through prompt-lookup");
-        assert_eq!(t.spec_proposed, 0, "there is no MTP head, so nothing may be drafted by one");
+        assert_eq!(
+            got, want,
+            "prompt-lookup changed the stream on a headless checkpoint"
+        );
+        assert!(
+            t.ngram_proposed > 0,
+            "a headless checkpoint must still draft through prompt-lookup"
+        );
+        assert_eq!(
+            t.spec_proposed, 0,
+            "there is no MTP head, so nothing may be drafted by one"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -4111,7 +4696,7 @@ mod tests {
                 while let Some(msg) = rx.blocking_recv() {
                     match msg {
                         EngineOut::Token(t) => toks.push(t),
-                        EngineOut::Finished(_) => {},
+                        EngineOut::Finished(_) => {}
                         EngineOut::Error(e) => return Err(Error::Format(e)),
                     }
                 }
@@ -4130,24 +4715,53 @@ mod tests {
         // checks agrees with it even when both are wrong.
         let want: Vec<Vec<u32>> = {
             let m = Model::load(&dir)?;
-            prompts.iter().map(|p| ref_decode(&m, p, n)).collect::<Result<_, Error>>()?
+            prompts
+                .iter()
+                .map(|p| ref_decode(&m, p, n))
+                .collect::<Result<_, Error>>()?
         };
 
         // Off: the historical behaviour on this arch, and the proof that the
         // fixture and the reference agree before speculation is involved.
-        let (off, t_off) = run_engine(SpecOverride { depth: Some(4), gdn: Some(false), ..SpecOverride::default() })?;
-        assert_eq!(off, want, "the hybrid engine disagrees with a plain greedy decode before speculation");
-        assert_eq!(t_off.spec_proposed, 0, "COLI_SPEC_GDN off must leave a recurrent arch un-speculated");
-        assert_eq!(t_off.gdn_snapshot_bytes, 0, "nothing should be copied when speculation is off");
+        let (off, t_off) = run_engine(SpecOverride {
+            depth: Some(4),
+            gdn: Some(false),
+            ..SpecOverride::default()
+        })?;
+        assert_eq!(
+            off, want,
+            "the hybrid engine disagrees with a plain greedy decode before speculation"
+        );
+        assert_eq!(
+            t_off.spec_proposed, 0,
+            "COLI_SPEC_GDN off must leave a recurrent arch un-speculated"
+        );
+        assert_eq!(
+            t_off.gdn_snapshot_bytes, 0,
+            "nothing should be copied when speculation is off"
+        );
 
         // On: same stream, and the mechanism has to have actually run.
-        let (on, t_on) = run_engine(SpecOverride { depth: Some(4), gdn: Some(true), ..SpecOverride::default() })?;
-        assert!(on.iter().all(|t| !t.is_empty()), "COLI_SPEC_GDN=1: nothing generated");
+        let (on, t_on) = run_engine(SpecOverride {
+            depth: Some(4),
+            gdn: Some(true),
+            ..SpecOverride::default()
+        })?;
+        assert!(
+            on.iter().all(|t| !t.is_empty()),
+            "COLI_SPEC_GDN=1: nothing generated"
+        );
         assert_eq!(on, want, "COLI_SPEC_GDN=1 changed the served token stream");
         // A speculation test that passes because nothing speculated is not a
         // test — the same rule the DSA arm is held to.
-        assert!(t_on.spec_proposed > 0, "COLI_SPEC_GDN=1 must actually draft; proposed=0");
-        assert!(t_on.gdn_snapshot_bytes > 0, "drafting on a recurrent arch must snapshot its state");
+        assert!(
+            t_on.spec_proposed > 0,
+            "COLI_SPEC_GDN=1 must actually draft; proposed=0"
+        );
+        assert!(
+            t_on.gdn_snapshot_bytes > 0,
+            "drafting on a recurrent arch must snapshot its state"
+        );
 
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -4189,7 +4803,7 @@ mod tests {
                 while let Some(msg) = rx.blocking_recv() {
                     match msg {
                         EngineOut::Token(t) => toks.push(t),
-                        EngineOut::Finished(_) => {},
+                        EngineOut::Finished(_) => {}
                         EngineOut::Error(e) => return Err(Error::Format(e)),
                     }
                 }
@@ -4210,12 +4824,21 @@ mod tests {
         // testing is not a test.
         let want: Vec<Vec<u32>> = {
             let m = Model::load(&dir)?;
-            prompts.iter().map(|p| ref_decode(&m, p, n)).collect::<Result<_, Error>>()?
+            prompts
+                .iter()
+                .map(|p| ref_decode(&m, p, n))
+                .collect::<Result<_, Error>>()?
         };
         for depth in [0usize, 1, 4] {
             let got = run_engine(depth)?;
-            assert!(got.iter().all(|t| !t.is_empty()), "COLI_DRAFT={depth}: nothing generated");
-            assert_eq!(got, want, "COLI_DRAFT={depth} changed the served token stream");
+            assert!(
+                got.iter().all(|t| !t.is_empty()),
+                "COLI_DRAFT={depth}: nothing generated"
+            );
+            assert_eq!(
+                got, want,
+                "COLI_DRAFT={depth} changed the served token stream"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -4255,7 +4878,7 @@ mod tests {
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
                     EngineOut::Token(t) => toks.push(t),
-                    EngineOut::Finished(_) => {},
+                    EngineOut::Finished(_) => {}
                     EngineOut::Error(e) => return Err(Error::Format(e)),
                 }
             }
@@ -4265,21 +4888,48 @@ mod tests {
             Ok(toks)
         };
 
-        let on = SpecOverride { depth: Some(4), sampled: Some(true), conf: None, gdn: None, ngram: None, union_max: None, tree: None };
+        let on = SpecOverride {
+            depth: Some(4),
+            sampled: Some(true),
+            conf: None,
+            gdn: None,
+            ngram: None,
+            union_max: None,
+            tree: None,
+        };
         let got = run_engine(on)?;
         assert!(!got.is_empty(), "sampled speculation generated nothing");
-        assert!(got.len() <= n, "served {} tokens for max_new {n}", got.len());
+        assert!(
+            got.len() <= n,
+            "served {} tokens for max_new {n}",
+            got.len()
+        );
         let vocab = Model::load(&dir)?.cfg.vocab as u32;
-        assert!(got.iter().all(|&t| t < vocab), "a served token is out of vocabulary: {got:?}");
+        assert!(
+            got.iter().all(|&t| t < vocab),
+            "a served token is out of vocabulary: {got:?}"
+        );
 
         // Same seed, same knobs, same stream: the accept path must consume the
         // RNG deterministically, or a seeded request is not reproducible.
-        assert_eq!(run_engine(on)?, got, "sampled speculation is not reproducible from its seed");
+        assert_eq!(
+            run_engine(on)?,
+            got,
+            "sampled speculation is not reproducible from its seed"
+        );
 
         // And the knob is a knob: with it off, the same request takes the
         // historical one-row path, whose stream differs precisely because the
         // RNG is consumed differently.
-        let off = run_engine(SpecOverride { depth: Some(4), sampled: Some(false), conf: None, gdn: None, ngram: None, union_max: None, tree: None })?;
+        let off = run_engine(SpecOverride {
+            depth: Some(4),
+            sampled: Some(false),
+            conf: None,
+            gdn: None,
+            ngram: None,
+            union_max: None,
+            tree: None,
+        })?;
         assert!(!off.is_empty(), "the unspeculated path generated nothing");
         assert_ne!(
             off, got,
@@ -4320,7 +4970,7 @@ mod tests {
             while let Some(msg) = rx.blocking_recv() {
                 match msg {
                     EngineOut::Token(t) => toks.push(t),
-                    EngineOut::Finished(_) => {},
+                    EngineOut::Finished(_) => {}
                     EngineOut::Error(e) => return Err(Error::Format(e)),
                 }
             }
@@ -4330,11 +4980,30 @@ mod tests {
             Ok(toks)
         };
 
-        let base = run_engine(SpecOverride { depth: Some(4), sampled: None, conf: Some(0.0), gdn: None, ngram: None, union_max: None, tree: None })?;
+        let base = run_engine(SpecOverride {
+            depth: Some(4),
+            sampled: None,
+            conf: Some(0.0),
+            gdn: None,
+            ngram: None,
+            union_max: None,
+            tree: None,
+        })?;
         assert!(!base.is_empty(), "the baseline generated nothing");
         for floor in [0.65f32, 0.999] {
-            let gated = run_engine(SpecOverride { depth: Some(4), sampled: None, conf: Some(floor), gdn: None, ngram: None, union_max: None, tree: None })?;
-            assert_eq!(gated, base, "a {floor} confidence floor changed a greedy stream");
+            let gated = run_engine(SpecOverride {
+                depth: Some(4),
+                sampled: None,
+                conf: Some(floor),
+                gdn: None,
+                ngram: None,
+                union_max: None,
+                tree: None,
+            })?;
+            assert_eq!(
+                gated, base,
+                "a {floor} confidence floor changed a greedy stream"
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
@@ -4348,23 +5017,59 @@ mod tests {
         // speedup — it is a different answer. So by default a sampled request
         // drafts nothing and takes the historical one-row path, in the same
         // batch as greedy ones, with no special casing anywhere else.
-        assert_eq!(draft_depth_for(4, true, 0.7, 100, false), 0, "temperature > 0 must not speculate");
+        assert_eq!(
+            draft_depth_for(4, true, 0.7, 100, false),
+            0,
+            "temperature > 0 must not speculate"
+        );
         assert_eq!(draft_depth_for(4, true, 0.0, 100, false), 4, "greedy may");
-        assert_eq!(draft_depth_for(4, false, 0.0, 100, false), 0, "…but not without an MTP head");
-        assert_eq!(draft_depth_for(0, true, 0.0, 100, false), 0, "…nor with the knob off");
+        assert_eq!(
+            draft_depth_for(4, false, 0.0, 100, false),
+            0,
+            "…but not without an MTP head"
+        );
+        assert_eq!(
+            draft_depth_for(0, true, 0.0, 100, false),
+            0,
+            "…nor with the knob off"
+        );
         // Never draft past what the request can still emit: a draft accepted
         // beyond `max_new` is work done to produce a token that is discarded.
-        assert_eq!(draft_depth_for(4, true, 0.0, 3, false), 2, "budget of 3 leaves room for 2 drafts");
-        assert_eq!(draft_depth_for(4, true, 0.0, 1, false), 0, "the last token needs no draft");
+        assert_eq!(
+            draft_depth_for(4, true, 0.0, 3, false),
+            2,
+            "budget of 3 leaves room for 2 drafts"
+        );
+        assert_eq!(
+            draft_depth_for(4, true, 0.0, 1, false),
+            0,
+            "the last token needs no draft"
+        );
         assert_eq!(draft_depth_for(4, true, 0.0, 0, false), 0);
 
         // `COLI_DRAFT_SAMPLED` opens the temperature > 0 path — and only that
         // one. Every other reason to refuse still refuses, so the knob cannot
         // become a way to draft without an MTP head or past the token budget.
-        assert_eq!(draft_depth_for(4, true, 0.7, 100, true), 4, "sampled speculation is opt-in, not impossible");
-        assert_eq!(draft_depth_for(4, false, 0.7, 100, true), 0, "…still needs an MTP head");
-        assert_eq!(draft_depth_for(0, true, 0.7, 100, true), 0, "…still needs COLI_DRAFT");
-        assert_eq!(draft_depth_for(4, true, 0.7, 3, true), 2, "…still respects the budget");
+        assert_eq!(
+            draft_depth_for(4, true, 0.7, 100, true),
+            4,
+            "sampled speculation is opt-in, not impossible"
+        );
+        assert_eq!(
+            draft_depth_for(4, false, 0.7, 100, true),
+            0,
+            "…still needs an MTP head"
+        );
+        assert_eq!(
+            draft_depth_for(0, true, 0.7, 100, true),
+            0,
+            "…still needs COLI_DRAFT"
+        );
+        assert_eq!(
+            draft_depth_for(4, true, 0.7, 3, true),
+            2,
+            "…still respects the budget"
+        );
         Ok(())
     }
 
@@ -4406,7 +5111,7 @@ mod tests {
                 while let Some(msg) = rx.blocking_recv() {
                     match msg {
                         EngineOut::Token(t) => toks.push(t),
-                        EngineOut::Finished(_) => {},
+                        EngineOut::Finished(_) => {}
                         EngineOut::Error(e) => return Err(Error::Format(e)),
                     }
                 }
@@ -4420,8 +5125,14 @@ mod tests {
 
         let plain = run_engine(false)?;
         let fused = run_engine(true)?;
-        assert!(plain.iter().all(|t| !t.is_empty()), "the reference run must actually generate");
-        assert_eq!(fused, plain, "fusing a prefill chunk into the decode forward changed the token stream");
+        assert!(
+            plain.iter().all(|t| !t.is_empty()),
+            "the reference run must actually generate"
+        );
+        assert_eq!(
+            fused, plain,
+            "fusing a prefill chunk into the decode forward changed the token stream"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -4441,12 +5152,20 @@ mod tests {
 
         let (handle, join) = spawn(Model::load(&dir)?, 8)?;
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineOut>();
-        handle.submit(EngineRequest { prompt: prompt.clone(), max_new: n, sampler: Sampler::new(0.0, 0.9, 1), out: tx, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose, attribution: None })?;
+        handle.submit(EngineRequest {
+            prompt: prompt.clone(),
+            max_new: n,
+            sampler: Sampler::new(0.0, 0.9, 1),
+            out: tx,
+            priority: Priority::Normal,
+            class: peregrine_model::TokenClass::Prose,
+            attribution: None,
+        })?;
         let mut got = Vec::new();
         while let Some(msg) = rx.blocking_recv() {
             match msg {
                 EngineOut::Token(t) => got.push(t),
-                EngineOut::Finished(_) => {},
+                EngineOut::Finished(_) => {}
                 EngineOut::Error(e) => return Err(Error::Format(e)),
             }
         }
@@ -4454,7 +5173,10 @@ mod tests {
         if join.join().is_err() {
             return Err(Error::Format("engine thread panicked".into()));
         }
-        assert_eq!(got, want, "chunked-prefill engine output must match whole-prefill reference");
+        assert_eq!(
+            got, want,
+            "chunked-prefill engine output must match whole-prefill reference"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -4496,18 +5218,22 @@ mod tests {
         while let Some(msg) = fast_rx.blocking_recv() {
             match msg {
                 EngineOut::Token(t) => fast.push(t),
-                EngineOut::Finished(_) => {},
+                EngineOut::Finished(_) => {}
                 EngineOut::Error(e) => return Err(Error::Format(e)),
             }
         }
-        assert_eq!(fast.len(), n, "the reading client completes while the other never drains");
+        assert_eq!(
+            fast.len(),
+            n,
+            "the reading client completes while the other never drains"
+        );
 
         // The slow client's tokens were queued all along, not dropped.
         let mut slow = Vec::new();
         while let Some(msg) = slow_rx.blocking_recv() {
             match msg {
                 EngineOut::Token(t) => slow.push(t),
-                EngineOut::Finished(_) => {},
+                EngineOut::Finished(_) => {}
                 EngineOut::Error(e) => return Err(Error::Format(e)),
             }
         }
@@ -4529,7 +5255,15 @@ mod tests {
         let (handle, join) = spawn(Model::load(&dir)?, 4)?;
 
         let (tx1, mut rx1) = mpsc::unbounded_channel::<EngineOut>();
-        handle.submit(EngineRequest { prompt: vec![2, 5, 1], max_new: 3, sampler: Sampler::new(0.0, 0.9, 1), out: tx1, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose, attribution: None })?;
+        handle.submit(EngineRequest {
+            prompt: vec![2, 5, 1],
+            max_new: 3,
+            sampler: Sampler::new(0.0, 0.9, 1),
+            out: tx1,
+            priority: Priority::Normal,
+            class: peregrine_model::TokenClass::Prose,
+            attribution: None,
+        })?;
         let mut n1 = 0;
         let mut limited = false;
         while let Some(msg) = rx1.blocking_recv() {
@@ -4543,14 +5277,25 @@ mod tests {
         assert!(limited, "the stream must report the token cap explicitly");
 
         let (tx2, mut rx2) = mpsc::unbounded_channel::<EngineOut>();
-        handle.submit(EngineRequest { prompt: vec![], max_new: 5, sampler: Sampler::new(0.0, 0.9, 1), out: tx2, priority: Priority::Normal, class: peregrine_model::TokenClass::Prose, attribution: None })?;
+        handle.submit(EngineRequest {
+            prompt: vec![],
+            max_new: 5,
+            sampler: Sampler::new(0.0, 0.9, 1),
+            out: tx2,
+            priority: Priority::Normal,
+            class: peregrine_model::TokenClass::Prose,
+            attribution: None,
+        })?;
         let mut n2 = 0;
         while let Some(msg) = rx2.blocking_recv() {
             if let EngineOut::Token(_) = msg {
                 n2 += 1;
             }
         }
-        assert_eq!(n2, 0, "empty prompt must produce no tokens and close the stream");
+        assert_eq!(
+            n2, 0,
+            "empty prompt must produce no tokens and close the stream"
+        );
 
         drop(handle);
         if join.join().is_err() {

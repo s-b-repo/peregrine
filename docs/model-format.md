@@ -64,6 +64,29 @@ In streaming mode, routed-expert tensors are presence-checked at load and then
 read per token over io_uring; the `.mlp.experts.` substring is also how the
 loader sums routed bytes for the streaming-mode heuristic.
 
+### Step 5 Preview (StepFun) additions
+
+The Step 5 Preview checkpoint keeps the same trunk stem (`model.`) and the same
+MoE naming, so every layout, reshard and streaming tool works unchanged. Its
+own tensors, on top of the GLM list above:
+
+- Attention (all lanes): `self_attn.q_proj.weight` is **twice** as wide as the
+  query — query rows then per-head gate rows, the `attn_output_gate` packing
+  every gated GQA container uses — plus `self_attn.k_proj.weight`,
+  `self_attn.v_proj.weight`, `self_attn.o_proj.weight`, and the per-head
+  `self_attn.{q,k}_norm.weight`.
+- Sparse GQA lanes only: `self_attn.index_key_proj.weight`,
+  `self_attn.index_key_norm.weight`, `self_attn.index_query_proj.weight`,
+  `self_attn.index_query_norm.weight`.
+- Dense FFN layers (`moe_layer_list`'s complement): the usual
+  `mlp.{gate,up,down}_proj.weight`.
+
+### Qwen4 (`qwen4_exp`) additions
+
+`qwen4_exp` carries no per-layer input/post norms (their sites are
+`GatedResidual` mixers), no `e_score_correction_bias`, and PLE buffers as I64.
+See [airllm-qwen4-streaming.md](airllm-qwen4-streaming.md).
+
 ## QT quantization formats
 
 The format is **inferred from byte counts, never declared**. For a weight of
@@ -161,6 +184,17 @@ as stop ids), and the DSA fields `index_topk`, `index_n_heads`,
 
 Constraint: **`n_group` must be exactly 1** (GLM-5.2) — anything else is a
 load error.
+
+Step 5 Preview (`model_type: step5` / `Step5ForCausalLM`, optionally nested
+under `text_config`) parses its own keys — `sliding_window`,
+`full_attention_interval` or an explicit `layer_types`,
+`moe_layer_list`, `moe_num_experts`, `moe_top_k`, `moe_intermediate_size`,
+`shared_expert_intermediate_size`, `intermediate_size`,
+`indexer_region_size` / `indexer_topk_regions` / `indexer_num_heads` /
+`indexer_num_groups` / `indexer_head_dim`, `rope_theta` /
+`sparse_rope_theta` / `sparse_rope_head_dim`, `attn_output_gate`, `qk_norm`,
+`need_fp32_gate`, `use_moe_router_bias`, `moe_router_scaling_factor` — with the
+checkpoint's values as defaults. See [step5-preview.md](step5-preview.md).
 
 ## Mixed-precision containers
 

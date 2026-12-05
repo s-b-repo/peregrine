@@ -65,7 +65,8 @@ fn run() -> Result<(), Error> {
         }
         i += 1;
     }
-    let routes = routes_path.ok_or_else(|| Error::Format("missing --routes <routes.json>".to_string()))?;
+    let routes =
+        routes_path.ok_or_else(|| Error::Format("missing --routes <routes.json>".to_string()))?;
     let out = out_path.ok_or_else(|| Error::Format("missing --out <out_dir>".to_string()))?;
     let trace = read_routes(&routes)?;
     let mut ordered = order_experts(&trace, &method)?;
@@ -77,7 +78,9 @@ fn run() -> Result<(), Error> {
     }
     write_schedule(&out, &ordered)?;
     if compress.is_some() && !apply {
-        return Err(Error::Format("--compress only means something with --apply".to_string()));
+        return Err(Error::Format(
+            "--compress only means something with --apply".to_string(),
+        ));
     }
     if apply {
         // Self-reorganizing rewrite: turn the schedule into physical disk
@@ -89,7 +92,11 @@ fn run() -> Result<(), Error> {
         eprintln!(
             "applied physical re-layout to {}/model.safetensors{}",
             out.display(),
-            if compress.is_some() { " (experts zstd-compressed)" } else { "" }
+            if compress.is_some() {
+                " (experts zstd-compressed)"
+            } else {
+                ""
+            }
         );
     }
     eprintln!(

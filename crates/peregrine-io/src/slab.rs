@@ -49,8 +49,16 @@ pub const fn align_up_usize(x: usize, a: usize) -> usize {
 /// throttling: `cudaHostRegister` walks and pins page tables and is far too
 /// expensive to run per read. Returning `false` declines a buffer, and a
 /// declined buffer is never passed to `unpin`.
-type HostPinCallback = unsafe fn(*mut u8, usize) -> bool;
-type PinHook = (HostPinCallback, HostPinCallback);
+///
+/// The pointers are `unsafe fn`: a pin hook dereferences the raw allocation
+/// pointer by contract (`cudaHostRegister` needs the live range), so the
+/// safety obligation belongs on the type — a backend that cannot honor it
+/// cannot be installed — and the two invocation sites below carry the
+/// `# SAFETY` arguments for why *their* calls uphold it.
+type PinHook = (
+    unsafe fn(*mut u8, usize) -> bool,
+    unsafe fn(*mut u8, usize) -> bool,
+);
 static PIN_HOOK: std::sync::OnceLock<PinHook> = std::sync::OnceLock::new();
 
 /// Install the [`PIN_HOOK`]. Returns `false` if one was already installed (the
@@ -59,11 +67,10 @@ static PIN_HOOK: std::sync::OnceLock<PinHook> = std::sync::OnceLock::new();
 /// `unpin` receives the same length `pin` was given, so a backend can keep
 /// live-pinned-bytes accounting without a side table keyed by address.
 ///
-/// # Safety
-/// Both callbacks must accept the base address and size of any live aligned
-/// allocation. They may run concurrently on different allocations. A callback
-/// that accepts a pin must return `true` on unpin only after registration ends.
-pub unsafe fn set_pin_hook(pin: HostPinCallback, unpin: HostPinCallback) -> bool {
+pub fn set_pin_hook(
+    pin: unsafe fn(*mut u8, usize) -> bool,
+    unpin: unsafe fn(*mut u8, usize) -> bool,
+) -> bool {
     PIN_HOOK.set((pin, unpin)).is_ok()
 }
 
@@ -111,7 +118,11 @@ impl AlignedBuf {
         // null; null → `None` below (no `handle_alloc_error` panic).
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(raw)?;
-        debug_assert_eq!(ptr.as_ptr() as usize % ALIGN, 0, "allocator honored the layout alignment");
+        debug_assert_eq!(
+            ptr.as_ptr() as usize % ALIGN,
+            0,
+            "allocator honored the layout alignment"
+        );
         // Ask the kernel to back the range with a transparent huge page when the
         // buffer is at least one huge page (2 MB) — the streaming path allocates
         // per-expert buffers that comfortably exceed that. No-op on non-Linux and
@@ -131,11 +142,20 @@ impl AlignedBuf {
         // Pin last: after the hugepage and NUMA advice, so the hook registers the
         // pages the kernel is actually going to back this range with.
         let pinned = match PIN_HOOK.get() {
-            // SAFETY: this is a live, aligned allocation of exactly len bytes.
+            // SAFETY: `ptr` is a live allocation of exactly `len` bytes (created
+            // above, not yet returned or freed), the exact precondition the pin
+            // hook's contract states. On acceptance the buffer records `pinned`,
+            // which is what routes the matching unpin through `Drop` below
+            // before the range is ever deallocated.
             Some((pin, _)) => unsafe { pin(ptr.as_ptr(), len) },
             None => false,
         };
-        Some(AlignedBuf { ptr, len, layout, pinned })
+        Some(AlignedBuf {
+            ptr,
+            len,
+            layout,
+            pinned,
+        })
     }
 
     /// Whether this buffer is registered with the [`PIN_HOOK`] backend — i.e.
@@ -143,7 +163,6 @@ impl AlignedBuf {
     pub fn is_pinned(&self) -> bool {
         self.pinned
     }
-
 
     /// The usable capacity in bytes (a multiple of [`ALIGN`]).
     pub fn capacity(&self) -> usize {
@@ -170,11 +189,10 @@ impl Drop for AlignedBuf {
         // mapped, and a `cudaHostUnregister` of a freed pointer is undefined.
         if self.pinned {
             if let Some((_, unpin)) = PIN_HOOK.get() {
-                // SAFETY: pin accepted this allocation and it is still live.
-                if !unsafe { unpin(self.ptr.as_ptr(), self.len) } {
-                    // Preserve the allocation if the device may still hold it.
-                    return;
-                }
+                // SAFETY: `self.pinned` means this exact (ptr, len) pair was
+                // accepted by the pin hook, and `dealloc` below has not run —
+                // the range is still mapped, which is the unpin contract.
+                unsafe { unpin(self.ptr.as_ptr(), self.len) };
             }
         }
         // SAFETY: `ptr` came from `alloc_zeroed` with exactly `self.layout` and is
@@ -198,7 +216,11 @@ impl Drop for AlignedBuf {
 /// be `Send` (it crosses the MoE worker channel) — both variants already are.
 pub enum Bytes {
     Vec(Vec<u8>),
-    Aligned { buf: AlignedBuf, head: usize, len: usize },
+    Aligned {
+        buf: AlignedBuf,
+        head: usize,
+        len: usize,
+    },
     /// Refcounted bytes shared between holders. The warm cache stores slabs in
     /// this form so a hit hands out a refcount bump instead of copying the whole
     /// (~19 MB) expert — the copy used to happen while the cache lock was held,
@@ -212,7 +234,11 @@ pub enum Bytes {
     /// separate [`Bytes`], and without a window that split costs a full copy of
     /// each. Backed by `Arc<[u8]>` rather than `Arc<Bytes>` so no variant has to
     /// become `Sync`: [`AlignedBuf`] holds a raw pointer and is deliberately not.
-    View { owner: std::sync::Arc<[u8]>, head: usize, len: usize },
+    View {
+        owner: std::sync::Arc<[u8]>,
+        head: usize,
+        len: usize,
+    },
 }
 
 impl Bytes {
@@ -301,7 +327,11 @@ impl Bytes {
         if head.checked_add(len)? > owner.len() {
             return None;
         }
-        Some(Bytes::View { owner: std::sync::Arc::clone(owner), head, len })
+        Some(Bytes::View {
+            owner: std::sync::Arc::clone(owner),
+            head,
+            len,
+        })
     }
 
     /// Whether the exposed region is empty.
@@ -336,9 +366,11 @@ impl Clone for Bytes {
     fn clone(&self) -> Self {
         match self {
             Bytes::Shared(a) => Bytes::Shared(std::sync::Arc::clone(a)),
-            Bytes::View { owner, head, len } => {
-                Bytes::View { owner: std::sync::Arc::clone(owner), head: *head, len: *len }
-            }
+            Bytes::View { owner, head, len } => Bytes::View {
+                owner: std::sync::Arc::clone(owner),
+                head: *head,
+                len: *len,
+            },
             other => Bytes::Vec(other.to_vec()),
         }
     }
@@ -531,13 +563,21 @@ mod tests {
     fn aligned_buf_is_aligned_and_round_trips() -> Result<(), &'static str> {
         for cap in [1usize, 4095, 4096, 4097, 100_000] {
             let mut b = AlignedBuf::with_capacity(cap).ok_or("alloc failed")?;
-            assert_eq!(b.as_slice().as_ptr() as usize % ALIGN, 0, "base 4096-aligned");
+            assert_eq!(
+                b.as_slice().as_ptr() as usize % ALIGN,
+                0,
+                "base 4096-aligned"
+            );
             assert_eq!(b.capacity(), align_up_usize(cap.max(1), ALIGN));
             // write a pattern through the mutable view, read it back
             for (i, x) in b.as_mut_slice().iter_mut().enumerate() {
                 *x = (i % 251) as u8;
             }
-            assert!(b.as_slice().iter().enumerate().all(|(i, &x)| x == (i % 251) as u8));
+            assert!(b
+                .as_slice()
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| x == (i % 251) as u8));
         }
         Ok(())
     }
@@ -559,14 +599,21 @@ mod tests {
         // do: same generation, buffer already back on the free-list.
         let stray = AlignedBuf::with_capacity(4096).ok_or("alloc")?;
         p.checkin_tagged(SlabHandle { buf: stray, gen });
-        assert_eq!(p.allocated(), 1, "a rejected return must not enter the pool's accounting");
+        assert_eq!(
+            p.allocated(),
+            1,
+            "a rejected return must not enter the pool's accounting"
+        );
         assert_eq!(p.in_use(), 0);
 
         // The decisive assertion: had the buffer been accepted, the free-list
         // would hold two entries for one allocation and the next two checkouts
         // would hand the same memory to two holders.
         let first = p.checkout_tagged(4096).ok_or("checkout after reject")?;
-        assert!(p.checkout_tagged(4096).is_none(), "pool of 1 must not hand out a second buffer");
+        assert!(
+            p.checkout_tagged(4096).is_none(),
+            "pool of 1 must not hand out a second buffer"
+        );
         p.checkin_tagged(first);
         Ok(())
     }
@@ -583,13 +630,22 @@ mod tests {
         b.checkin_tagged(h0);
         let from_a = a.checkout_tagged(4096).ok_or("a0")?;
         b.checkin_tagged(from_a);
-        assert_eq!(b.allocated(), 1, "foreign buffer must not join the pool's accounting");
+        assert_eq!(
+            b.allocated(),
+            1,
+            "foreign buffer must not join the pool's accounting"
+        );
         // `b` holds exactly the one allocation it made, free. If the foreign
         // buffer had been accepted its free-list would hold two entries against
         // one allocation, and `b` would hand out two live buffers from a pool of
         // one — the aliasing this check exists to prevent.
-        let own = b.checkout_tagged(4096).ok_or("b's own buffer is available")?;
-        assert!(b.checkout_tagged(4096).is_none(), "pool of 1 must not hand out a second buffer");
+        let own = b
+            .checkout_tagged(4096)
+            .ok_or("b's own buffer is available")?;
+        assert!(
+            b.checkout_tagged(4096).is_none(),
+            "pool of 1 must not hand out a second buffer"
+        );
         b.checkin_tagged(own);
         Ok(())
     }
@@ -608,8 +664,16 @@ mod tests {
         a.as_mut_slice()[0] = 0xAB;
         p.checkin(a);
         let a2 = p.checkout(4096).ok_or("checkout a2")?;
-        assert_eq!(a2.as_slice().as_ptr() as usize, addr_a, "reused, not re-allocated");
-        assert_eq!(a2.as_slice()[0], 0xAB, "same buffer contents survived checkin/checkout");
+        assert_eq!(
+            a2.as_slice().as_ptr() as usize,
+            addr_a,
+            "reused, not re-allocated"
+        );
+        assert_eq!(
+            a2.as_slice()[0],
+            0xAB,
+            "same buffer contents survived checkin/checkout"
+        );
         assert_eq!(p.allocated(), 2, "no growth past max_bufs");
         p.checkin(a2);
         p.checkin(b);
@@ -635,20 +699,21 @@ mod tests {
         static PINS: AtomicUsize = AtomicUsize::new(0);
         static UNPINS: AtomicUsize = AtomicUsize::new(0);
 
-        fn pin(_p: *mut u8, len: usize) -> bool {
+        unsafe fn pin(_p: *mut u8, len: usize) -> bool {
             if len != OWNED {
                 return false; // declined: not ours, and never passed to unpin
             }
             PINS.fetch_add(1, Ordering::SeqCst);
             true
         }
-        fn unpin(_p: *mut u8, _len: usize) -> bool {
+        unsafe fn unpin(_p: *mut u8, _len: usize) -> bool {
             UNPINS.fetch_add(1, Ordering::SeqCst);
             true
         }
 
-        // SAFETY: both callbacks only inspect the size and update atomic counters.
-        if !unsafe { super::set_pin_hook(pin, unpin) } {
+        // The `unsafe fn` callbacks above only inspect the size and update
+        // atomic counters; the hook install itself is safe.
+        if !super::set_pin_hook(pin, unpin) {
             eprintln!("skipping: a pin hook was already installed in this process");
             return;
         }
@@ -663,11 +728,22 @@ mod tests {
                 eprintln!("skipping: allocation of {OWNED} bytes failed");
                 return;
             };
-            assert!(b.is_pinned(), "the hook accepted this size, so the buffer must record it");
+            assert!(
+                b.is_pinned(),
+                "the hook accepted this size, so the buffer must record it"
+            );
             assert_eq!(PINS.load(Ordering::SeqCst), before.0 + 1, "pin ran once");
-            assert_eq!(UNPINS.load(Ordering::SeqCst), before.1, "unpin must not run while the buffer lives");
+            assert_eq!(
+                UNPINS.load(Ordering::SeqCst),
+                before.1,
+                "unpin must not run while the buffer lives"
+            );
         }
-        assert_eq!(UNPINS.load(Ordering::SeqCst), before.1 + 1, "unpin ran exactly once on drop");
+        assert_eq!(
+            UNPINS.load(Ordering::SeqCst),
+            before.1 + 1,
+            "unpin ran exactly once on drop"
+        );
 
         // A declined buffer must never reach unpin.
         let unpins = UNPINS.load(Ordering::SeqCst);
@@ -678,6 +754,10 @@ mod tests {
             };
             assert!(!b.is_pinned(), "the hook declined this size");
         }
-        assert_eq!(UNPINS.load(Ordering::SeqCst), unpins, "a declined buffer must not be unpinned");
+        assert_eq!(
+            UNPINS.load(Ordering::SeqCst),
+            unpins,
+            "a declined buffer must not be unpinned"
+        );
     }
 }

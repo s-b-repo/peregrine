@@ -172,12 +172,10 @@ impl NativeChat {
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .env_remove("PEREGRINE_API_KEY");
-        let output = run_worker(&mut decoder, None)
-            .await
-            .map_err(|error| {
-                eprintln!("peregrine-serve: Nina decoder: {error}");
-                ApiError::internal("Peregrine could not start the Nina decoder")
-            })?;
+        let output = run_worker(&mut decoder, None).await.map_err(|error| {
+            eprintln!("peregrine-serve: Nina decoder: {error}");
+            ApiError::internal("Peregrine could not start the Nina decoder")
+        })?;
         if !output.status.success() {
             eprintln!(
                 "peregrine-serve: Nina decoder exited {}: {}",
@@ -415,10 +413,12 @@ impl Suite {
             worker.arg("--store").arg(path);
         }
         let inference = async {
-            let output = run_worker(&mut worker, Some(&input)).await.map_err(|error| {
-                eprintln!("peregrine-serve: Omni worker: {error}");
-                ApiError::internal("Omni worker could not complete")
-            })?;
+            let output = run_worker(&mut worker, Some(&input))
+                .await
+                .map_err(|error| {
+                    eprintln!("peregrine-serve: Omni worker: {error}");
+                    ApiError::internal("Omni worker could not complete")
+                })?;
             let mut reply = decode_reply(model, output)?;
             let mut finish = "stop";
             if let Some(prompt) = reply.native_prompt.take() {
@@ -446,18 +446,31 @@ impl Suite {
     }
 }
 
-pub(super) async fn run_worker(worker: &mut Command, input: Option<&[u8]>) -> std::io::Result<Output> {
+pub(super) async fn run_worker(
+    worker: &mut Command,
+    input: Option<&[u8]>,
+) -> std::io::Result<Output> {
     use std::io::Error as IoError;
 
-    let stdin_mode = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let stdin_mode = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = worker
         .stdin(stdin_mode)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take().ok_or_else(|| IoError::other("worker stdout unavailable"))?;
-    let stderr = child.stderr.take().ok_or_else(|| IoError::other("worker stderr unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| IoError::other("worker stdout unavailable"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| IoError::other("worker stderr unavailable"))?;
     let send_input = async move {
         let result = match input {
             Some(bytes) => {
@@ -479,7 +492,11 @@ pub(super) async fn run_worker(worker: &mut Command, input: Option<&[u8]>) -> st
             if status.success() {
                 written?;
             }
-            Ok(Output { status, stdout, stderr })
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
         }
         Err(error) => {
             if let Err(cleanup) = child.kill().await {
@@ -498,7 +515,9 @@ async fn read_bounded(
     let mut bytes = Vec::new();
     pipe.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
     if bytes.len() > limit {
-        return Err(std::io::Error::other(format!("worker {name} exceeds {limit} bytes")));
+        return Err(std::io::Error::other(format!(
+            "worker {name} exceeds {limit} bytes"
+        )));
     }
     Ok(bytes)
 }
@@ -583,9 +602,7 @@ async fn completions(
     let max_tokens = request.chat.token_limit()?;
     let accepts_history = suite.conversations && route.accepts_history();
     let input = request.input(accepts_history)?;
-    let (reply, finish) = suite
-        .complete(&request.model, input, max_tokens)
-        .await?;
+    let (reply, finish) = suite.complete(&request.model, input, max_tokens).await?;
     let id = format!("chatcmpl-{}", seed());
     let created = unix_seconds();
     if request.chat.stream {

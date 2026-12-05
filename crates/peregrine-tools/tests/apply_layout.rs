@@ -22,7 +22,9 @@ fn apply_layout_is_bit_identical() -> Result<(), peregrine_core::Error> {
     // Physically rewrite with a deliberately reversed expert order per layer.
     let n_experts = 4i32;
     let n_layers = 2usize;
-    let ordered: Vec<Vec<i32>> = (0..n_layers).map(|_| (0..n_experts).rev().collect()).collect();
+    let ordered: Vec<Vec<i32>> = (0..n_layers)
+        .map(|_| (0..n_experts).rev().collect())
+        .collect();
     peregrine_tools::apply_layout(&dir, &ordered)?;
 
     // Same predictions from the re-laid checkpoint.
@@ -30,7 +32,10 @@ fn apply_layout_is_bit_identical() -> Result<(), peregrine_core::Error> {
         let mut m = Model::load(&dir)?;
         m.teacher_forcing(&toks)?
     };
-    assert_eq!(got, want, "physical re-layout must not change any prediction");
+    assert_eq!(
+        got, want,
+        "physical re-layout must not change any prediction"
+    );
 
     // The rewrite really moved the expert tensors: layer-1 expert 3 now
     // precedes expert 0 in the file (offset order matches the schedule).
@@ -38,14 +43,18 @@ fn apply_layout_is_bit_identical() -> Result<(), peregrine_core::Error> {
     let off = |name: &str| st.find(name).map(|t| t.off).unwrap_or(u64::MAX);
     let e3 = off("model.layers.1.mlp.experts.3.gate_proj.weight");
     let e0 = off("model.layers.1.mlp.experts.0.gate_proj.weight");
-    assert!(e3 < e0, "reversed schedule → expert 3 stored before expert 0 ({e3} vs {e0})");
+    assert!(
+        e3 < e0,
+        "reversed schedule → expert 3 stored before expert 0 ({e3} vs {e0})"
+    );
 
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
 #[test]
-fn apply_layout_with_zstd_compresses_experts_and_stays_bit_identical() -> Result<(), peregrine_core::Error> {
+fn apply_layout_with_zstd_compresses_experts_and_stays_bit_identical(
+) -> Result<(), peregrine_core::Error> {
     // The `--compress zstd` arm of the rewrite: expert payloads re-encode
     // while they pass through memory, the reader decompresses transparently,
     // and predictions must not move. Non-expert tensors keep their scheme.
@@ -83,7 +92,10 @@ fn apply_layout_with_zstd_compresses_experts_and_stays_bit_identical() -> Result
         let mut m = Model::load(&dir)?;
         m.teacher_forcing(&toks)?
     };
-    assert_eq!(got, want, "zstd-compressed rewrite must not change any prediction");
+    assert_eq!(
+        got, want,
+        "zstd-compressed rewrite must not change any prediction"
+    );
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

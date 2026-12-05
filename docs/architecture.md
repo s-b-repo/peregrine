@@ -70,10 +70,31 @@ RAM       ──  warm expert cache (priority-weighted LRU + Bloom filter, optio
 SSD       ──  everything else, streamed per token over io_uring
 ```
 
-Residency is decided by a greedy heat/bytes knapsack (`gpu.rs::solve_residency_greedy`),
-falling back to round-robin on a cold heat table. The
+Residency is decided by a size-aware greedy heat/bytes knapsack
+(`gpu.rs::solve_residency_sized`; an earlier revision of this page named
+`solve_residency_greedy`, which predates the sizing fix and has no production
+caller), falling back to round-robin on a cold heat table. The
 [`LaneBalancer`](adaptive-runtime.md) can override static residency at dispatch
 time when telemetry shows one lane is the bottleneck.
+
+## Supported architectures
+
+`Cfg::load` dispatches on the checkpoint's own `model_type`, never by guessing
+from field presence — an unrecognised declaration is a load error, not a
+default-shaped guess. What runs today:
+
+| `Arch` | `model_type` | Attention | Feed-forward | Status |
+|---|---|---|---|---|
+| `GlmMla` | `glm*` / `deepseek*` | MLA (kv/qk latents, RoPE) | softmax-MoE + dense prefix | full: prefill, decode, MTP,GPU lane |
+| `DenseGqa` | `qwen3` | gated GQA, per-head q/k norm | dense SwiGLU | full |
+| `HybridGdn` | `qwen3_5` / `qwen3_next` | gated GQA + gated-DeltaNet, per-layer | dense SwiGLU | full |
+| `Glm5Next` | `glm5_next` | KDA linear + NoPE MLA, k-pool DSA indexer | sigmoid MoE on mHC streams | full — see [deployment](deployment-glm53-flash.md) |
+| `Qwen4Exp` | `qwen4_exp` | QSA sparse + GDN, hyper-connection streams | softmax-MoE, on-demand experts | single-stream + expert streaming — see [airllm-qwen4-streaming.md](airllm-qwen4-streaming.md) |
+| `Step5` | `step5` | 3:1 sliding-window / Sparse GQA indexer | sigmoid MoE, 4 dense layers | single-stream — see [step5-preview.md](step5-preview.md) |
+
+Each architecture that cannot run a path refuses loudly, naming the capability,
+rather than degrading into a wrong answer: batched serving on `Qwen4Exp` and
+`Step5`, MTP/RLM on both, GPU lanes on both.
 
 ## Forward pass: one MoE layer
 

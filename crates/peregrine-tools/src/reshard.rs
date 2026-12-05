@@ -82,25 +82,38 @@ pub fn parse_groups(s: &str) -> Result<Vec<GroupSpec>, Error> {
         if part.is_empty() {
             continue;
         }
-        let (name, w) = part
-            .split_once(':')
-            .ok_or_else(|| Error::Format(format!("--groups entry '{part}' is not <name>:<weight>")))?;
-        let weight: f64 = w
-            .parse()
-            .map_err(|e| Error::Format(format!("--groups entry '{part}': weight '{w}' is not a number ({e})")))?;
+        let (name, w) = part.split_once(':').ok_or_else(|| {
+            Error::Format(format!("--groups entry '{part}' is not <name>:<weight>"))
+        })?;
+        let weight: f64 = w.parse().map_err(|e| {
+            Error::Format(format!(
+                "--groups entry '{part}': weight '{w}' is not a number ({e})"
+            ))
+        })?;
         if !weight.is_finite() || weight <= 0.0 {
-            return Err(Error::Format(format!("--groups entry '{part}': weight must be a positive number")));
+            return Err(Error::Format(format!(
+                "--groups entry '{part}': weight must be a positive number"
+            )));
         }
         // The name is embedded in filenames, so keep it filesystem-inert.
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
             return Err(Error::Format(format!(
                 "--groups name '{name}' must be non-empty [A-Za-z0-9_-] (it becomes part of filenames)"
             )));
         }
         if out.iter().any(|g| g.name == name) {
-            return Err(Error::Format(format!("--groups name '{name}' listed twice")));
+            return Err(Error::Format(format!(
+                "--groups name '{name}' listed twice"
+            )));
         }
-        out.push(GroupSpec { name: name.to_string(), weight });
+        out.push(GroupSpec {
+            name: name.to_string(),
+            weight,
+        });
     }
     if out.is_empty() {
         return Err(Error::Format("--groups is empty".into()));
@@ -122,7 +135,11 @@ pub struct Options {
 
 impl Options {
     pub fn new(groups: Vec<GroupSpec>) -> Options {
-        Options { groups, route_stats: None, trunk_shard_bytes: TRUNK_SHARD_BYTES }
+        Options {
+            groups,
+            route_stats: None,
+            trunk_shard_bytes: TRUNK_SHARD_BYTES,
+        }
     }
 }
 
@@ -180,7 +197,10 @@ fn region_rank(name: &str) -> (usize, &str) {
         .and_then(|rest| rest.split_once('.'))
         .map(|(_, s)| s)
         .unwrap_or("");
-    let rank = EXPERT_REGION_ORDER.iter().position(|&s| s == suffix).unwrap_or(EXPERT_REGION_ORDER.len());
+    let rank = EXPERT_REGION_ORDER
+        .iter()
+        .position(|&s| s == suffix)
+        .unwrap_or(EXPERT_REGION_ORDER.len());
     (rank, suffix)
 }
 
@@ -197,7 +217,12 @@ fn scan(st: &SafeTensors, mtp_cutoff: Option<usize>) -> (ExpertMap, Vec<String>)
     for t in st.tensors() {
         match expert_coords(&t.name) {
             Some((layer, expert)) if mtp_cutoff.is_none_or(|n| layer < n) => {
-                experts.entry(layer).or_default().entry(expert).or_default().push(t.name.clone());
+                experts
+                    .entry(layer)
+                    .or_default()
+                    .entry(expert)
+                    .or_default()
+                    .push(t.name.clone());
             }
             _ => trunk.push(t.name.clone()),
         }
@@ -217,8 +242,8 @@ fn scan(st: &SafeTensors, mtp_cutoff: Option<usize>) -> (ExpertMap, Vec<String>)
 /// checked: a mismatched trace would misalign every layer.
 fn load_heat(path: &Path, n_layers: usize, n_experts: usize) -> Result<Vec<u64>, Error> {
     let bytes = std::fs::read(path).ctx(|| format!("read {}", path.display()))?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
     let arr = v
         .get("heat")
         .and_then(|h| h.as_array())
@@ -295,7 +320,13 @@ fn plan_with(st: &SafeTensors, model: &Path, opts: &Options) -> Result<Plan, Err
     let n_experts = cfg
         .as_ref()
         .map(|c| c.n_experts as usize)
-        .unwrap_or_else(|| experts.values().flat_map(|l| l.keys()).max().map_or(0, |m| m + 1));
+        .unwrap_or_else(|| {
+            experts
+                .values()
+                .flat_map(|l| l.keys())
+                .max()
+                .map_or(0, |m| m + 1)
+        });
     let n_layers = mtp_cutoff.unwrap_or_else(|| experts.keys().max().map_or(0, |m| m + 1));
     let heat: Option<Vec<u64>> = match &opts.route_stats {
         Some(p) => Some(load_heat(p, n_layers, n_experts)?),
@@ -313,11 +344,21 @@ fn plan_with(st: &SafeTensors, model: &Path, opts: &Options) -> Result<Plan, Err
         let ids: Vec<usize> = layer_experts.keys().copied().collect();
         let raw_row: Vec<u64> = ids
             .iter()
-            .map(|&e| heat.as_ref().and_then(|h| h.get(layer * n_experts + e)).copied().unwrap_or(0))
+            .map(|&e| {
+                heat.as_ref()
+                    .and_then(|h| h.get(layer * n_experts + e))
+                    .copied()
+                    .unwrap_or(0)
+            })
             .collect();
         let eff = effective_heat(&raw_row);
         let mut order: Vec<usize> = (0..ids.len()).collect();
-        order.sort_by(|&a, &b| eff[b].partial_cmp(&eff[a]).unwrap_or(std::cmp::Ordering::Equal).then(ids[a].cmp(&ids[b])));
+        order.sort_by(|&a, &b| {
+            eff[b]
+                .partial_cmp(&eff[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(ids[a].cmp(&ids[b]))
+        });
         let mut loads = vec![0f64; ngroups];
         let slot = assignment.entry(layer).or_default();
         let layer_heat: f64 = eff.iter().sum();
@@ -339,7 +380,13 @@ fn plan_with(st: &SafeTensors, model: &Path, opts: &Options) -> Result<Plan, Err
     }
     let token_share: Vec<f64> = token_share_num
         .iter()
-        .map(|&n| if token_share_den > 0.0 { n / token_share_den } else { 0.0 })
+        .map(|&n| {
+            if token_share_den > 0.0 {
+                n / token_share_den
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     // File layout: one file per (layer, group) with members, experts ascending,
@@ -380,12 +427,18 @@ fn plan_with(st: &SafeTensors, model: &Path, opts: &Options) -> Result<Plan, Err
     let mut cur: Vec<String> = Vec::new();
     let mut cur_bytes = 0u64;
     let mut trunk_idx = 0usize;
-    let roll = |cur: &mut Vec<String>, cur_bytes: &mut u64, files: &mut Vec<FilePlan>, trunk_idx: &mut usize| {
+    let roll = |cur: &mut Vec<String>,
+                cur_bytes: &mut u64,
+                files: &mut Vec<FilePlan>,
+                trunk_idx: &mut usize| {
         if cur.is_empty() {
             return;
         }
         files.push(FilePlan {
-            file_name: format!("trunk-{}-{:05}.safetensors", opts.groups[0].name, *trunk_idx),
+            file_name: format!(
+                "trunk-{}-{:05}.safetensors",
+                opts.groups[0].name, *trunk_idx
+            ),
             group: 0,
             tensors: std::mem::take(cur),
             bytes: *cur_bytes,
@@ -421,6 +474,8 @@ fn dtype_str(d: Dtype) -> &'static str {
         Dtype::Bf16 => "BF16",
         Dtype::F16 => "F16",
         Dtype::U8 => "U8",
+        Dtype::F8E4M3 => "F8_E4M3",
+        Dtype::I64 => "I64",
     }
 }
 
@@ -431,7 +486,10 @@ fn piece_meta(t: &TensorInfo) -> PieceMeta {
     let mut extra: Vec<(String, serde_json::Value)> = Vec::new();
     if let Some(tag) = t.compression.tag() {
         extra.push(("compression".into(), serde_json::json!(tag)));
-        extra.push(("uncompressed_nbytes".into(), serde_json::json!(t.uncompressed_nbytes)));
+        extra.push((
+            "uncompressed_nbytes".into(),
+            serde_json::json!(t.uncompressed_nbytes),
+        ));
     }
     if let Some((tag, gs)) = &t.layout {
         extra.push(("layout".into(), serde_json::json!(tag)));
@@ -456,11 +514,18 @@ struct SourceFiles<'a> {
 
 impl<'a> SourceFiles<'a> {
     fn new(st: &'a SafeTensors) -> SourceFiles<'a> {
-        Self { st, files: st.shards().map(|(_, f)| f).collect(), copy_buf: Vec::new() }
+        Self {
+            st,
+            files: st.shards().map(|(_, f)| f).collect(),
+            copy_buf: Vec::new(),
+        }
     }
 
     fn file(&self, idx: usize) -> Result<&'a File, Error> {
-        self.files.get(idx).copied().ok_or_else(|| Error::Format(format!("unknown shard index {idx}")))
+        self.files
+            .get(idx)
+            .copied()
+            .ok_or_else(|| Error::Format(format!("unknown shard index {idx}")))
     }
 
     /// Stream one tensor's on-disk region into `w`, verbatim, in bounded chunks.
@@ -468,22 +533,31 @@ impl<'a> SourceFiles<'a> {
         let f = self.file(t.file_idx)?;
         let mut off = t.off;
         let mut remaining = t.nbytes.max(0) as usize;
-        self.copy_buf.resize(self.copy_buf.len().max(COPY_CHUNK.min(remaining)), 0);
+        self.copy_buf
+            .resize(self.copy_buf.len().max(COPY_CHUNK.min(remaining)), 0);
         while remaining > 0 {
             let n = COPY_CHUNK.min(remaining);
-            f.read_exact_at(&mut self.copy_buf[..n], off).ctx(|| format!("read '{}' @ {off}", t.name))?;
-            w.write_all(&self.copy_buf[..n]).ctx(|| format!("write '{}'", t.name))?;
+            f.read_exact_at(&mut self.copy_buf[..n], off)
+                .ctx(|| format!("read '{}' @ {off}", t.name))?;
+            w.write_all(&self.copy_buf[..n])
+                .ctx(|| format!("write '{}'", t.name))?;
             off += n as u64;
             remaining -= n;
         }
         Ok(())
     }
 
-    fn write_file(&mut self, plan: &FilePlan, path: &Path, meta: &[(String, String)]) -> Result<(), Error> {
+    fn write_file(
+        &mut self,
+        plan: &FilePlan,
+        path: &Path,
+        meta: &[(String, String)],
+    ) -> Result<(), Error> {
         let mut infos = Vec::with_capacity(plan.tensors.len());
         for name in &plan.tensors {
-            infos.push(self.st.find(name)
-                .ok_or_else(|| Error::Format(format!("planned tensor '{name}' vanished from the source")))?);
+            infos.push(self.st.find(name).ok_or_else(|| {
+                Error::Format(format!("planned tensor '{name}' vanished from the source"))
+            })?);
         }
         let pieces: Vec<PieceMeta> = infos.iter().map(|t| piece_meta(t)).collect();
         write_streaming(path, meta, &pieces, |i, w| self.copy_region(infos[i], w))
@@ -492,12 +566,19 @@ impl<'a> SourceFiles<'a> {
 
 fn copy_sidecars(model: &Path, out: &Path) -> Result<Vec<String>, Error> {
     let mut copied = Vec::new();
-    for name in ["config.json", "tokenizer.json", "generation_config.json", "tokenizer_config.json"] {
+    for name in [
+        "config.json",
+        "tokenizer.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+    ] {
         let source = model.join(name);
         if source.try_exists()? {
             let dest = out.join(name);
             fs::copy(&source, &dest).ctx(|| format!("copy {name}"))?;
-            File::open(&dest)?.sync_all().ctx(|| format!("sync {}", dest.display()))?;
+            File::open(&dest)?
+                .sync_all()
+                .ctx(|| format!("sync {}", dest.display()))?;
             copied.push(name.to_string());
         }
     }
@@ -508,7 +589,9 @@ fn copy_sidecars(model: &Path, out: &Path) -> Result<Vec<String>, Error> {
 /// Group zero is the model directory for the embedding, head and sidecars.
 pub fn plan_layers(model: &Path, n_drives: usize) -> Result<Vec<FilePlan>, Error> {
     if n_drives == 0 {
-        return Err(Error::Format("at least one --layer-drive is required".into()));
+        return Err(Error::Format(
+            "at least one --layer-drive is required".into(),
+        ));
     }
     let cfg = Cfg::load(model)?;
     let st = SafeTensors::open(model)?;
@@ -526,16 +609,25 @@ pub fn plan_layers(model: &Path, n_drives: usize) -> Result<Vec<FilePlan>, Error
         FilePlan {
             file_name,
             group,
-            bytes: tensors.iter().map(|t| t.nbytes as u64).fold(0, u64::saturating_add),
+            bytes: tensors
+                .iter()
+                .map(|t| t.nbytes as u64)
+                .fold(0, u64::saturating_add),
             tensors: tensors.into_iter().map(|t| t.name.clone()).collect(),
         }
     };
     let mut files = Vec::with_capacity(n_layers + 1);
     for (i, tensors) in layers.into_iter().enumerate() {
         if tensors.is_empty() {
-            return Err(Error::Format(format!("no tensors found for transformer layer {i}")));
+            return Err(Error::Format(format!(
+                "no tensors found for transformer layer {i}"
+            )));
         }
-        files.push(make_file(format!("layer-{i:05}.safetensors"), 1 + i % n_drives, tensors));
+        files.push(make_file(
+            format!("layer-{i:05}.safetensors"),
+            1 + i % n_drives,
+            tensors,
+        ));
     }
     if !global.is_empty() {
         files.push(make_file("global.safetensors".into(), 0, global));
@@ -553,7 +645,8 @@ impl LayerDirectories {
     fn create(&mut self, path: &Path) -> Result<PathBuf, Error> {
         fs::create_dir(path).ctx(|| format!("create new model directory {}", path.display()))?;
         self.created.push(path.to_path_buf());
-        path.canonicalize().ctx(|| format!("resolve {}", path.display()))
+        path.canonicalize()
+            .ctx(|| format!("resolve {}", path.display()))
     }
 }
 
@@ -571,7 +664,12 @@ impl Drop for LayerDirectories {
 
 /// Write complete layer files to new directories on their destination drives.
 /// The model paths file is installed only after all shards and sidecars land.
-pub fn write_layers(model: &Path, out: &Path, drives: &[PathBuf], files: &[FilePlan]) -> Result<WriteReport, Error> {
+pub fn write_layers(
+    model: &Path,
+    out: &Path,
+    drives: &[PathBuf],
+    files: &[FilePlan],
+) -> Result<WriteReport, Error> {
     let st = SafeTensors::open(model)?;
     let mut src = SourceFiles::new(&st);
     let mut dirs = LayerDirectories::default();
@@ -579,7 +677,8 @@ pub fn write_layers(model: &Path, out: &Path, drives: &[PathBuf], files: &[FileP
     let mut roots = BTreeMap::new();
     for group in files.iter().map(|f| f.group).filter(|&g| g != 0) {
         if let std::collections::btree_map::Entry::Vacant(entry) = roots.entry(group) {
-            let path = drives.get(group - 1)
+            let path = drives
+                .get(group - 1)
                 .ok_or_else(|| Error::Format(format!("no destination for layer drive {group}")))?;
             entry.insert(dirs.create(path)?);
         }
@@ -591,7 +690,11 @@ pub fn write_layers(model: &Path, out: &Path, drives: &[PathBuf], files: &[FileP
         manifest: out.join("model_paths.json"),
     };
     for file in files {
-        let root = if file.group == 0 { &out } else { &roots[&file.group] };
+        let root = if file.group == 0 {
+            &out
+        } else {
+            &roots[&file.group]
+        };
         let path = root.join(&file.file_name);
         src.write_file(file, &path, &[])?;
         report.bytes_written = report.bytes_written.saturating_add(file.bytes);
@@ -633,8 +736,14 @@ pub fn write(model: &Path, out: &Path, plan: &Plan) -> Result<WriteReport, Error
     };
     for fp in &plan.files {
         let meta = vec![
-            ("peregrine.reshard.source".to_string(), model.display().to_string()),
-            ("peregrine.reshard.group".to_string(), plan.groups[fp.group].name.clone()),
+            (
+                "peregrine.reshard.source".to_string(),
+                model.display().to_string(),
+            ),
+            (
+                "peregrine.reshard.group".to_string(),
+                plan.groups[fp.group].name.clone(),
+            ),
         ];
         let path = out.join(&fp.file_name);
         src.write_file(fp, &path, &meta)?;
@@ -648,7 +757,8 @@ pub fn write(model: &Path, out: &Path, plan: &Plan) -> Result<WriteReport, Error
     rep.sidecars = copy_sidecars(model, out)?;
 
     let manifest = manifest_json(model, plan);
-    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| Error::Format(format!("manifest: {e}")))?;
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| Error::Format(format!("manifest: {e}")))?;
     peregrine_core::durable::write_atomic(&rep.manifest, &bytes)?;
     Ok(rep)
 }
@@ -661,8 +771,12 @@ fn manifest_json(model: &Path, plan: &Plan) -> serde_json::Value {
         .iter()
         .enumerate()
         .map(|(g, spec)| {
-            let files: Vec<&str> =
-                plan.files.iter().filter(|f| f.group == g).map(|f| f.file_name.as_str()).collect();
+            let files: Vec<&str> = plan
+                .files
+                .iter()
+                .filter(|f| f.group == g)
+                .map(|f| f.file_name.as_str())
+                .collect();
             serde_json::json!({
                 "name": spec.name,
                 "weight": spec.weight,
@@ -677,7 +791,10 @@ fn manifest_json(model: &Path, plan: &Plan) -> serde_json::Value {
     for (layer, experts) in &plan.assignment {
         let mut row = serde_json::Map::new();
         for (e, &g) in experts {
-            row.insert(e.to_string(), serde_json::Value::String(plan.groups[g].name.clone()));
+            row.insert(
+                e.to_string(),
+                serde_json::Value::String(plan.groups[g].name.clone()),
+            );
         }
         assignment.insert(layer.to_string(), serde_json::Value::Object(row));
     }
@@ -710,7 +827,9 @@ pub struct VerifyReport {
 
 impl VerifyReport {
     pub fn ok(&self) -> bool {
-        self.missing.is_empty() && self.extra.is_empty() && self.files.iter().all(|f| f.mismatches.is_empty())
+        self.missing.is_empty()
+            && self.extra.is_empty()
+            && self.files.iter().all(|f| f.mismatches.is_empty())
     }
 }
 
@@ -726,7 +845,11 @@ pub fn verify(model: &Path, out: &Path) -> Result<VerifyReport, Error> {
         per_file.insert(
             i,
             FileVerdict {
-                file: p.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string(),
+                file: p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("?")
+                    .to_string(),
                 tensors: 0,
                 mismatches: Vec::new(),
             },
@@ -747,14 +870,23 @@ pub fn verify(model: &Path, out: &Path) -> Result<VerifyReport, Error> {
         // a miss means the output header is corrupt — report it, don't abort the
         // rest of the verification (and never panic mid-verify).
         let Some(verdict) = per_file.get_mut(&o.file_idx) else {
-            rep.missing.push(format!("{}: output file index {} out of range", t.name, o.file_idx));
+            rep.missing.push(format!(
+                "{}: output file index {} out of range",
+                t.name, o.file_idx
+            ));
             continue;
         };
         verdict.tensors += 1;
-        if o.dtype != t.dtype || o.shape != t.shape || o.nbytes != t.nbytes
-            || o.compression != t.compression || o.uncompressed_nbytes != t.uncompressed_nbytes || o.layout != t.layout
+        if o.dtype != t.dtype
+            || o.shape != t.shape
+            || o.nbytes != t.nbytes
+            || o.compression != t.compression
+            || o.uncompressed_nbytes != t.uncompressed_nbytes
+            || o.layout != t.layout
         {
-            verdict.mismatches.push(format!("{}: tensor metadata differs", t.name));
+            verdict
+                .mismatches
+                .push(format!("{}: tensor metadata differs", t.name));
             continue;
         }
         let sf = sfiles.file(t.file_idx)?;
@@ -763,13 +895,21 @@ pub fn verify(model: &Path, out: &Path) -> Result<VerifyReport, Error> {
         let (mut soff, mut doff) = (t.off, o.off);
         while remaining > 0 {
             let n = COPY_CHUNK.min(remaining);
-            sf.read_exact_at(&mut sbuf[..n], soff).ctx(|| format!("verify read '{}' (source)", t.name))?;
-            df.read_exact_at(&mut dbuf[..n], doff).ctx(|| format!("verify read '{}' (output)", t.name))?;
+            sf.read_exact_at(&mut sbuf[..n], soff)
+                .ctx(|| format!("verify read '{}' (source)", t.name))?;
+            df.read_exact_at(&mut dbuf[..n], doff)
+                .ctx(|| format!("verify read '{}' (output)", t.name))?;
             if sbuf[..n] != dbuf[..n] {
-                let at = sbuf[..n].iter().zip(&dbuf[..n]).position(|(a, b)| a != b).unwrap_or(0);
-                verdict
-                    .mismatches
-                    .push(format!("{}: byte {} differs", t.name, (soff - t.off) as usize + at));
+                let at = sbuf[..n]
+                    .iter()
+                    .zip(&dbuf[..n])
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(0);
+                verdict.mismatches.push(format!(
+                    "{}: byte {} differs",
+                    t.name,
+                    (soff - t.off) as usize + at
+                ));
                 break;
             }
             soff += n as u64;
@@ -792,7 +932,8 @@ mod tests {
     use crate::requant::ShardWriter;
 
     fn fixture_dirs(tag: &str) -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!("peregrine_reshard_{}_{}", std::process::id(), tag));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_reshard_{}_{}", std::process::id(), tag));
         let out = dir.with_extension("out");
         for d in [&dir, &out] {
             if let Err(e) = std::fs::remove_dir_all(d) {
@@ -809,7 +950,10 @@ mod tests {
         build_fixture(&source)?;
         let plan = plan_layers(&source, drives.len())?;
         let report = write_layers(&source, &out, &drives, &plan)?;
-        assert_eq!(report.manifest, out.join("model_paths.json").canonicalize()?);
+        assert_eq!(
+            report.manifest,
+            out.join("model_paths.json").canonicalize()?
+        );
         let split = SafeTensors::open(&out)?;
         for t in split.tensors() {
             let root = match layer_tensor(&t.name) {
@@ -866,7 +1010,13 @@ mod tests {
         });
         std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
 
-        fn push(w: &mut ShardWriter, name: &str, dtype: &'static str, shape: Vec<i64>, n: usize) -> Result<(), Error> {
+        fn push(
+            w: &mut ShardWriter,
+            name: &str,
+            dtype: &'static str,
+            shape: Vec<i64>,
+            n: usize,
+        ) -> Result<(), Error> {
             w.push(name, dtype, shape, synth_bytes(name, n))
         }
         fn expert(w: &mut ShardWriter, layer: usize, e: usize) -> Result<(), Error> {
@@ -878,25 +1028,76 @@ mod tests {
             Ok(())
         }
         let mut w = ShardWriter::new(dir, "model", 1000);
-        push(&mut w, "model.embed_tokens.weight", "BF16", vec![8, 16], 256)?;
+        push(
+            &mut w,
+            "model.embed_tokens.weight",
+            "BF16",
+            vec![8, 16],
+            256,
+        )?;
         for layer in 0..2usize {
-            push(&mut w, &format!("model.layers.{layer}.input_layernorm.weight"), "F32", vec![16], 64)?;
-            push(&mut w, &format!("model.layers.{layer}.self_attn.kv_a_proj.weight"), "U8", vec![16, 8], 128)?;
-            push(&mut w, &format!("model.layers.{layer}.self_attn.kv_a_proj.weight.qs"), "F32", vec![16], 64)?;
-            push(&mut w, &format!("model.layers.{layer}.mlp.gate.weight"), "F32", vec![8, 16], 512)?;
-            push(&mut w, &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight"), "U8", vec![8, 16], 128)?;
-            push(&mut w, &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight.qs"), "F32", vec![8], 32)?;
+            push(
+                &mut w,
+                &format!("model.layers.{layer}.input_layernorm.weight"),
+                "F32",
+                vec![16],
+                64,
+            )?;
+            push(
+                &mut w,
+                &format!("model.layers.{layer}.self_attn.kv_a_proj.weight"),
+                "U8",
+                vec![16, 8],
+                128,
+            )?;
+            push(
+                &mut w,
+                &format!("model.layers.{layer}.self_attn.kv_a_proj.weight.qs"),
+                "F32",
+                vec![16],
+                64,
+            )?;
+            push(
+                &mut w,
+                &format!("model.layers.{layer}.mlp.gate.weight"),
+                "F32",
+                vec![8, 16],
+                512,
+            )?;
+            push(
+                &mut w,
+                &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight"),
+                "U8",
+                vec![8, 16],
+                128,
+            )?;
+            push(
+                &mut w,
+                &format!("model.layers.{layer}.mlp.shared_experts.up_proj.weight.qs"),
+                "F32",
+                vec![8],
+                32,
+            )?;
             for e in 0..8usize {
                 expert(&mut w, layer, e)?;
             }
         }
         // The MTP layer sits past num_hidden_layers and has expert-shaped
         // names; the decode loop never streams it, so it must ride trunk.
-        push(&mut w, "model.layers.2.eh_proj.weight", "U8", vec![16, 16], 256)?;
+        push(
+            &mut w,
+            "model.layers.2.eh_proj.weight",
+            "U8",
+            vec![16, 16],
+            256,
+        )?;
         expert(&mut w, 2, 0)?;
         push(&mut w, "lm_head.weight", "BF16", vec![8, 16], 256)?;
         w.flush()?;
-        assert!(w.written.len() > 1, "fixture must be multi-shard to be representative");
+        assert!(
+            w.written.len() > 1,
+            "fixture must be multi-shard to be representative"
+        );
         Ok(())
     }
 
@@ -915,7 +1116,10 @@ mod tests {
         assert!(parse_groups("nvme:fast").is_err(), "non-numeric weight");
         assert!(parse_groups("nvme:0").is_err(), "zero weight");
         assert!(parse_groups("nvme:1,nvme:2").is_err(), "duplicate name");
-        assert!(parse_groups("a/b:1").is_err(), "name would escape into the path");
+        assert!(
+            parse_groups("a/b:1").is_err(),
+            "name would escape into the path"
+        );
         Ok(())
     }
 
@@ -936,7 +1140,9 @@ mod tests {
             src.read_raw(&t.name, &mut a)?;
             dst.read_raw(&t.name, &mut b)?;
             assert_eq!(a, b, "{}: bytes must survive the re-pack exactly", t.name);
-            let o = dst.find(&t.name).ok_or_else(|| Error::Format(format!("{}: missing from output", t.name)))?;
+            let o = dst
+                .find(&t.name)
+                .ok_or_else(|| Error::Format(format!("{}: missing from output", t.name)))?;
             assert_eq!(o.dtype, t.dtype, "{}: dtype preserved", t.name);
             assert_eq!(o.shape, t.shape, "{}: shape preserved", t.name);
         }
@@ -953,12 +1159,23 @@ mod tests {
         build_fixture(&dir)?;
         let p = plan(&dir, &Options::new(groups3()?))?;
         let total: u64 = p.routed_bytes.iter().sum();
-        let shares: Vec<f64> = p.routed_bytes.iter().map(|&b| b as f64 / total as f64).collect();
+        let shares: Vec<f64> = p
+            .routed_bytes
+            .iter()
+            .map(|&b| b as f64 / total as f64)
+            .collect();
         for (share, want) in shares.iter().zip([0.25, 0.25, 0.5]) {
-            assert!((share - want).abs() < 1e-9, "routed byte shares {shares:?} must match weights");
+            assert!(
+                (share - want).abs() < 1e-9,
+                "routed byte shares {shares:?} must match weights"
+            );
         }
         for (share, want) in p.token_share.iter().zip([0.25, 0.25, 0.5]) {
-            assert!((share - want).abs() < 1e-9, "token shares {:?} must match weights", p.token_share);
+            assert!(
+                (share - want).abs() < 1e-9,
+                "token shares {:?} must match weights",
+                p.token_share
+            );
         }
         // Per layer too, not just in aggregate: every sparse layer must be
         // spread across all three groups, else one layer's reads still serialize
@@ -995,17 +1212,29 @@ mod tests {
             p.token_share
         );
         let l0 = &p.assignment[&0];
-        assert_ne!(l0[&0], l0[&1], "the two hottest experts must not share a group");
+        assert_ne!(
+            l0[&0], l0[&1],
+            "the two hottest experts must not share a group"
+        );
         let counts = [
             l0.values().filter(|&&g| g == 0).count(),
             l0.values().filter(|&&g| g == 1).count(),
         ];
-        assert_ne!(counts[0], counts[1], "balancing heat with this skew requires unequal expert counts");
+        assert_ne!(
+            counts[0], counts[1],
+            "balancing heat with this skew requires unequal expert counts"
+        );
         // A heat array of the wrong length must refuse, not misalign every layer.
         let bad = dir.join("route_stats_bad.json");
-        std::fs::write(&bad, serde_json::to_vec(&serde_json::json!({"heat": [1, 2, 3]}))?)?;
+        std::fs::write(
+            &bad,
+            serde_json::to_vec(&serde_json::json!({"heat": [1, 2, 3]}))?,
+        )?;
         opts.route_stats = Some(bad);
-        assert!(plan(&dir, &opts).is_err(), "a 3-entry heat array for 16 slots must be rejected");
+        assert!(
+            plan(&dir, &opts).is_err(),
+            "a 3-entry heat array for 16 slots must be rejected"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -1024,13 +1253,22 @@ mod tests {
                 let prefix = format!("model.layers.{layer}.mlp.experts.{e}.");
                 let mut cursor: Option<(usize, u64)> = None;
                 for suffix in EXPERT_REGION_ORDER {
-                    let t = dst
-                        .find(&format!("{prefix}{suffix}"))
-                        .ok_or_else(|| Error::Format(format!("{prefix}{suffix}: region missing from output")))?;
-                    let fname = dst.paths()[t.file_idx].file_name().and_then(|n| n.to_str()).unwrap_or("?");
-                    assert_eq!(fname, file, "{prefix}{suffix}: lands in its (layer, group) file");
+                    let t = dst.find(&format!("{prefix}{suffix}")).ok_or_else(|| {
+                        Error::Format(format!("{prefix}{suffix}: region missing from output"))
+                    })?;
+                    let fname = dst.paths()[t.file_idx]
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("?");
+                    assert_eq!(
+                        fname, file,
+                        "{prefix}{suffix}: lands in its (layer, group) file"
+                    );
                     if let Some((fidx, end)) = cursor {
-                        assert_eq!(t.file_idx, fidx, "{prefix}{suffix}: same file as the previous region");
+                        assert_eq!(
+                            t.file_idx, fidx,
+                            "{prefix}{suffix}: same file as the previous region"
+                        );
                         assert_eq!(
                             t.off, end,
                             "{prefix}{suffix}: must start exactly where the previous region ends \
@@ -1047,7 +1285,8 @@ mod tests {
     }
 
     #[test]
-    fn trunk_and_mtp_tensors_travel_with_the_first_group_and_roll_at_the_budget() -> Result<(), Error> {
+    fn trunk_and_mtp_tensors_travel_with_the_first_group_and_roll_at_the_budget(
+    ) -> Result<(), Error> {
         let (dir, out) = fixture_dirs("trunk");
         build_fixture(&dir)?;
         let mut opts = Options::new(groups3()?);
@@ -1057,21 +1296,40 @@ mod tests {
         let dst = SafeTensors::open(&out)?;
         for name in [
             "model.embed_tokens.weight",
-            "model.layers.0.mlp.gate.weight",                       // router
-            "model.layers.0.mlp.shared_experts.up_proj.weight",     // shared expert
-            "model.layers.1.self_attn.kv_a_proj.weight",            // attention
-            "model.layers.2.eh_proj.weight",                        // MTP trunk
-            "model.layers.2.mlp.experts.0.gate_proj.weight",        // MTP *expert* — still trunk
+            "model.layers.0.mlp.gate.weight", // router
+            "model.layers.0.mlp.shared_experts.up_proj.weight", // shared expert
+            "model.layers.1.self_attn.kv_a_proj.weight", // attention
+            "model.layers.2.eh_proj.weight",  // MTP trunk
+            "model.layers.2.mlp.experts.0.gate_proj.weight", // MTP *expert* — still trunk
             "lm_head.weight",
         ] {
-            let t = dst.find(name).ok_or_else(|| Error::Format(format!("{name} missing from output")))?;
-            let fname = dst.paths()[t.file_idx].file_name().and_then(|n| n.to_str()).unwrap_or("?");
-            assert!(fname.starts_with("trunk-a-"), "{name} must ride the first group's trunk, got {fname}");
+            let t = dst
+                .find(name)
+                .ok_or_else(|| Error::Format(format!("{name} missing from output")))?;
+            let fname = dst.paths()[t.file_idx]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("?");
+            assert!(
+                fname.starts_with("trunk-a-"),
+                "{name} must ride the first group's trunk, got {fname}"
+            );
         }
-        let trunk_files = p.files.iter().filter(|f| f.file_name.starts_with("trunk-a-")).count();
-        assert!(trunk_files > 1, "a 600-byte budget must roll multiple trunk files, got {trunk_files}");
+        let trunk_files = p
+            .files
+            .iter()
+            .filter(|f| f.file_name.starts_with("trunk-a-"))
+            .count();
+        assert!(
+            trunk_files > 1,
+            "a 600-byte budget must roll multiple trunk files, got {trunk_files}"
+        );
         for f in p.files.iter().filter(|f| f.file_name.starts_with("trunk-")) {
-            assert!(f.bytes <= 600 || f.tensors.len() == 1, "{}: over budget with room to roll", f.file_name);
+            assert!(
+                f.bytes <= 600 || f.tensors.len() == 1,
+                "{}: over budget with room to roll",
+                f.file_name
+            );
         }
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
@@ -1084,7 +1342,8 @@ mod tests {
         build_fixture(&dir)?;
         let p = plan(&dir, &Options::new(groups3()?))?;
         write(&dir, &out, &p)?;
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("manifest.json"))?)?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(out.join("manifest.json"))?)?;
         let groups = v
             .get("groups")
             .and_then(|g| g.as_array())
@@ -1092,10 +1351,13 @@ mod tests {
         assert_eq!(groups.len(), 3);
         for (g, spec) in p.groups.iter().enumerate() {
             assert_eq!(groups[g]["name"], serde_json::json!(spec.name));
-            assert_eq!(groups[g]["total_bytes"], serde_json::json!(p.group_bytes[g]));
-            let files = groups[g]["files"]
-                .as_array()
-                .ok_or_else(|| Error::Format(format!("manifest.json: group {g} has no file list")))?;
+            assert_eq!(
+                groups[g]["total_bytes"],
+                serde_json::json!(p.group_bytes[g])
+            );
+            let files = groups[g]["files"].as_array().ok_or_else(|| {
+                Error::Format(format!("manifest.json: group {g} has no file list"))
+            })?;
             assert_eq!(files.len(), p.files_in_group(g), "group {g} file count");
         }
         // The assignment is the audit trail: every (layer, expert) must be
@@ -1110,7 +1372,10 @@ mod tests {
             }
         }
         // Re-running into the same directory must refuse, not interleave.
-        assert!(write(&dir, &out, &p).is_err(), "a second write into a populated --out must refuse");
+        assert!(
+            write(&dir, &out, &p).is_err(),
+            "a second write into a populated --out must refuse"
+        );
         std::fs::remove_dir_all(&dir)?;
         std::fs::remove_dir_all(&out)?;
         Ok(())
@@ -1139,7 +1404,10 @@ mod tests {
                 .ok_or_else(|| Error::Format("up_proj.weight missing from output".into()))?;
             (dst.paths()[t.file_idx].clone(), t.off + 3)
         };
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path)?;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
         let mut b = [0u8; 1];
         f.read_exact_at(&mut b, off)?;
         f.write_all_at(&[b[0] ^ 0xff], off)?;
@@ -1148,7 +1416,8 @@ mod tests {
         assert!(!dirty.ok(), "a flipped byte must fail verification");
         let hits: Vec<&String> = dirty.files.iter().flat_map(|f| &f.mismatches).collect();
         assert!(
-            hits.iter().any(|m| m.contains("model.layers.0.mlp.experts.0.up_proj.weight")),
+            hits.iter()
+                .any(|m| m.contains("model.layers.0.mlp.experts.0.up_proj.weight")),
             "the mismatch must name the corrupted tensor: {hits:?}"
         );
         std::fs::remove_dir_all(&dir)?;

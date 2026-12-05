@@ -15,7 +15,9 @@
 // is its own crate root, so the attribute has to be repeated per target.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use peregrine_tools::requant::{load_calib, plan_sizes, requantize, DownPolicy, HeatTier, Plan, Target};
+use peregrine_tools::requant::{
+    load_calib, plan_sizes, requantize, DownPolicy, HeatTier, Plan, Target,
+};
 use std::path::Path;
 
 fn usage() -> i32 {
@@ -82,7 +84,9 @@ fn main() -> std::process::ExitCode {
                 match args.get(i).and_then(|s| Target::parse(s)) {
                     Some(t) => plan.target = t,
                     None => {
-                        eprintln!("peregrine-requantize: unknown --target (int8|int4|int4-g<N>|int2)");
+                        eprintln!(
+                            "peregrine-requantize: unknown --target (int8|int4|int4-g<N>|int2)"
+                        );
                         return std::process::ExitCode::from(2);
                     }
                 }
@@ -109,7 +113,9 @@ fn main() -> std::process::ExitCode {
                 match args.get(i).and_then(|s| DownPolicy::parse(s)) {
                     Some(d) => plan.down = d,
                     None => {
-                        eprintln!("peregrine-requantize: --down needs keep | same | a scheme (e.g. int4)");
+                        eprintln!(
+                            "peregrine-requantize: --down needs keep | same | a scheme (e.g. int4)"
+                        );
                         return std::process::ExitCode::from(2);
                     }
                 }
@@ -152,7 +158,9 @@ fn main() -> std::process::ExitCode {
                 match args.get(i).and_then(|s| s.parse::<f64>().ok()) {
                     Some(f) if (0.0..=1.0).contains(&f) => tier_frac = Some(f),
                     _ => {
-                        eprintln!("peregrine-requantize: --tier-hot-frac needs a fraction in [0,1]");
+                        eprintln!(
+                            "peregrine-requantize: --tier-hot-frac needs a fraction in [0,1]"
+                        );
                         return std::process::ExitCode::from(2);
                     }
                 }
@@ -197,7 +205,13 @@ fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
-        let tier = HeatTier { hot_frac: frac, hot: tier_hot, cold: plan.target, heat, n_experts: ne };
+        let tier = HeatTier {
+            hot_frac: frac,
+            hot: tier_hot,
+            cold: plan.target,
+            heat,
+            n_experts: ne,
+        };
         // The number that decides whether this is worth doing at all.
         let ratio = tier.weighted_ratio(cfg.moe_inter as usize, cfg.hidden as usize);
         eprintln!(

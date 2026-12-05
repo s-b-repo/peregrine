@@ -129,7 +129,11 @@ pub fn fingerprint(h: &[f32], band: f32) -> Option<StateKey> {
     // bands.
     mix(i64::from(band.to_bits()));
     mix(h.len() as i64);
-    Some(StateKey { digest, band_bits: band.to_bits(), len: h.len() as u32 })
+    Some(StateKey {
+        digest,
+        band_bits: band.to_bits(),
+        len: h.len() as u32,
+    })
 }
 
 /// Largest coordinate-wise difference between two equal-length vectors.
@@ -141,7 +145,11 @@ pub fn linf(a: &[f32], b: &[f32]) -> Option<f32> {
     if a.len() != b.len() {
         return None;
     }
-    Some(a.iter().zip(b).fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs())))
+    Some(
+        a.iter()
+            .zip(b)
+            .fold(0.0f32, |m, (&x, &y)| m.max((x - y).abs())),
+    )
 }
 
 #[cfg(test)]
@@ -158,7 +166,9 @@ mod tests {
             z = z.wrapping_mul(0x2545_F491_4F6C_DD1D);
             ((z >> 11) as f64 / (1u64 << 53) as f64) as f32
         };
-        (0..n).map(|_| (0..len).map(|_| (next() - 0.5) * 2.0 * scale).collect()).collect()
+        (0..n)
+            .map(|_| (0..len).map(|_| (next() - 0.5) * 2.0 * scale).collect())
+            .collect()
     }
 
     #[test]
@@ -176,7 +186,8 @@ mod tests {
         let mut compared = 0;
         for i in 0..v.len() {
             for j in (i + 1)..v.len() {
-                let (Some(ki), Some(kj)) = (fingerprint(&v[i], band), fingerprint(&v[j], band)) else {
+                let (Some(ki), Some(kj)) = (fingerprint(&v[i], band), fingerprint(&v[j], band))
+                else {
                     continue;
                 };
                 if ki == kj {
@@ -189,7 +200,10 @@ mod tests {
                 }
             }
         }
-        assert!(compared > 0, "the fixture produced no collisions, so nothing was actually tested");
+        assert!(
+            compared > 0,
+            "the fixture produced no collisions, so nothing was actually tested"
+        );
     }
 
     #[test]
@@ -201,7 +215,10 @@ mod tests {
         let band = 1.0f32;
         let a = [0.49f32];
         let b = [0.51f32];
-        assert!(linf(&a, &b).unwrap_or(1.0) < band, "these are within the band");
+        assert!(
+            linf(&a, &b).unwrap_or(1.0) < band,
+            "these are within the band"
+        );
         assert_ne!(
             fingerprint(&a, band),
             fingerprint(&b, band),
@@ -218,9 +235,15 @@ mod tests {
         let a = fingerprint(&h, 0.01);
         let b = fingerprint(&h, 0.02);
         assert!(a.is_some() && b.is_some());
-        assert_ne!(a, b, "same vector, different tolerance, must not be the same key");
+        assert_ne!(
+            a, b,
+            "same vector, different tolerance, must not be the same key"
+        );
         if let (Some(a), Some(b)) = (a, b) {
-            assert_ne!(a.digest, b.digest, "the band must be folded into the digest, not only the struct");
+            assert_ne!(
+                a.digest, b.digest,
+                "the band must be folded into the digest, not only the struct"
+            );
             assert!(!a.same_band(&b));
         }
     }
@@ -234,8 +257,14 @@ mod tests {
         let band = 1.0f32;
         let (a, b, c) = ([0.0f32], [0.9f32], [1.8f32]);
         let within = |x: &[f32], y: &[f32]| linf(x, y).unwrap_or(f32::INFINITY) <= band;
-        assert!(within(&a, &b) && within(&b, &c), "each neighbouring pair is inside the band");
-        assert!(!within(&a, &c), "but the ends are 1.8 apart — twice the tolerance");
+        assert!(
+            within(&a, &b) && within(&b, &c),
+            "each neighbouring pair is inside the band"
+        );
+        assert!(
+            !within(&a, &c),
+            "but the ends are 1.8 apart — twice the tolerance"
+        );
         // The key-based scheme cannot chain them: a and c land in different
         // cells and simply do not match.
         assert_ne!(fingerprint(&a, band), fingerprint(&c, band));
@@ -251,7 +280,10 @@ mod tests {
         assert!(fingerprint(&h, -0.5).is_none());
         assert!(fingerprint(&h, f32::NAN).is_none());
         assert!(fingerprint(&h, f32::INFINITY).is_none());
-        assert!(fingerprint(&h, 1e-6).is_some(), "a small but positive band is legitimate");
+        assert!(
+            fingerprint(&h, 1e-6).is_some(),
+            "a small but positive band is legitimate"
+        );
     }
 
     #[test]
@@ -263,7 +295,11 @@ mod tests {
         let zero = [0.0f32, 1.0f32];
         assert_ne!(fingerprint(&nan, 0.1), fingerprint(&zero, 0.1));
         let nan2 = [f32::NAN, 1.0f32];
-        assert_eq!(fingerprint(&nan, 0.1), fingerprint(&nan2, 0.1), "NaN states share their own cell");
+        assert_eq!(
+            fingerprint(&nan, 0.1),
+            fingerprint(&nan2, 0.1),
+            "NaN states share their own cell"
+        );
     }
 
     #[test]
@@ -304,7 +340,10 @@ mod tests {
             n
         };
         let (narrow, wide) = (count(0.05), count(0.5));
-        assert!(wide >= narrow, "a wider band gave fewer collisions ({wide} < {narrow})");
+        assert!(
+            wide >= narrow,
+            "a wider band gave fewer collisions ({wide} < {narrow})"
+        );
     }
 
     #[test]

@@ -72,7 +72,9 @@ impl CandidateTree {
     /// an append-only cache, so it is checked rather than assumed.
     pub fn new(tokens: Vec<i32>, parent: Vec<usize>) -> Result<CandidateTree, Error> {
         if tokens.is_empty() {
-            return Err(Error::Format("candidate tree: needs at least the root token".into()));
+            return Err(Error::Format(
+                "candidate tree: needs at least the root token".into(),
+            ));
         }
         if parent.len() != tokens.len() {
             return Err(Error::Format(format!(
@@ -153,7 +155,9 @@ impl CandidateTree {
 
     /// Per-row RoPE positions for a block based at cache slot `base`.
     pub fn rope_positions(&self, base: usize) -> Vec<usize> {
-        (0..self.tokens.len()).map(|i| base + self.depth_of(i)).collect()
+        (0..self.tokens.len())
+            .map(|i| base + self.depth_of(i))
+            .collect()
     }
 
     /// Per-row allowed key sets for a block based at cache slot `base`, given
@@ -240,16 +244,28 @@ mod tests {
         // The DFS ordering is load-bearing: it is what lets a tree be laid out
         // as ascending cache slots, so a violation is an error and not a
         // reordering.
-        assert!(CandidateTree::new(vec![1, 2], vec![0, 1]).is_err(), "self-parent");
-        assert!(CandidateTree::new(vec![1, 2, 3], vec![0, 2, 0]).is_err(), "forward reference");
+        assert!(
+            CandidateTree::new(vec![1, 2], vec![0, 1]).is_err(),
+            "self-parent"
+        );
+        assert!(
+            CandidateTree::new(vec![1, 2, 3], vec![0, 2, 0]).is_err(),
+            "forward reference"
+        );
         assert!(CandidateTree::new(vec![], vec![]).is_err(), "no root");
-        assert!(CandidateTree::new(vec![1, 2], vec![0]).is_err(), "length mismatch");
+        assert!(
+            CandidateTree::new(vec![1, 2], vec![0]).is_err(),
+            "length mismatch"
+        );
     }
 
     #[test]
     fn depths_and_paths_follow_the_tree_not_the_slots() -> Result<(), Error> {
         let t = abcd()?;
-        assert_eq!((0..4).map(|i| t.depth_of(i)).collect::<Vec<_>>(), vec![0, 1, 1, 2]);
+        assert_eq!(
+            (0..4).map(|i| t.depth_of(i)).collect::<Vec<_>>(),
+            vec![0, 1, 1, 2]
+        );
         // Slot 1 and slot 2 are siblings — same depth, different slots.
         assert_eq!(t.path_to(1), vec![0, 1]);
         assert_eq!(t.path_to(2), vec![0, 2]);
@@ -267,13 +283,31 @@ mod tests {
         let sel = t.key_sets(5); // five committed positions before the block
         assert_eq!(sel[0], vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(sel[1], vec![0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(sel[2], vec![0, 1, 2, 3, 4, 5, 7], "C must not see B at slot 6");
-        assert_eq!(sel[3], vec![0, 1, 2, 3, 4, 5, 7, 8], "D sees its own path only");
+        assert_eq!(
+            sel[2],
+            vec![0, 1, 2, 3, 4, 5, 7],
+            "C must not see B at slot 6"
+        );
+        assert_eq!(
+            sel[3],
+            vec![0, 1, 2, 3, 4, 5, 7, 8],
+            "D sees its own path only"
+        );
         for (i, keys) in sel.iter().enumerate() {
-            assert!(keys.windows(2).all(|w| w[0] < w[1]), "row {i}: key sets must be ascending");
-            assert!(keys.iter().all(|&k| k <= 5 + i), "row {i}: no key may sit past the row's own slot");
+            assert!(
+                keys.windows(2).all(|w| w[0] < w[1]),
+                "row {i}: key sets must be ascending"
+            );
+            assert!(
+                keys.iter().all(|&k| k <= 5 + i),
+                "row {i}: no key may sit past the row's own slot"
+            );
         }
-        assert_eq!(t.rope_positions(5), vec![5, 6, 6, 7], "siblings share a logical position");
+        assert_eq!(
+            t.rope_positions(5),
+            vec![5, 6, 6, 7],
+            "siblings share a logical position"
+        );
         Ok(())
     }
 
@@ -281,15 +315,24 @@ mod tests {
     fn a_chain_is_the_degenerate_tree() {
         let c = CandidateTree::chain(7, &[8, 9]);
         assert_eq!(c.tokens(), &[7, 8, 9]);
-        assert_eq!((0..3).map(|i| c.depth_of(i)).collect::<Vec<_>>(), vec![0, 1, 2]);
+        assert_eq!(
+            (0..3).map(|i| c.depth_of(i)).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
         // Its key sets are exactly the causal prefix — no masking at all.
-        assert_eq!(c.key_sets(2), vec![vec![0, 1, 2], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
+        assert_eq!(
+            c.key_sets(2),
+            vec![vec![0, 1, 2], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]
+        );
         assert_eq!(c.rope_positions(2), vec![2, 3, 4]);
     }
 
     /// `[n, vocab]` logits whose row `i` peaks at `want[i]`.
     fn rows_peaking_at(want: &[i32], vocab: usize) -> Vec<f32> {
-        assert!(want.iter().all(|&w| (w as usize) < vocab), "test data: a peak outside the vocab writes into the next row");
+        assert!(
+            want.iter().all(|&w| (w as usize) < vocab),
+            "test data: a peak outside the vocab writes into the next row"
+        );
         let mut r = vec![0.0f32; want.len() * vocab];
         for (i, &w) in want.iter().enumerate() {
             r[i * vocab + w as usize] = 1.0;
@@ -304,14 +347,28 @@ mod tests {
         // including on where they stop and what they emit next.
         let vocab = 8;
         for drafts in [vec![], vec![3i32], vec![3i32, 4], vec![3i32, 4, 5]] {
-            for peaks in [vec![3i32, 4, 5, 6], vec![9i32 % 8, 4, 5, 6], vec![3i32, 7, 5, 6]] {
+            for peaks in [
+                vec![3i32, 4, 5, 6],
+                vec![9i32 % 8, 4, 5, 6],
+                vec![3i32, 7, 5, 6],
+            ] {
                 let n = drafts.len() + 1;
                 let rows = rows_peaking_at(&peaks[..n], vocab);
                 let (k, next) = crate::accept_run(&rows, vocab, &drafts);
                 let tree = CandidateTree::chain(1, &drafts);
                 let (path, tnext) = accept_tree(&rows, vocab, &tree);
-                assert_eq!(path.len(), k, "chain {drafts:?} peaks {:?}: accepted count", &peaks[..n]);
-                assert_eq!(tnext, next, "chain {drafts:?} peaks {:?}: next token", &peaks[..n]);
+                assert_eq!(
+                    path.len(),
+                    k,
+                    "chain {drafts:?} peaks {:?}: accepted count",
+                    &peaks[..n]
+                );
+                assert_eq!(
+                    tnext,
+                    next,
+                    "chain {drafts:?} peaks {:?}: next token",
+                    &peaks[..n]
+                );
                 // And the accepted nodes are the accepted drafts, in order.
                 let toks: Vec<i32> = path.iter().map(|&i| tree.tokens()[i]).collect();
                 assert_eq!(toks, drafts[..k].to_vec());
@@ -323,8 +380,8 @@ mod tests {
     fn the_walk_takes_whichever_branch_the_model_argmaxes() -> Result<(), Error> {
         let vocab = 64;
         let t = abcd()?; // root 10; children 20, 30; 30's child 40
-        // Root peaks at 30 → take C (slot 2); C peaks at 40 → take D (slot 3);
-        // D peaks at 55 → stop and emit 55.
+                         // Root peaks at 30 → take C (slot 2); C peaks at 40 → take D (slot 3);
+                         // D peaks at 55 → stop and emit 55.
         let rows = rows_peaking_at(&[30, 0, 40, 55], vocab);
         assert_eq!(accept_tree(&rows, vocab, &t), (vec![2, 3], 55));
         // Root peaks at 20 → take B (slot 1), which has no children → emit B's

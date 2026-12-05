@@ -205,7 +205,11 @@ impl BubbleTuner {
         // not "balanced": on a CPU-only box (gpu always 0) served entirely from
         // the warm cache (io 0), the guard against dividing by zero was
         // suppressing the strongest signal the tuner can see.
-        let dominates = if others > 0.0 { mx / others >= self.dominance } else { mx > 0.0 };
+        let dominates = if others > 0.0 {
+            mx / others >= self.dominance
+        } else {
+            mx > 0.0
+        };
         let dominant = if dominates {
             if mx == io {
                 Bias::TowardIo
@@ -233,7 +237,9 @@ impl BubbleTuner {
             // was published — possibly from a single spike thousands of forwards
             // ago — stayed in force forever.
             self.since_publish = self.since_publish.saturating_add(1);
-            if self.current != Bias::Balanced && self.since_publish >= self.k_consecutive.saturating_mul(4) {
+            if self.current != Bias::Balanced
+                && self.since_publish >= self.k_consecutive.saturating_mul(4)
+            {
                 self.current = Bias::Balanced;
                 self.since_publish = 0;
             }
@@ -292,7 +298,10 @@ pub struct LaneBalancer {
 
 impl LaneBalancer {
     pub fn new(bias: Bias, spill_threshold: u32) -> LaneBalancer {
-        LaneBalancer { bias, spill_threshold }
+        LaneBalancer {
+            bias,
+            spill_threshold,
+        }
     }
 
     /// Decide where to compute `expert` given whether it is GPU-resident and its
@@ -326,7 +335,10 @@ impl LaneBalancer {
 
 /// Whether adaptive CPU/GPU balance is enabled (`COLI_LANE_BALANCE=1`).
 pub fn lane_balance_enabled() -> bool {
-    matches!(std::env::var("COLI_LANE_BALANCE").as_deref(), Ok("1") | Ok("true"))
+    matches!(
+        std::env::var("COLI_LANE_BALANCE").as_deref(),
+        Ok("1") | Ok("true")
+    )
 }
 
 #[cfg(test)]
@@ -341,7 +353,18 @@ mod tests {
         a.add_gpu(300);
         a.add_reduce(50);
         let s = a.snapshot_and_reset();
-        assert_eq!(s, LaneTimings { io_us: 1000, cpu_us: 500, gpu_us: 300, reduce_us: 50, cpu_bytes: 0, lane_wall_us: 0, cache_wait_us: 0 });
+        assert_eq!(
+            s,
+            LaneTimings {
+                io_us: 1000,
+                cpu_us: 500,
+                gpu_us: 300,
+                reduce_us: 50,
+                cpu_bytes: 0,
+                lane_wall_us: 0,
+                cache_wait_us: 0
+            }
+        );
         let z = a.snapshot();
         assert_eq!(z, LaneTimings::default(), "reset zeros the accumulator");
     }
@@ -350,7 +373,14 @@ mod tests {
     fn tuner_reports_cpu_bias_after_k_consecutive() {
         let mut t = BubbleTuner::new(0.5, 1.5, 3);
         for _ in 0..4 {
-            t.observe(LaneTimings { io_us: 200, cpu_us: 1000, gpu_us: 100, reduce_us: 0, cpu_bytes: 0, ..Default::default() });
+            t.observe(LaneTimings {
+                io_us: 200,
+                cpu_us: 1000,
+                gpu_us: 100,
+                reduce_us: 0,
+                cpu_bytes: 0,
+                ..Default::default()
+            });
         }
         assert_eq!(t.bias(), Bias::TowardCpu);
     }
@@ -362,9 +392,23 @@ mod tests {
         for i in 0..10u32 {
             let big = 1000 + i as u64;
             let obs = if i.is_multiple_of(2) {
-                LaneTimings { io_us: big, cpu_us: 500, gpu_us: 500, reduce_us: 0, cpu_bytes: 0, ..Default::default() }
+                LaneTimings {
+                    io_us: big,
+                    cpu_us: 500,
+                    gpu_us: 500,
+                    reduce_us: 0,
+                    cpu_bytes: 0,
+                    ..Default::default()
+                }
             } else {
-                LaneTimings { io_us: 500, cpu_us: big, gpu_us: 500, reduce_us: 0, cpu_bytes: 0, ..Default::default() }
+                LaneTimings {
+                    io_us: 500,
+                    cpu_us: big,
+                    gpu_us: 500,
+                    reduce_us: 0,
+                    cpu_bytes: 0,
+                    ..Default::default()
+                }
             };
             t.observe(obs);
         }
@@ -379,8 +423,16 @@ mod tests {
         // mid-forward upload path — so this asserts the recommendation, not an
         // observable placement. See `Placement::GpuSpill`.
         assert_eq!(b.choose(false, 20), Placement::GpuSpill);
-        assert_eq!(b.choose(false, 5), Placement::Cpu, "cold expert stays on CPU");
-        assert_eq!(b.choose(true, 20), Placement::Gpu, "already-resident just runs on GPU");
+        assert_eq!(
+            b.choose(false, 5),
+            Placement::Cpu,
+            "cold expert stays on CPU"
+        );
+        assert_eq!(
+            b.choose(true, 20),
+            Placement::Gpu,
+            "already-resident just runs on GPU"
+        );
     }
 
     #[test]
@@ -391,9 +443,21 @@ mod tests {
         // downgraded on a transient GPU spike — GPU utilization collapsed, the
         // bias flipped back, and the two states oscillated.
         let b = LaneBalancer::new(Bias::TowardGpu, 10);
-        assert_eq!(b.choose(true, 3), Placement::Cpu, "cold resident streams instead");
-        assert_eq!(b.choose(true, 20), Placement::Gpu, "hot resident keeps its VRAM slot");
-        assert_eq!(b.choose(false, 20), Placement::Cpu, "non-resident is unaffected");
+        assert_eq!(
+            b.choose(true, 3),
+            Placement::Cpu,
+            "cold resident streams instead"
+        );
+        assert_eq!(
+            b.choose(true, 20),
+            Placement::Gpu,
+            "hot resident keeps its VRAM slot"
+        );
+        assert_eq!(
+            b.choose(false, 20),
+            Placement::Cpu,
+            "non-resident is unaffected"
+        );
     }
 
     #[test]
@@ -401,13 +465,31 @@ mod tests {
         // A bias published from a burst must not stay in force forever when the
         // workload turns noisy and no streak ever completes again.
         let mut t = BubbleTuner::new(0.5, 1.5, 2);
-        let cpu_heavy = LaneTimings { io_us: 1, cpu_us: 1000, gpu_us: 1, reduce_us: 0, cpu_bytes: 0, ..Default::default() };
+        let cpu_heavy = LaneTimings {
+            io_us: 1,
+            cpu_us: 1000,
+            gpu_us: 1,
+            reduce_us: 0,
+            cpu_bytes: 0,
+            ..Default::default()
+        };
         for _ in 0..4 {
             t.observe(cpu_heavy);
         }
-        assert_eq!(t.bias(), Bias::TowardCpu, "a sustained burst publishes a bias");
+        assert_eq!(
+            t.bias(),
+            Bias::TowardCpu,
+            "a sustained burst publishes a bias"
+        );
         // Now alternate so no lane ever wins k in a row.
-        let io_heavy = LaneTimings { io_us: 1000, cpu_us: 1, gpu_us: 1, reduce_us: 0, cpu_bytes: 0, ..Default::default() };
+        let io_heavy = LaneTimings {
+            io_us: 1000,
+            cpu_us: 1,
+            gpu_us: 1,
+            reduce_us: 0,
+            cpu_bytes: 0,
+            ..Default::default()
+        };
         let mut saw_balanced = false;
         for i in 0..32 {
             t.observe(if i % 2 == 0 { io_heavy } else { cpu_heavy });
@@ -425,11 +507,25 @@ mod tests {
         // the divide-by-zero guard used to report Balanced even though the CPU
         // lane was 100% of the time.
         let mut t = BubbleTuner::new(1.0, 1.5, 1);
-        let only_cpu = LaneTimings { io_us: 0, cpu_us: 500, gpu_us: 0, reduce_us: 0, cpu_bytes: 0, ..Default::default() };
+        let only_cpu = LaneTimings {
+            io_us: 0,
+            cpu_us: 500,
+            gpu_us: 0,
+            reduce_us: 0,
+            cpu_bytes: 0,
+            ..Default::default()
+        };
         assert_eq!(t.observe(only_cpu), Bias::TowardCpu);
         // All lanes idle is genuinely balanced.
         let mut t2 = BubbleTuner::new(1.0, 1.5, 1);
-        let idle = LaneTimings { io_us: 0, cpu_us: 0, gpu_us: 0, reduce_us: 0, cpu_bytes: 0, ..Default::default() };
+        let idle = LaneTimings {
+            io_us: 0,
+            cpu_us: 0,
+            gpu_us: 0,
+            reduce_us: 0,
+            cpu_bytes: 0,
+            ..Default::default()
+        };
         assert_eq!(t2.observe(idle), Bias::Balanced);
     }
 }

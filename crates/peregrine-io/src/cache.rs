@@ -23,7 +23,14 @@ pub struct ExpertCache {
 
 impl ExpertCache {
     pub fn new(cap: usize) -> ExpertCache {
-        ExpertCache { cap: cap.max(1), slots: Vec::new(), map: HashMap::new(), clock: 0, hits: 0, misses: 0 }
+        ExpertCache {
+            cap: cap.max(1),
+            slots: Vec::new(),
+            map: HashMap::new(),
+            clock: 0,
+            hits: 0,
+            misses: 0,
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -66,7 +73,11 @@ impl ExpertCache {
         }
         if self.slots.len() < self.cap {
             let idx = self.slots.len();
-            self.slots.push(Slot { eid, used: self.clock, data });
+            self.slots.push(Slot {
+                eid,
+                used: self.clock,
+                data,
+            });
             self.map.insert(eid, idx);
         } else {
             let mut victim = 0;
@@ -76,7 +87,11 @@ impl ExpertCache {
                 }
             }
             self.map.remove(&self.slots[victim].eid);
-            self.slots[victim] = Slot { eid, used: self.clock, data };
+            self.slots[victim] = Slot {
+                eid,
+                used: self.clock,
+                data,
+            };
             self.map.insert(eid, victim);
         }
     }

@@ -116,11 +116,15 @@ fn parse(argv: &[String]) -> Result<Args, Error> {
             "--rank" => fit.rank = num(it.next(), "--rank")?,
             "--groups" => fit.groups = num(it.next(), "--groups")?.max(1),
             "--residual" => {
-                let s = it.next().ok_or_else(|| Error::Format("--residual needs a format".into()))?;
+                let s = it
+                    .next()
+                    .ok_or_else(|| Error::Format("--residual needs a format".into()))?;
                 fit.residual = fmt(s)?;
             }
             "--baseline" => {
-                let s = it.next().ok_or_else(|| Error::Format("--baseline needs a format".into()))?;
+                let s = it
+                    .next()
+                    .ok_or_else(|| Error::Format("--baseline needs a format".into()))?;
                 fit.baseline = fmt(s)?;
                 baseline_set = true;
             }
@@ -145,7 +149,9 @@ fn parse(argv: &[String]) -> Result<Args, Error> {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
-            s if s.starts_with("--") => return Err(Error::Format(format!("unknown flag {s}\n\n{USAGE}"))),
+            s if s.starts_with("--") => {
+                return Err(Error::Format(format!("unknown flag {s}\n\n{USAGE}")))
+            }
             s => indir = Some(PathBuf::from(s)),
         }
     }
@@ -153,7 +159,13 @@ fn parse(argv: &[String]) -> Result<Args, Error> {
     if !baseline_set {
         fit.baseline = fit.residual;
     }
-    Ok(Args { indir, calib, fit, scope, control })
+    Ok(Args {
+        indir,
+        calib,
+        fit,
+        scope,
+        control,
+    })
 }
 
 fn run() -> Result<(), Error> {
@@ -183,8 +195,16 @@ fn run() -> Result<(), Error> {
         args.fit.residual.label(),
         args.fit.baseline.label(),
         args.fit.grouping.label(),
-        if args.scope.layers == 0 { "all".into() } else { args.scope.layers.to_string() },
-        if args.scope.experts == 0 { "all".into() } else { args.scope.experts.to_string() },
+        if args.scope.layers == 0 {
+            "all".into()
+        } else {
+            args.scope.layers.to_string()
+        },
+        if args.scope.experts == 0 {
+            "all".into()
+        } else {
+            args.scope.experts.to_string()
+        },
     );
 
     match args.control {
@@ -195,7 +215,11 @@ fn run() -> Result<(), Error> {
             // to give the control a spread, and printing four near-identical
             // verdicts would bury the one comparison that matters.
             if let Some(first) = ctl.shuffled.first() {
-                println!("\n--- shuffled grouping (draw 1 of {}) ---\n{}", ctl.shuffled.len(), first.verdict());
+                println!(
+                    "\n--- shuffled grouping (draw 1 of {}) ---\n{}",
+                    ctl.shuffled.len(),
+                    first.verdict()
+                );
             }
             println!("\n--- control (seed {seed:#x}) ---\n{}", ctl.verdict());
             for c in ctl.learned.caveats() {
@@ -228,7 +252,11 @@ mod tests {
         // with a confusing "no model dir".
         let a = parse(&argv(&["--control", "/tmp/m"]))?;
         assert_eq!(a.indir, PathBuf::from("/tmp/m"));
-        assert_eq!(a.control, Some(0xC0FFEE), "an absent seed must take the default");
+        assert_eq!(
+            a.control,
+            Some(0xC0FFEE),
+            "an absent seed must take the default"
+        );
         let b = parse(&argv(&["/tmp/m", "--control", "42"]))?;
         assert_eq!(b.control, Some(42), "an explicit seed must be read");
         assert_eq!(b.indir, PathBuf::from("/tmp/m"));
@@ -256,7 +284,10 @@ mod tests {
     fn shuffled_only_mode_is_reachable_without_the_control() -> Result<(), Error> {
         let a = parse(&argv(&["/tmp/m", "--shuffled", "7"]))?;
         assert_eq!(a.fit.grouping, Grouping::Shuffled(7));
-        assert!(a.control.is_none(), "--shuffled alone must not imply the paired control");
+        assert!(
+            a.control.is_none(),
+            "--shuffled alone must not imply the paired control"
+        );
         Ok(())
     }
 }

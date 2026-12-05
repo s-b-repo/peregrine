@@ -17,7 +17,9 @@
 use std::path::{Path, PathBuf};
 
 use peregrine_core::Error;
-use peregrine_tools::prune::{default_outdir, load_trace, plan_keep, prune, PruneReport, SAFE_FRAC};
+use peregrine_tools::prune::{
+    default_outdir, load_trace, plan_keep, prune, PruneReport, SAFE_FRAC,
+};
 
 const USAGE: &str = "\
 peregrine-prune <model-dir> [out-dir] --trace <routes.json> [options]
@@ -82,19 +84,27 @@ fn parse(argv: &[String]) -> Result<Args, Error> {
                 print!("{USAGE}");
                 std::process::exit(0);
             }
-            s if s.starts_with("--") => return Err(Error::Format(format!("unknown flag {s}\n\n{USAGE}"))),
+            s if s.starts_with("--") => {
+                return Err(Error::Format(format!("unknown flag {s}\n\n{USAGE}")))
+            }
             s => positional.push(PathBuf::from(s)),
         }
     }
     let mut pos = positional.into_iter();
     let Some(indir) = pos.next() else {
-        return Err(Error::Format(format!("a model directory is required\n\n{USAGE}")));
+        return Err(Error::Format(format!(
+            "a model directory is required\n\n{USAGE}"
+        )));
     };
     let Some(trace) = trace else {
-        return Err(Error::Format(format!("--trace is required: pruning on no evidence is refused\n\n{USAGE}")));
+        return Err(Error::Format(format!(
+            "--trace is required: pruning on no evidence is refused\n\n{USAGE}"
+        )));
     };
     if !(0.0..1.0).contains(&frac) {
-        return Err(Error::Format(format!("--frac {frac} is outside [0, 1) — 1.0 would remove every expert")));
+        return Err(Error::Format(format!(
+            "--frac {frac} is outside [0, 1) — 1.0 would remove every expert"
+        )));
     }
     Ok(Args {
         indir,
@@ -112,7 +122,9 @@ fn next_f64(it: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<f64, Er
     let Some(v) = it.next() else {
         return Err(Error::Format(format!("{flag} needs a value")));
     };
-    v.trim().parse::<f64>().map_err(|e| Error::Format(format!("{flag}: {e}")))
+    v.trim()
+        .parse::<f64>()
+        .map_err(|e| Error::Format(format!("{flag}: {e}")))
 }
 
 fn run() -> Result<(), Error> {
@@ -169,7 +181,9 @@ fn run() -> Result<(), Error> {
         return Ok(());
     }
 
-    let outdir = args.outdir.unwrap_or_else(|| default_outdir(&args.indir, args.frac));
+    let outdir = args
+        .outdir
+        .unwrap_or_else(|| default_outdir(&args.indir, args.frac));
     refuse_overwrite(&args.indir, &outdir)?;
     eprintln!("peregrine-prune: writing {}", outdir.display());
     let rep = prune(&args.indir, &outdir, &plan, args.shard_bytes)?;
@@ -184,9 +198,14 @@ fn run() -> Result<(), Error> {
 /// A conversion that wrote into its own source would destroy the thing it was
 /// reading, hours in and irrecoverably.
 fn refuse_overwrite(indir: &Path, outdir: &Path) -> Result<(), Error> {
-    let same = std::fs::canonicalize(indir).ok().zip(std::fs::canonicalize(outdir).ok()).is_some_and(|(a, b)| a == b);
+    let same = std::fs::canonicalize(indir)
+        .ok()
+        .zip(std::fs::canonicalize(outdir).ok())
+        .is_some_and(|(a, b)| a == b);
     if same {
-        return Err(Error::Format("the output directory is the source directory — refusing to overwrite".into()));
+        return Err(Error::Format(
+            "the output directory is the source directory — refusing to overwrite".into(),
+        ));
     }
     Ok(())
 }
@@ -217,7 +236,10 @@ mod tests {
                 Err(e) => e.to_string(),
                 Ok(_) => String::new(),
             };
-            assert!(err.contains("outside [0, 1)"), "--frac {bad} should be rejected, got: {err}");
+            assert!(
+                err.contains("outside [0, 1)"),
+                "--frac {bad} should be rejected, got: {err}"
+            );
         }
         let ok = parse(&argv(&["/m", "--trace", "/t.json", "--frac", "0.25"]));
         assert!(ok.is_ok());
@@ -226,10 +248,16 @@ mod tests {
     #[test]
     fn defaults_are_the_conservative_ones() -> Result<(), Error> {
         let a = parse(&argv(&["/m", "--trace", "/t.json"]))?;
-        assert_eq!(a.frac, SAFE_FRAC, "the default fraction is the one the evidence supports");
+        assert_eq!(
+            a.frac, SAFE_FRAC,
+            "the default fraction is the one the evidence supports"
+        );
         assert!(!a.force, "and it does not silently carry --force");
         assert!(!a.dry_run);
-        assert_eq!(a.keep_min, None, "the floor defaults to the model's top-k, not a guess");
+        assert_eq!(
+            a.keep_min, None,
+            "the floor defaults to the model's top-k, not a guess"
+        );
         Ok(())
     }
 

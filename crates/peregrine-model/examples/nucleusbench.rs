@@ -28,14 +28,23 @@ const VOCAB: usize = 154_880;
 struct Lcg(u64);
 impl Lcg {
     fn f(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
         (self.0 >> 40) as f32 / 16_777_216.0
     }
 }
 
 /// The pre-2026-08-22 `dist_build`: softmax, a full stable sort of the
 /// vocabulary, keep the smallest prefix reaching the nucleus, renormalize.
-fn old_dist_build(p: &mut Vec<f32>, idx: &mut Vec<usize>, lo: &[f32], temp: f32, nucleus: f32) -> usize {
+fn old_dist_build(
+    p: &mut Vec<f32>,
+    idx: &mut Vec<usize>,
+    lo: &[f32],
+    temp: f32,
+    nucleus: f32,
+) -> usize {
     let v = lo.len();
     p.resize(v, 0.0);
     let mx = lo.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -86,7 +95,10 @@ fn main() {
     const NUCLEUS: f32 = 0.95;
     const ITERS: usize = 120;
     println!("vocab {VOCAB}, temp {TEMP}, top_p {NUCLEUS}, median of {ITERS}\n");
-    println!("{:>5}  {:>9}  {:>10}  {:>12}  {:>7}", "alpha", "keeps", "full sort", "rank-bounded", "");
+    println!(
+        "{:>5}  {:>9}  {:>10}  {:>12}  {:>7}",
+        "alpha", "keeps", "full sort", "rank-bounded", ""
+    );
     for alpha in [3.0f32, 2.0, 1.5, 1.2, 1.0, 0.8, 0.5] {
         let mut rng = Lcg(0x1234_5678 ^ u64::from(alpha.to_bits()));
         let mut order: Vec<usize> = (0..VOCAB).collect();
@@ -119,7 +131,10 @@ fn main() {
             tnew.push(t.elapsed().as_secs_f64() * 1e6);
         }
         let (a, b) = (median(told), median(tnew));
-        println!("{alpha:>5.1}  {keep:>9}  {a:>8.0} us  {b:>10.0} us  {:>6.2}x", a / b);
+        println!(
+            "{alpha:>5.1}  {keep:>9}  {a:>8.0} us  {b:>10.0} us  {:>6.2}x",
+            a / b
+        );
     }
     println!("\nThe softmax is common to both and is ~500 us of every row.");
 }

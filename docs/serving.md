@@ -173,6 +173,7 @@ The following defaults describe single-model serving.
 | `--model-id <id>` | Checkpoint directory name | id reported by `/v1/models` and echoed in responses |
 | `--max-batch <n>` | `32` | continuous-batching width ceiling |
 | `--bench-tokenizer <file>` | unset | tokenizer throughput bench, then exit (no weights loaded) |
+| `--host-tool <name>` | none (repeatable) | server-hosted tools (`tokenize`, `detokenize`, `count_tokens`) executed when the model calls them, speculated while the call streams — [sPTC](sptc.md); unknown name = boot error |
 
 Opt-in serving identity, resource and lifecycle flags. Each is off by default,
 and without them startup, routes and response bodies are unchanged. See

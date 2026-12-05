@@ -115,7 +115,9 @@ pub fn render_assistant_calls(tool_calls: &[Value]) -> String {
     let mut s = String::new();
     for c in tool_calls {
         let f = &c["function"];
-        let Some(name) = f["name"].as_str() else { continue };
+        let Some(name) = f["name"].as_str() else {
+            continue;
+        };
         s.push_str("\n<tool_call>");
         s.push_str(name);
         s.push('\n');
@@ -181,7 +183,10 @@ impl OutputFilter {
     /// empty slice for a request that declared none — the markup is still
     /// stripped, since a model can emit it whether or not it was asked to.
     pub fn with_tools(tools: &[ToolDef]) -> Self {
-        Self { schemas: schema_map(tools), ..Self::default() }
+        Self {
+            schemas: schema_map(tools),
+            ..Self::default()
+        }
     }
 
     /// Push a decoded chunk; returns the text safe to show the client now.
@@ -202,6 +207,50 @@ impl OutputFilter {
     /// Tool calls recovered so far, cleared by the taking.
     pub fn take_calls(&mut self) -> Vec<ParsedCall> {
         std::mem::take(&mut self.calls)
+    }
+
+    /// The name of the call currently open, before any argument parsing —
+    /// the cheap probe (one `find` over the buffered body) that lets a
+    /// speculator skip non-hosted tools without ever building a snapshot.
+    /// `None` when no `<tool_call>` is open or the body does not yet carry a
+    /// name.
+    pub fn open_call_name(&self) -> Option<&str> {
+        if !self.in_call {
+            return None;
+        }
+        let cut = self
+            .call_buf
+            .find("<arg_key>")
+            .unwrap_or(self.call_buf.len());
+        let name = self.call_buf[..cut]
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if name.is_empty() || name.contains('<') {
+            return None;
+        }
+        Some(name)
+    }
+
+    /// The call the still-open `<tool_call>` determines so far — the
+    /// speculative view sPTC executes against while the model is still
+    /// writing (see [`crate::sptc`]).
+    ///
+    /// Read-only over the accumulating buffer: what reaches the client is
+    /// decided by the closing parse alone, so a snapshot can never change
+    /// the stream. Costs one full re-parse of the buffered body per call, so
+    /// callers gate it on [`Self::open_call_name`] naming a hosted tool —
+    /// the body itself is bounded by the server's argument cap in the
+    /// speculation path.
+    pub fn speculation(&self) -> Option<SpecSnapshot> {
+        if !self.in_call {
+            return None;
+        }
+        parse_call_prefix(&self.call_buf, Some(&self.schemas)).map(|c| SpecSnapshot {
+            name: c.name,
+            arguments: c.arguments,
+        })
     }
 
     fn drain(&mut self, eof: bool) -> String {
@@ -275,7 +324,11 @@ impl OutputFilter {
                         self.pending.clear();
                     } else {
                         // Hold back only what could still become a marker.
-                        let keep = MARKERS.iter().map(|m| tail_prefix_len(&self.pending, m)).max().unwrap_or(0);
+                        let keep = MARKERS
+                            .iter()
+                            .map(|m| tail_prefix_len(&self.pending, m))
+                            .max()
+                            .unwrap_or(0);
                         let take = self.pending.len() - keep;
                         out.push_str(&self.pending[..take]);
                         self.pending = self.pending[take..].to_string();
@@ -317,6 +370,20 @@ fn tail_prefix_len(s: &str, marker: &str) -> usize {
     0
 }
 
+/// A call as far as the still-open `<tool_call>` markup determines it: the
+/// name and every *terminated* argument pair, typed exactly as the closing
+/// parse will type them. Produced only by [`OutputFilter::speculation`] and
+/// consumed only by the sPTC layer (see [`crate::sptc`]) — it never touches
+/// the wire.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpecSnapshot {
+    pub name: String,
+    /// Only complete `<arg_key>/<arg_value>` pairs; an argument the model is
+    /// still writing is excluded, which makes these arguments a *prefix* of
+    /// the final ones.
+    pub arguments: Value,
+}
+
 /// Parse one `<tool_call>` body (the text between the tags) into a call.
 ///
 /// Shape: a name, then `<arg_key>`/`<arg_value>` pairs. The name is whatever
@@ -327,7 +394,11 @@ fn tail_prefix_len(s: &str, marker: &str) -> usize {
 /// client a tool invocation with an empty name.
 fn parse_call(body: &str, schemas: Option<&SchemaMap>) -> Option<ParsedCall> {
     let cut = body.find("<arg_key>").unwrap_or(body.len());
-    let name = body[..cut].lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let name = body[..cut]
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if name.is_empty() || name.contains('<') {
         return None;
     }
@@ -336,10 +407,14 @@ fn parse_call(body: &str, schemas: Option<&SchemaMap>) -> Option<ParsedCall> {
     let mut cur = &body[cut..];
     while let Some(ks) = cur.find("<arg_key>") {
         let after_k = &cur[ks + "<arg_key>".len()..];
-        let Some(ke) = after_k.find("</arg_key>") else { break };
+        let Some(ke) = after_k.find("</arg_key>") else {
+            break;
+        };
         let key = after_k[..ke].trim().to_string();
         let after_key_close = &after_k[ke + "</arg_key>".len()..];
-        let Some(vs) = after_key_close.find("<arg_value>") else { break };
+        let Some(vs) = after_key_close.find("<arg_value>") else {
+            break;
+        };
         let after_v = &after_key_close[vs + "<arg_value>".len()..];
         // An unterminated final value is still taken: the model may have been
         // cut off at the token cap mid-argument, and the key it named is more
@@ -357,7 +432,65 @@ fn parse_call(body: &str, schemas: Option<&SchemaMap>) -> Option<ParsedCall> {
         }
         cur = next;
     }
-    Some(ParsedCall { name: name.to_string(), arguments: Value::Object(args) })
+    Some(ParsedCall {
+        name: name.to_string(),
+        arguments: Value::Object(args),
+    })
+}
+
+/// The speculative twin of [`parse_call`]: parse a *still-open* call body
+/// (no `</tool_call>` yet) into the call its markup determines so far —
+/// the name, plus every **terminated** `<arg_key>/<arg_value>` pair, typed
+/// by the same [`coerce`] rules the closing parse will apply.
+///
+/// The one behavioural difference from [`parse_call`] is the point: an
+/// unterminated trailing `<arg_value>` is *excluded* here rather than taken,
+/// because a value the model is still writing is not a value yet — running a
+/// tool against it would be running it against text that is about to change.
+/// Excluding it makes the snapshot's arguments a **prefix** of the final
+/// arguments (every terminated pair survives to the close unchanged), which
+/// is what lets a speculated result be verified by exact-argument match
+/// instead of trusted: the sPTC layer compares the close-time key against
+/// the speculated one, and a mismatch is a discard, never a wrong answer.
+fn parse_call_prefix(body: &str, schemas: Option<&SchemaMap>) -> Option<ParsedCall> {
+    let cut = body.find("<arg_key>").unwrap_or(body.len());
+    let name = body[..cut]
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if name.is_empty() || name.contains('<') {
+        return None;
+    }
+    let props = schemas.and_then(|m| m.get(name));
+    let mut args = Map::new();
+    let mut cur = &body[cut..];
+    while let Some(ks) = cur.find("<arg_key>") {
+        let after_k = &cur[ks + "<arg_key>".len()..];
+        let Some(ke) = after_k.find("</arg_key>") else {
+            break;
+        };
+        let key = after_k[..ke].trim().to_string();
+        let after_key_close = &after_k[ke + "</arg_key>".len()..];
+        let Some(vs) = after_key_close.find("<arg_value>") else {
+            break;
+        };
+        let after_v = &after_key_close[vs + "<arg_value>".len()..];
+        // The difference from `parse_call`: an unclosed value stops the scan.
+        // The model has not finished saying it.
+        let Some(ve) = after_v.find("</arg_value>") else {
+            break;
+        };
+        if !key.is_empty() {
+            let declared = props.and_then(|p| p.get(&key)).map(String::as_str);
+            args.insert(key, coerce(after_v[..ve].trim(), declared));
+        }
+        cur = &after_v[ve + "</arg_value>".len()..];
+    }
+    Some(ParsedCall {
+        name: name.to_string(),
+        arguments: Value::Object(args),
+    })
 }
 
 /// Argument values arrive as text; this decides what JSON type they become.
@@ -399,7 +532,9 @@ fn coerce(raw: &str, declared: Option<&str>) -> Value {
     // the `Ok(Value::String(s)) => Value::String(s)` arm this replaces was the
     // identity of the arm below it. Unquoted prose (`hello world`,
     // `/etc/hosts`) is not JSON and stays text.
-    serde_json::from_str::<Value>(raw).ok().unwrap_or_else(|| Value::String(raw.to_string()))
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .unwrap_or_else(|| Value::String(raw.to_string()))
 }
 
 /// Per-tool map of parameter name → declared JSON Schema `type`, the only part
@@ -411,7 +546,12 @@ pub fn schema_map(tools: &[ToolDef]) -> SchemaMap {
     let mut out = SchemaMap::new();
     for t in tools {
         let mut props = std::collections::HashMap::new();
-        if let Some(p) = t.function.parameters.as_ref().and_then(|p| p.get("properties")).and_then(|p| p.as_object())
+        if let Some(p) = t
+            .function
+            .parameters
+            .as_ref()
+            .and_then(|p| p.get("properties"))
+            .and_then(|p| p.as_object())
         {
             for (k, v) in p {
                 // A union type (`["string","null"]`) is left undeclared rather
@@ -460,7 +600,10 @@ mod tests {
         // prefix of it may be shown to the client on the way.
         let mut f = OutputFilter::with_tools(&[]);
         let mut visible = String::new();
-        for ch in "ok<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>ls</arg_value>\n</tool_call>".chars() {
+        for ch in
+            "ok<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>ls</arg_value>\n</tool_call>"
+                .chars()
+        {
             visible.push_str(&f.push(&ch.to_string()));
         }
         visible.push_str(&f.finish());
@@ -476,9 +619,19 @@ mod tests {
         // Hitting the token cap mid-call is normal; the call is the whole point
         // of the turn, so it is parsed rather than discarded.
         let mut f = OutputFilter::with_tools(&[]);
-        assert_eq!(f.push("<tool_call>glob\n<arg_key>pattern</arg_key>\n<arg_value>**/*.rs</arg_value>"), "");
-        assert!(f.calls.is_empty(), "not yet — the close tag might still arrive");
-        assert_eq!(f.finish(), "", "the recovered call is a call, not visible text");
+        assert_eq!(
+            f.push("<tool_call>glob\n<arg_key>pattern</arg_key>\n<arg_value>**/*.rs</arg_value>"),
+            ""
+        );
+        assert!(
+            f.calls.is_empty(),
+            "not yet — the close tag might still arrive"
+        );
+        assert_eq!(
+            f.finish(),
+            "",
+            "the recovered call is a call, not visible text"
+        );
         let calls = f.take_calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments["pattern"], json!("**/*.rs"));
@@ -528,7 +681,11 @@ mod tests {
         assert_eq!(coerce("1.10", Some("string")), json!("1.10"));
         assert_eq!(coerce("true", Some("string")), json!("true"));
         assert_eq!(coerce("42", Some("integer")), json!(42));
-        assert_eq!(coerce("yes", Some("boolean")), json!("yes"), "a non-boolean stays text rather than becoming false");
+        assert_eq!(
+            coerce("yes", Some("boolean")),
+            json!("yes"),
+            "a non-boolean stays text rather than becoming false"
+        );
         assert_eq!(coerce("[1,2]", Some("array")), json!([1, 2]));
         // A declared array the model wrote as prose is not silently emptied.
         assert_eq!(coerce("one and two", Some("array")), json!("one and two"));
@@ -556,14 +713,25 @@ mod tests {
         );
         assert_eq!(f.finish(), "");
         let calls = f.take_calls();
-        assert_eq!(calls[0].arguments["command"], json!("1.10"), "declared string stays a string");
-        assert_eq!(calls[0].arguments["timeout"], json!(30), "declared integer becomes a number");
+        assert_eq!(
+            calls[0].arguments["command"],
+            json!("1.10"),
+            "declared string stays a string"
+        );
+        assert_eq!(
+            calls[0].arguments["timeout"],
+            json!(30),
+            "declared integer becomes a number"
+        );
     }
 
     #[test]
     fn a_name_on_the_same_line_as_its_first_key_still_parses() -> Result<(), &'static str> {
-        let c = parse_call("read<arg_key>filePath</arg_key>\n<arg_value>/tmp/x</arg_value>", None)
-            .ok_or("name precedes the first key")?;
+        let c = parse_call(
+            "read<arg_key>filePath</arg_key>\n<arg_value>/tmp/x</arg_value>",
+            None,
+        )
+        .ok_or("name precedes the first key")?;
         assert_eq!(c.name, "read");
         assert_eq!(c.arguments["filePath"], json!("/tmp/x"));
         Ok(())
@@ -576,7 +744,10 @@ mod tests {
 
     #[test]
     fn openai_form_puts_arguments_in_a_string() -> Result<(), &'static str> {
-        let c = ParsedCall { name: "read".into(), arguments: json!({"filePath": "/tmp/x"}) };
+        let c = ParsedCall {
+            name: "read".into(),
+            arguments: json!({"filePath": "/tmp/x"}),
+        };
         let v = c.to_openai(0, "call_1");
         assert_eq!(v["type"], json!("function"));
         assert_eq!(v["function"]["name"], json!("read"));
@@ -584,7 +755,9 @@ mod tests {
         // `arguments` being a *string* holding JSON is the contract clients
         // parse against, so "it was not a string" must fail as a comparison
         // rather than as a panic.
-        let args = v["function"]["arguments"].as_str().ok_or("arguments must be a string")?;
+        let args = v["function"]["arguments"]
+            .as_str()
+            .ok_or("arguments must be a string")?;
         let parsed: Value = serde_json::from_str(args).map_err(|e| {
             eprintln!("arguments did not hold valid json: {e}");
             "arguments must hold valid json"
@@ -619,7 +792,9 @@ mod tests {
             function: FunctionDef {
                 name: "bash".into(),
                 description: Some("run a command".into()),
-                parameters: Some(json!({"type": "object", "properties": {"command": {"type": "string"}}})),
+                parameters: Some(
+                    json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+                ),
             },
         }];
         let s = render_preamble(&tools);
@@ -645,5 +820,110 @@ mod tests {
         out.push_str(&f.finish());
         assert_eq!(out, "héllo →");
         assert_eq!(f.take_calls().len(), 1);
+    }
+
+    #[test]
+    fn a_still_open_call_speculates_from_its_complete_pairs_only() -> Result<(), String> {
+        // The sPTC view: the call is open, one pair is fully written, the
+        // second is mid-value. The snapshot must carry the first pair and
+        // nothing of the second — a value the model is still writing is not
+        // a value yet.
+        let mut f = OutputFilter::with_tools(&[]);
+        assert_eq!(f.push("<tool_call>"), "", "the marker itself never shows");
+        assert!(
+            f.open_call_name().is_none(),
+            "the open body has no name yet"
+        );
+
+        f.push("write\n<arg_key>filePath</arg_key>\n<arg_value>/tmp/a</arg_value>\n");
+        assert_eq!(f.open_call_name(), Some("write"), "the cheap name probe");
+        let snap = f
+            .speculation()
+            .ok_or_else(|| "open call must yield a snapshot".to_string())?;
+        assert_eq!(snap.name, "write");
+        assert_eq!(snap.arguments["filePath"], json!("/tmp/a"));
+
+        f.push("<arg_key>content</arg_key>\n<arg_value>half a thought");
+        let snap2 = f.speculation().ok_or_else(|| "still open".to_string())?;
+        assert!(
+            snap2.arguments.get("content").is_none(),
+            "an unterminated value is excluded from speculation: {}",
+            snap2.arguments
+        );
+        assert_eq!(
+            snap2.arguments["filePath"],
+            json!("/tmp/a"),
+            "complete pairs survive"
+        );
+
+        // The close-time parse is unchanged by any of this: the final call
+        // carries both pairs, typed as ever.
+        f.push(" done</arg_value>\n</tool_call>");
+        assert_eq!(f.push(""), "");
+        let calls = f.take_calls();
+        let c = calls
+            .first()
+            .ok_or_else(|| "the close must parse one call".to_string())?;
+        assert_eq!(c.arguments["content"], json!("half a thought done"));
+        assert!(f.speculation().is_none(), "no open call, no snapshot");
+        Ok(())
+    }
+
+    #[test]
+    fn the_speculated_prefix_key_equals_the_finished_call_key() -> Result<(), String> {
+        // THE property sPTC verification rests on: parse the same call
+        // partially and fully, and the canonical serializations agree —
+        // otherwise every speculation would miss and the layer would be
+        // pure overhead.
+        let tools = vec![ToolDef {
+            function: FunctionDef {
+                name: "bash".into(),
+                description: None,
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}
+                })),
+            },
+        }];
+        let full = "<tool_call>bash\n<arg_key>command</arg_key>\n<arg_value>1.10</arg_value>\n\
+                    <arg_key>timeout</arg_key>\n<arg_value>30</arg_value>\n</tool_call>";
+        let mut f = OutputFilter::with_tools(&tools);
+        // Feed everything except the close tag: prefix state.
+        let body = &full[..full.len() - "</tool_call>".len()];
+        f.push(body);
+        let snap = f
+            .speculation()
+            .ok_or_else(|| "open call must yield a snapshot".to_string())?;
+        f.push("</tool_call>");
+        let calls = f.take_calls();
+        let c = calls
+            .first()
+            .ok_or_else(|| "the close must parse one call".to_string())?;
+        assert_eq!(snap.name, c.name);
+        assert_eq!(
+            snap.arguments.to_string(),
+            c.arguments.to_string(),
+            "canonical keys must agree, or speculation never verifies"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_name_probe_costs_no_argument_parse_and_lies_about_nothing() -> Result<(), String> {
+        // A call whose name is known but whose first key has not arrived:
+        // open_call_name answers, speculation answers with empty args.
+        let mut f = OutputFilter::with_tools(&[]);
+        f.push("<tool_call>read\n");
+        assert_eq!(f.open_call_name(), Some("read"));
+        let snap = f
+            .speculation()
+            .ok_or_else(|| "open call must yield a snapshot".to_string())?;
+        assert_eq!(snap.name, "read");
+        let empty = snap
+            .arguments
+            .as_object()
+            .ok_or_else(|| "arguments are an object".to_string())?;
+        assert!(empty.is_empty(), "no complete pairs yet: {snap:?}");
+        Ok(())
     }
 }

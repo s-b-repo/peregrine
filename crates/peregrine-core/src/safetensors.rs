@@ -50,7 +50,8 @@ pub struct TensorInfo {
 /// The stack layer and tensor suffix encoded in a native checkpoint name.
 /// Callers use the configured layer count to keep off-stack heads separate.
 pub fn layer_tensor(name: &str) -> Option<(usize, &str)> {
-    let rest = name.strip_prefix("model.layers.")
+    let rest = name
+        .strip_prefix("model.layers.")
         .or_else(|| name.strip_prefix("model.language_model.layers."))?;
     let (layer, suffix) = rest.split_once('.')?;
     Some((layer.parse().ok()?, suffix))
@@ -88,7 +89,11 @@ fn device_map(paths: &[PathBuf], devs: &[u64], overrides: Option<&str>) -> (Vec<
             })
             .collect(),
     };
-    let base = rules.iter().map(|&(_, o)| o as usize + 1).max().unwrap_or(0);
+    let base = rules
+        .iter()
+        .map(|&(_, o)| o as usize + 1)
+        .max()
+        .unwrap_or(0);
     let mut seen: Vec<u64> = Vec::new();
     let mut out = Vec::with_capacity(paths.len());
     for (p, &d) in paths.iter().zip(devs) {
@@ -169,7 +174,12 @@ impl SafeTensors {
                 // O_DIRECT alignment is applied by `read_direct_many`, so this
                 // path exists only when a ring does.
                 if let Some(reactor) = self.reactor.as_ref() {
-                    let mut req = [peregrine_io::ReadReq { fd: dfd.as_raw_fd(), offset: off, buf, tag: 0 }];
+                    let mut req = [peregrine_io::ReadReq {
+                        fd: dfd.as_raw_fd(),
+                        offset: off,
+                        buf,
+                        tag: 0,
+                    }];
                     let outcome = reactor.lock().read_direct_many(&mut req);
                     match outcome {
                         Ok(res) if res.first().copied().unwrap_or(-1) >= 0 => return Ok(()),
@@ -179,7 +189,10 @@ impl SafeTensors {
                             "O_DIRECT trunk read returned an error code (using buffered)",
                             &"short or failed direct read",
                         ),
-                        Err(e) => peregrine_io::note_advisory_err("O_DIRECT trunk read (using buffered)", &e),
+                        Err(e) => peregrine_io::note_advisory_err(
+                            "O_DIRECT trunk read (using buffered)",
+                            &e,
+                        ),
                     }
                 }
             }
@@ -210,7 +223,12 @@ impl SafeTensors {
 fn direct_load_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("COLI_DIRECT_LOAD").as_deref(), Ok("1") | Ok("true")))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_DIRECT_LOAD").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 impl SafeTensors {
@@ -232,7 +250,8 @@ impl SafeTensors {
         if paths_file.exists() {
             // Before `self.reactor` exists, so this uses the per-call ring
             // inside `read_file` rather than the loader's own.
-            let bytes = peregrine_io::read_file(&paths_file).ctx(|| paths_file.display().to_string())?;
+            let bytes =
+                peregrine_io::read_file(&paths_file).ctx(|| paths_file.display().to_string())?;
             let v: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|e| Error::Format(format!("{}: {e}", paths_file.display())))?;
             let arr = v.get("paths").and_then(|p| p.as_array()).ok_or_else(|| {
@@ -243,9 +262,16 @@ impl SafeTensors {
             })?;
             for p in arr {
                 let s = p.as_str().ok_or_else(|| {
-                    Error::Format(format!("{}: non-string entry in paths", paths_file.display()))
+                    Error::Format(format!(
+                        "{}: non-string entry in paths",
+                        paths_file.display()
+                    ))
                 })?;
-                let extra = if Path::new(s).is_absolute() { PathBuf::from(s) } else { dir.join(s) };
+                let extra = if Path::new(s).is_absolute() {
+                    PathBuf::from(s)
+                } else {
+                    dir.join(s)
+                };
                 if !extra.is_dir() {
                     return Err(Error::Format(format!(
                         "{}: {} is not a directory (drive not mounted?)",
@@ -278,7 +304,10 @@ impl SafeTensors {
             }
         }
         if shard_paths.is_empty() {
-            return Err(Error::Format(format!("no .safetensors shards in {}", dir.display())));
+            return Err(Error::Format(format!(
+                "no .safetensors shards in {}",
+                dir.display()
+            )));
         }
 
         // one io_uring lane for every read: the shard headers here at open time
@@ -308,17 +337,18 @@ impl SafeTensors {
             // same `metadata` call the size check already needed.
             shard_devs.push(std::os::unix::fs::MetadataExt::dev(&meta));
             let fsz = meta.len();
-            let read = |reactor: Option<&mut Reactor>, off: u64, buf: &mut [u8]| -> Result<(), Error> {
-                match reactor {
-                    Some(r) => r
-                        .read_exact(f.as_raw_fd(), off, buf)
-                        .ctx(|| format!("{}: io_uring read @ {off}", path.display())),
-                    // A header read is one small positioned read; `pread` is the
-                    // exact same bytes from the same offset.
-                    None => std::os::unix::fs::FileExt::read_exact_at(&f, buf, off)
-                        .ctx(|| format!("{}: pread @ {off}", path.display())),
-                }
-            };
+            let read =
+                |reactor: Option<&mut Reactor>, off: u64, buf: &mut [u8]| -> Result<(), Error> {
+                    match reactor {
+                        Some(r) => r
+                            .read_exact(f.as_raw_fd(), off, buf)
+                            .ctx(|| format!("{}: io_uring read @ {off}", path.display())),
+                        // A header read is one small positioned read; `pread` is the
+                        // exact same bytes from the same offset.
+                        None => std::os::unix::fs::FileExt::read_exact_at(&f, buf, off)
+                            .ctx(|| format!("{}: pread @ {off}", path.display())),
+                    }
+                };
 
             // Check the size before reading: an 8-byte read against a shorter
             // file surfaces an opaque io_uring short-read error instead of
@@ -342,10 +372,11 @@ impl SafeTensors {
             let mut hdr = vec![0u8; hlen as usize];
             read(reactor.as_mut(), 8, &mut hdr)?;
             let data_start: u64 = 8 + hlen;
-            let root: Value = serde_json::from_slice(&hdr).ctx(|| format!("{}: header not JSON", path.display()))?;
-            let obj = root
-                .as_object()
-                .ok_or_else(|| Error::Format(format!("{}: header not a JSON object", path.display())))?;
+            let root: Value = serde_json::from_slice(&hdr)
+                .ctx(|| format!("{}: header not JSON", path.display()))?;
+            let obj = root.as_object().ok_or_else(|| {
+                Error::Format(format!("{}: header not a JSON object", path.display()))
+            })?;
 
             let first_tensor = tensors.len();
             for (name, m) in obj {
@@ -384,19 +415,35 @@ impl SafeTensors {
                         path.display()
                     )));
                 }
-                let shape: Vec<i64> = shp.iter().map(Value::as_i64).collect::<Option<_>>().ok_or_else(|| {
-                    Error::Format(format!("{}: tensor '{name}' has a non-integer dimension", path.display()))
-                })?;
+                let shape: Vec<i64> = shp
+                    .iter()
+                    .map(Value::as_i64)
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| {
+                        Error::Format(format!(
+                            "{}: tensor '{name}' has a non-integer dimension",
+                            path.display()
+                        ))
+                    })?;
                 if shape.iter().any(|&d| d < 0) {
-                    return Err(Error::Format(format!("{}: tensor '{name}' has a negative dimension", path.display())));
+                    return Err(Error::Format(format!(
+                        "{}: tensor '{name}' has a negative dimension",
+                        path.display()
+                    )));
                 }
                 let numel: i64 = shape
                     .iter()
                     .try_fold(1i64, |acc, &d| acc.checked_mul(d))
-                    .ok_or_else(|| Error::Format(format!("{}: tensor '{name}' shape overflows", path.display())))?;
+                    .ok_or_else(|| {
+                        Error::Format(format!(
+                            "{}: tensor '{name}' shape overflows",
+                            path.display()
+                        ))
+                    })?;
                 let on_disk_nbytes = b0 - a0;
                 // Optional compression + original size. Missing tag ⇒ raw bytes.
-                let compression = Compression::from_tag(m.get("compression").and_then(|v| v.as_str()));
+                let compression =
+                    Compression::from_tag(m.get("compression").and_then(|v| v.as_str()));
                 let uncompressed_nbytes = match compression {
                     Compression::None => on_disk_nbytes,
                     _ => m
@@ -417,7 +464,10 @@ impl SafeTensors {
                 // count is deliberately not `numel * 1`, so they are exempt.
                 if !matches!(dtype, Dtype::U8) {
                     let want = numel.checked_mul(dtype.elem_size() as i64).ok_or_else(|| {
-                        Error::Format(format!("{}: tensor '{name}' size overflows", path.display()))
+                        Error::Format(format!(
+                            "{}: tensor '{name}' size overflows",
+                            path.display()
+                        ))
                     })?;
                     if want != uncompressed_nbytes {
                         return Err(Error::Format(format!(
@@ -427,7 +477,10 @@ impl SafeTensors {
                         )));
                     }
                 }
-                let layout = match (m.get("layout").and_then(|v| v.as_str()), m.get("layout_gs_bytes").and_then(|v| v.as_u64())) {
+                let layout = match (
+                    m.get("layout").and_then(|v| v.as_str()),
+                    m.get("layout_gs_bytes").and_then(|v| v.as_u64()),
+                ) {
                     (Some(tag), Some(gs)) => Some((tag.to_string(), gs as usize)),
                     _ => None,
                 };
@@ -454,13 +507,18 @@ impl SafeTensors {
                     )));
                 }
             }
-            let mut ranges: Vec<_> = tensors[first_tensor..].iter().filter(|tensor| tensor.nbytes > 0).collect();
+            let mut ranges: Vec<_> = tensors[first_tensor..]
+                .iter()
+                .filter(|tensor| tensor.nbytes > 0)
+                .collect();
             ranges.sort_unstable_by_key(|tensor| tensor.off);
             for pair in ranges.windows(2) {
                 if pair[0].off + pair[0].nbytes as u64 > pair[1].off {
                     return Err(Error::Format(format!(
                         "{}: tensors '{}' and '{}' have overlapping data ranges",
-                        path.display(), pair[0].name, pair[1].name
+                        path.display(),
+                        pair[0].name,
+                        pair[1].name
                     )));
                 }
             }
@@ -577,7 +635,8 @@ impl SafeTensors {
     /// re-coalescing to a sidecar file). The `fd` stays valid as long as this
     /// `SafeTensors` is alive, so a streaming `Model` must keep it resident.
     pub fn region(&self, name: &str) -> Option<(RawFd, u64, usize)> {
-        self.find(name).map(|t| (self.files[t.file_idx].as_raw_fd(), t.off, t.nbytes as usize))
+        self.find(name)
+            .map(|t| (self.files[t.file_idx].as_raw_fd(), t.off, t.nbytes as usize))
     }
 
     /// Like [`Self::region`] but returns the shard's **O_DIRECT** fd (same offset
@@ -624,14 +683,18 @@ impl SafeTensors {
     /// through the concurrent MoE lane should check this — compressed
     /// tensors need [`Self::read_raw`], which decompresses.
     pub fn compression(&self, name: &str) -> Compression {
-        self.find(name).map(|t| t.compression).unwrap_or(Compression::None)
+        self.find(name)
+            .map(|t| t.compression)
+            .unwrap_or(Compression::None)
     }
 
     /// Whether any tensor in this index uses on-disk compression. When `true`
     /// the caller should force resident-expert mode (streamed expert reads
     /// hand raw bytes to the CPU/GPU kernels without a decompress step).
     pub fn has_compressed_tensors(&self) -> bool {
-        self.tensors.iter().any(|t| !matches!(t.compression, Compression::None))
+        self.tensors
+            .iter()
+            .any(|t| !matches!(t.compression, Compression::None))
     }
 
     /// Read a tensor as f32, converting BF16/F16/F32. `out` must hold `numel`
@@ -671,7 +734,9 @@ impl SafeTensors {
     ) -> Result<(), Error> {
         let t = self.tensor(name)?;
         if t.dtype == Dtype::U8 {
-            return Err(Error::Format(format!("read_slice_f32 on quantized (U8) tensor '{name}'")));
+            return Err(Error::Format(format!(
+                "read_slice_f32 on quantized (U8) tensor '{name}'"
+            )));
         }
         if !matches!(t.compression, Compression::None) {
             // Slicing reads bytes at an offset; a compressed payload has no
@@ -686,7 +751,9 @@ impl SafeTensors {
         // is checked: a negative offset used to wrap to ~2^64 when cast, and the
         // slice could read past the tensor into the next one's bytes.
         if elem_off < 0 || n_elems < 0 {
-            return Err(Error::Format(format!("read_slice_f32 '{name}': negative offset/length")));
+            return Err(Error::Format(format!(
+                "read_slice_f32 '{name}': negative offset/length"
+            )));
         }
         let last = elem_off
             .checked_add(n_elems)
@@ -701,14 +768,20 @@ impl SafeTensors {
             .checked_mul(esz)
             .and_then(|b| u64::try_from(b).ok())
             .and_then(|b| t.off.checked_add(b))
-            .ok_or_else(|| Error::Format(format!("read_slice_f32 '{name}': byte offset overflows")))?;
+            .ok_or_else(|| {
+                Error::Format(format!("read_slice_f32 '{name}': byte offset overflows"))
+            })?;
         let nb = n_elems
             .checked_mul(esz)
             .and_then(|b| usize::try_from(b).ok())
-            .ok_or_else(|| Error::Format(format!("read_slice_f32 '{name}': byte length overflows")))?;
+            .ok_or_else(|| {
+                Error::Format(format!("read_slice_f32 '{name}': byte length overflows"))
+            })?;
         let boff = byte_off;
         if out.len() < n_elems as usize {
-            return Err(Error::Format(format!("read_slice_f32 '{name}': out buffer too small")));
+            return Err(Error::Format(format!(
+                "read_slice_f32 '{name}': out buffer too small"
+            )));
         }
         let (dtype, fidx) = (t.dtype, t.file_idx);
         let mut raw = vec![0u8; nb];
@@ -718,8 +791,24 @@ impl SafeTensors {
         Ok(())
     }
 
+    pub fn read_i64(&self, name: &str, out: &mut [i64]) -> Result<(), Error> {
+        let t = self.tensor(name)?;
+        if t.dtype != Dtype::I64 || t.layout.is_some() || out.len() as i64 != t.numel {
+            return Err(Error::Format(format!(
+                "read_i64 '{name}': requires native I64 and exact output length"
+            )));
+        }
+        let mut raw = vec![0; t.uncompressed_nbytes as usize];
+        self.read_raw(name, &mut raw)?;
+        for (value, bytes) in out.iter_mut().zip(raw.as_chunks::<8>().0) {
+            *value = i64::from_le_bytes(*bytes);
+        }
+        Ok(())
+    }
+
     fn tensor(&self, name: &str) -> Result<&TensorInfo, Error> {
-        self.find(name).ok_or_else(|| Error::Format(format!("missing tensor: {name}")))
+        self.find(name)
+            .ok_or_else(|| Error::Format(format!("missing tensor: {name}")))
     }
 }
 
@@ -732,11 +821,17 @@ pub struct TensorReader<'a> {
 
 impl<'a> TensorReader<'a> {
     pub fn new(index: &'a SafeTensors) -> Self {
-        Self { index, ranges: None }
+        Self {
+            index,
+            ranges: None,
+        }
     }
 
     pub fn staged(index: &'a SafeTensors, ranges: &'a TensorRanges) -> Self {
-        Self { index, ranges: Some(ranges) }
+        Self {
+            index,
+            ranges: Some(ranges),
+        }
     }
 
     fn staged_bytes(ranges: &'a TensorRanges, t: &TensorInfo) -> Result<&'a [u8], Error> {
@@ -744,12 +839,19 @@ impl<'a> TensorReader<'a> {
         if len == 0 {
             return Ok(&[]);
         }
-        let bytes = ranges.range((t.file_idx, 0)..=(t.file_idx, t.off)).next_back()
+        let bytes = ranges
+            .range((t.file_idx, 0)..=(t.file_idx, t.off))
+            .next_back()
             .and_then(|(&(_, start), bytes)| {
                 let offset = usize::try_from(t.off - start).ok()?;
                 bytes.get(offset..offset.checked_add(len)?)
             });
-        bytes.ok_or_else(|| Error::Format(format!("tensor '{}' is outside the staged layer ranges", t.name)))
+        bytes.ok_or_else(|| {
+            Error::Format(format!(
+                "tensor '{}' is outside the staged layer ranges",
+                t.name
+            ))
+        })
     }
 
     fn disk_bytes(&self, t: &TensorInfo) -> Result<Cow<'a, [u8]>, Error> {
@@ -765,19 +867,24 @@ impl<'a> TensorReader<'a> {
     pub fn read_f32(&self, name: &str, out: &mut [f32]) -> Result<i64, Error> {
         let t = self.index.tensor(name)?;
         if t.dtype == Dtype::U8 {
-            return Err(Error::Format(format!("read_f32 on quantized (U8) tensor '{name}'")));
+            return Err(Error::Format(format!(
+                "read_f32 on quantized (U8) tensor '{name}'"
+            )));
         }
         let need = t.numel as usize;
         if out.len() < need {
             return Err(Error::Format(format!(
-                "read_f32 '{name}': out buffer {} < numel {need}", out.len()
+                "read_f32 '{name}': out buffer {} < numel {need}",
+                out.len()
             )));
         }
         let disk = self.disk_bytes(t)?;
         let raw = match t.compression {
             Compression::None => disk,
-            other => Cow::Owned(decode(&disk, other, t.uncompressed_nbytes as usize)
-                .ctx(|| format!("read_f32 '{name}' decompress"))?),
+            other => Cow::Owned(
+                decode(&disk, other, t.uncompressed_nbytes as usize)
+                    .ctx(|| format!("read_f32 '{name}' decompress"))?,
+            ),
         };
         convert_f32(t.dtype, &raw, &mut out[..need])?;
         Ok(need as i64)
@@ -788,16 +895,20 @@ impl<'a> TensorReader<'a> {
         let need = t.uncompressed_nbytes as usize;
         if out.len() != need {
             return Err(Error::Format(format!(
-                "read_raw '{name}': out buffer {} bytes, tensor is {need}", out.len()
+                "read_raw '{name}': out buffer {} bytes, tensor is {need}",
+                out.len()
             )));
         }
         maybe_hugepage(out);
         match (t.compression, self.ranges) {
             (Compression::None, None) => self.index.read_at(t.file_idx, t.off, out)?,
-            (Compression::None, Some(ranges)) => out.copy_from_slice(Self::staged_bytes(ranges, t)?),
+            (Compression::None, Some(ranges)) => {
+                out.copy_from_slice(Self::staged_bytes(ranges, t)?)
+            }
             (other, _) => {
                 let disk = self.disk_bytes(t)?;
-                let raw = decode(&disk, other, need).ctx(|| format!("read_raw '{name}' decompress"))?;
+                let raw =
+                    decode(&disk, other, need).ctx(|| format!("read_raw '{name}' decompress"))?;
                 out.copy_from_slice(&raw);
             }
         }
@@ -839,24 +950,39 @@ fn convert_f32(dtype: Dtype, raw: &[u8], out: &mut [f32]) -> Result<(), Error> {
         )));
     }
     match dtype {
+        // `as_chunks::<N>().0` is the array-typed view of `chunks_exact(N)`: it
+        // yields the same floor(len/N) chunks in the same order and drops the
+        // same trailing bytes, so the produced f32s are bit-identical. The
+        // dropped tail is unreachable anyway — the length check above already
+        // rejected any `raw` shorter than `out.len() * elem_size`.
         Dtype::F32 => {
-            for (o, c) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            for (o, c) in out.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *o = f32::from_le_bytes(*c);
             }
         }
         Dtype::Bf16 => {
-            for (o, c) in out.iter_mut().zip(raw.chunks_exact(2)) {
-                *o = bf16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            for (o, c) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *o = bf16_to_f32(u16::from_le_bytes(*c));
             }
         }
         Dtype::F16 => {
-            for (o, c) in out.iter_mut().zip(raw.chunks_exact(2)) {
-                *o = f16_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            for (o, c) in out.iter_mut().zip(raw.as_chunks::<2>().0) {
+                *o = f16_to_f32(u16::from_le_bytes(*c));
+            }
+        }
+        Dtype::F8E4M3 => {
+            for (o, &b) in out.iter_mut().zip(raw.iter()) {
+                *o = crate::dtype::f8e4m3_to_f32(b);
             }
         }
         // Callers (read_f32/read_slice_f32) reject U8 before converting; keep this
         // total (no `unreachable!`) so a misuse is a surfaced error, not a panic.
         Dtype::U8 => return Err(Error::Format("convert_f32 called on a U8 tensor".into())),
+        Dtype::I64 => {
+            return Err(Error::Format(
+                "I64 requires read_i64; refusing lossy float conversion".into(),
+            ))
+        }
     }
     Ok(())
 }
@@ -869,7 +995,11 @@ fn convert_f32(dtype: Dtype, raw: &[u8], out: &mut [f32]) -> Result<(), Error> {
 #[cfg(target_os = "linux")]
 fn open_direct(path: &Path) -> Option<File> {
     use std::os::unix::fs::OpenOptionsExt;
-    let df = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path).ok()?;
+    let df = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(path)
+        .ok()?;
     peregrine_io::probe_direct(df.as_raw_fd()).then_some(df)
 }
 
@@ -899,7 +1029,11 @@ pub(crate) mod test_support {
 
     /// Same, but with a caller-chosen file name — the multi-directory tests
     /// need distinct shard names spread across several dirs.
-    pub fn write_safetensors_named(dir: &Path, file: &str, blobs: &[Blob]) -> Result<(), crate::Error> {
+    pub fn write_safetensors_named(
+        dir: &Path,
+        file: &str,
+        blobs: &[Blob],
+    ) -> Result<(), crate::Error> {
         let mut header = serde_json::Map::new();
         let mut cursor: i64 = 0;
         let mut data: Vec<u8> = Vec::new();
@@ -927,7 +1061,9 @@ pub(crate) mod test_support {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
     pub fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
-        vals.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        vals.iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
     }
 }
 
@@ -947,9 +1083,47 @@ mod tests {
     }
 
     #[test]
+    fn i64_exact_roundtrip_and_float_refusal() -> Result<(), Error> {
+        let dir = tmpdir("i64");
+        let values = [i64::MIN, i64::MAX, (1i64 << 54) + 3, -1, 0];
+        assert_eq!(Dtype::parse("I64"), Some(Dtype::I64));
+        assert_eq!(Dtype::I64.elem_size(), 8);
+        write_safetensors(
+            &dir,
+            &[
+                Blob {
+                    name: "buffer",
+                    dtype: "I64",
+                    shape: vec![5],
+                    bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+                Blob {
+                    name: "float",
+                    dtype: "F32",
+                    shape: vec![1],
+                    bytes: f32_bytes(&[1.0]),
+                },
+            ],
+        )?;
+        let st = SafeTensors::open(&dir)?;
+        let mut actual = [0; 5];
+        st.read_i64("buffer", &mut actual)?;
+        assert_eq!(actual, values);
+        assert!(st.read_i64("buffer", &mut [0; 4]).is_err());
+        assert!(st.read_i64("buffer", &mut [0; 6]).is_err());
+        assert!(st.read_i64("float", &mut [0]).is_err());
+        assert!(st.read_f32("buffer", &mut [0.0; 5]).is_err());
+        assert!(st.read_slice_f32("buffer", 0, 1, &mut [0.0]).is_err());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn device_map_is_dense_first_seen_without_overrides() {
-        let paths: Vec<PathBuf> =
-            ["/a/s1.st", "/a/s2.st", "/b/s3.st", "/a/s4.st"].iter().map(PathBuf::from).collect();
+        let paths: Vec<PathBuf> = ["/a/s1.st", "/a/s2.st", "/b/s3.st", "/a/s4.st"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         // Two distinct st_devs, interleaved: dense ordinals in first-seen order.
         let (ords, n) = device_map(&paths, &[7, 7, 9, 7], None);
         assert_eq!(ords, vec![0, 0, 1, 0]);
@@ -962,10 +1136,15 @@ mod tests {
 
     #[test]
     fn device_map_overrides_keep_verbatim_ordinals_and_longest_prefix_wins() {
-        let paths: Vec<PathBuf> = ["/srv/stripe/s1.st", "/srv/stripe/deep/s2.st", "/mnt/600p/s3.st", "/elsewhere/s4.st"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let paths: Vec<PathBuf> = [
+            "/srv/stripe/s1.st",
+            "/srv/stripe/deep/s2.st",
+            "/mnt/600p/s3.st",
+            "/elsewhere/s4.st",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
         // All four on ONE real device — the override dictates grouping anyway,
         // which is its whole purpose (tests without multiple devices).
         let map = "/srv/stripe=3,/srv/stripe/deep=1,/mnt/600p=0";
@@ -975,9 +1154,16 @@ mod tests {
         assert_eq!(ords, vec![3, 1, 0, 4]);
         assert_eq!(n, 5, "sizing bound is max ordinal + 1, holes included");
         // Malformed entries are ignored, not fatal, and don't disturb the rest.
-        let (ords, _) = device_map(&paths, &[7, 7, 7, 7], Some("garbage,=5,/mnt/600p=oops,/srv/stripe=2"));
+        let (ords, _) = device_map(
+            &paths,
+            &[7, 7, 7, 7],
+            Some("garbage,=5,/mnt/600p=oops,/srv/stripe=2"),
+        );
         assert_eq!(ords[0], 2, "the surviving rule still applies");
-        assert_eq!(ords[2], 3, "unparseable rule leaves its path to st_dev numbering");
+        assert_eq!(
+            ords[2], 3,
+            "unparseable rule leaves its path to st_dev numbering"
+        );
     }
 
     #[test]
@@ -988,20 +1174,40 @@ mod tests {
         let dir = tmpdir("devids");
         write_safetensors(
             &dir,
-            &[Blob { name: "a", dtype: "F32", shape: vec![2], bytes: f32_bytes(&[1.0, 2.0]) }],
+            &[Blob {
+                name: "a",
+                dtype: "F32",
+                shape: vec![2],
+                bytes: f32_bytes(&[1.0, 2.0]),
+            }],
         )?;
         let st = SafeTensors::open(&dir)?;
         assert_eq!(st.n_devices(), 1);
         assert_eq!(st.device_of(0), 0);
-        assert_eq!(st.device_of(999), 0, "out-of-range is infallible, not a panic");
+        assert_eq!(
+            st.device_of(999),
+            0,
+            "out-of-range is infallible, not a panic"
+        );
         let fds = st.fd_devices();
         let buffered = st.paths().len();
-        assert!(fds.len() >= buffered, "every buffered shard fd is in the table");
-        assert!(fds.iter().all(|&(_, d)| d == 0), "one filesystem → one ordinal everywhere");
+        assert!(
+            fds.len() >= buffered,
+            "every buffered shard fd is in the table"
+        );
+        assert!(
+            fds.iter().all(|&(_, d)| d == 0),
+            "one filesystem → one ordinal everywhere"
+        );
         // The buffered region fd must resolve through the table — the property
         // Seam 2's fd→device lookup depends on.
-        let (fd, _, _) = st.region("a").ok_or_else(|| Error::Format("region".into()))?;
-        assert!(fds.iter().any(|&(f, _)| f == fd), "region()'s fd is resolvable to a device");
+        let (fd, _, _) = st
+            .region("a")
+            .ok_or_else(|| Error::Format("region".into()))?;
+        assert!(
+            fds.iter().any(|&(f, _)| f == fd),
+            "region()'s fd is resolvable to a device"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -1012,9 +1218,24 @@ mod tests {
         write_safetensors(
             &dir,
             &[
-                Blob { name: "a", dtype: "F32", shape: vec![2], bytes: f32_bytes(&[1.0, 2.0]) },
-                Blob { name: "b", dtype: "BF16", shape: vec![3], bytes: bf16_bytes(&[1.0, 2.0, -4.0]) },
-                Blob { name: "w.qs", dtype: "U8", shape: vec![4], bytes: vec![10, 20, 30, 40] },
+                Blob {
+                    name: "a",
+                    dtype: "F32",
+                    shape: vec![2],
+                    bytes: f32_bytes(&[1.0, 2.0]),
+                },
+                Blob {
+                    name: "b",
+                    dtype: "BF16",
+                    shape: vec![3],
+                    bytes: bf16_bytes(&[1.0, 2.0, -4.0]),
+                },
+                Blob {
+                    name: "w.qs",
+                    dtype: "U8",
+                    shape: vec![4],
+                    bytes: vec![10, 20, 30, 40],
+                },
             ],
         )?;
         let st = SafeTensors::open(&dir)?;
@@ -1051,8 +1272,18 @@ mod tests {
         let both = tmpdir("mp_both");
         let prim = tmpdir("mp_prim");
         let sec = tmpdir("mp_sec");
-        let a = || Blob { name: "alpha", dtype: "F32", shape: vec![3], bytes: f32_bytes(&[1.0, -2.0, 3.5]) };
-        let b = || Blob { name: "beta.qs", dtype: "U8", shape: vec![4], bytes: vec![9, 8, 7, 6] };
+        let a = || Blob {
+            name: "alpha",
+            dtype: "F32",
+            shape: vec![3],
+            bytes: f32_bytes(&[1.0, -2.0, 3.5]),
+        };
+        let b = || Blob {
+            name: "beta.qs",
+            dtype: "U8",
+            shape: vec![4],
+            bytes: vec![9, 8, 7, 6],
+        };
         write_safetensors_named(&both, "out-00000.safetensors", &[a()])?;
         write_safetensors_named(&both, "out-00001.safetensors", &[b()])?;
         write_safetensors_named(&prim, "out-00000.safetensors", &[a()])?;
@@ -1096,9 +1327,19 @@ mod tests {
         // region on a different fd — or be `None` (consistent with has_any_direct)
         // when the filesystem rejects O_DIRECT.
         let dir = tmpdir("regiondirect");
-        write_safetensors(&dir, &[Blob { name: "w.qs", dtype: "U8", shape: vec![8], bytes: vec![1, 2, 3, 4, 5, 6, 7, 8] }])?;
+        write_safetensors(
+            &dir,
+            &[Blob {
+                name: "w.qs",
+                dtype: "U8",
+                shape: vec![8],
+                bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            }],
+        )?;
         let st = SafeTensors::open(&dir)?;
-        let buf = st.region("w.qs").ok_or_else(|| Error::Format("no region".into()))?;
+        let buf = st
+            .region("w.qs")
+            .ok_or_else(|| Error::Format("no region".into()))?;
         match st.region_direct("w.qs") {
             None => assert!(!st.has_any_direct(), "None region_direct ⇒ no direct fds"),
             Some(d) => {
@@ -1117,7 +1358,12 @@ mod tests {
         let dir = tmpdir("slice");
         write_safetensors(
             &dir,
-            &[Blob { name: "x", dtype: "F32", shape: vec![6], bytes: f32_bytes(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]) }],
+            &[Blob {
+                name: "x",
+                dtype: "F32",
+                shape: vec![6],
+                bytes: f32_bytes(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
+            }],
         )?;
         let st = SafeTensors::open(&dir)?;
         let mut slice = [0f32; 3];

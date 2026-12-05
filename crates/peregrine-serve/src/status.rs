@@ -77,19 +77,28 @@ impl StatusHandle {
         let join = std::thread::Builder::new()
             .name("peregrine-status".into())
             // Beat on every timeout; a stop message or a dropped handle ends it.
-            .spawn(move || while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
-                let resources = e.get().map_or_else(process_resources_json, |env| env.resources_json());
-                let mut s = f.lock();
-                if s.state().is_terminal() {
-                    break;
-                }
-                s.set_extra("resources", resources);
-                if let Err(err) = s.write() {
-                    peregrine_core::note_advisory_err("status heartbeat", &err);
+            .spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(interval) {
+                    let resources = e
+                        .get()
+                        .map_or_else(process_resources_json, |env| env.resources_json());
+                    let mut s = f.lock();
+                    if s.state().is_terminal() {
+                        break;
+                    }
+                    s.set_extra("resources", resources);
+                    if let Err(err) = s.write() {
+                        peregrine_core::note_advisory_err("status heartbeat", &err);
+                    }
                 }
             })
             .map_err(|e| Error::Format(format!("spawn status heartbeat: {e}")))?;
-        Ok(StatusHandle { file, envelope, stop: Mutex::new(Some(stop)), join: Mutex::new(Some(join)) })
+        Ok(StatusHandle {
+            file,
+            envelope,
+            stop: Mutex::new(Some(stop)),
+            join: Mutex::new(Some(join)),
+        })
     }
 
     pub fn run_id(&self) -> String {
@@ -120,7 +129,10 @@ impl StatusHandle {
     pub fn finish(&self, result: Result<(), String>) {
         if let Some(stop) = self.stop.lock().take() {
             if stop.send(()).is_err() {
-                peregrine_core::note_advisory_err("status heartbeat stop", &"heartbeat already exited");
+                peregrine_core::note_advisory_err(
+                    "status heartbeat stop",
+                    &"heartbeat already exited",
+                );
             }
         }
         let join = self.join.lock().take();
@@ -129,7 +141,10 @@ impl StatusHandle {
                 peregrine_core::note_advisory_err("status heartbeat", &"heartbeat thread panicked");
             }
         }
-        let resources = self.envelope.get().map_or_else(process_resources_json, |env| env.resources_json());
+        let resources = self
+            .envelope
+            .get()
+            .map_or_else(process_resources_json, |env| env.resources_json());
         let mut f = self.file.lock();
         f.set_extra("resources", resources);
         let written = match result {
@@ -137,7 +152,10 @@ impl StatusHandle {
             Err(message) => f.fail(&message),
         };
         if let Err(e) = written {
-            eprintln!("peregrine-serve: could not record the final status in {}: {e}", f.path().display());
+            eprintln!(
+                "peregrine-serve: could not record the final status in {}: {e}",
+                f.path().display()
+            );
         }
     }
 }
@@ -171,8 +189,14 @@ mod tests {
         let live = describe(&path)?;
         assert_eq!(live["derived_state"], json!("ready"));
         assert_eq!(live["current"], json!(true));
-        assert_eq!(live["record"]["resources"]["admission"]["max_concurrent"], json!(2), "heartbeat carries admission");
-        assert!(live["record"]["resources"]["peak_rss_bytes"].as_u64().is_some_and(|b| b > 0));
+        assert_eq!(
+            live["record"]["resources"]["admission"]["max_concurrent"],
+            json!(2),
+            "heartbeat carries admission"
+        );
+        assert!(live["record"]["resources"]["peak_rss_bytes"]
+            .as_u64()
+            .is_some_and(|b| b > 0));
         // A second server may not claim a live run's file.
         assert!(StatusHandle::start(&path, Duration::from_millis(20)).is_err());
         h.finish(Err("engine thread panicked".into()));
@@ -190,7 +214,8 @@ mod tests {
 
     #[test]
     fn a_predecessor_that_died_mid_run_is_reported_on_the_next_start() -> Result<(), Error> {
-        let dir = std::env::temp_dir().join(format!("peregrine_status_prev_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_status_prev_{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("serve.status.json");
         // What a SIGKILLed / OOM-killed server leaves behind: "ready", a pid
@@ -205,8 +230,14 @@ mod tests {
         let h = StatusHandle::start(&path, Duration::from_millis(50))?;
         let rec = describe(&path)?;
         assert_eq!(rec["record"]["previous_run"]["run_id"], json!("999999-1"));
-        assert_eq!(rec["record"]["previous_run"]["derived_state"], json!("interrupted"));
-        assert_eq!(rec["record"]["previous_run"]["peak_rss_bytes"], json!(123456));
+        assert_eq!(
+            rec["record"]["previous_run"]["derived_state"],
+            json!("interrupted")
+        );
+        assert_eq!(
+            rec["record"]["previous_run"]["peak_rss_bytes"],
+            json!(123456)
+        );
         h.finish(Ok(()));
         std::fs::remove_dir_all(&dir)?;
         Ok(())

@@ -189,7 +189,12 @@ pub struct AffinityHints {
 fn hyper_sched_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| matches!(std::env::var("COLI_HYPER_SCHED").as_deref(), Ok("1") | Ok("true")))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_HYPER_SCHED").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
 }
 
 /// Apply the affinity ordering to a layer's streamed plans: hyperedge grouping
@@ -201,7 +206,8 @@ fn apply_affinity_order(plans: &mut Vec<EPlan>, layer: usize, aff: &AffinityHint
         if let Some(gmap) = aff.groups.get(layer) {
             if !gmap.is_empty() {
                 // decorate–stable-sort–undecorate; group rank = first appearance.
-                let mut rank: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+                let mut rank: std::collections::HashMap<u32, usize> =
+                    std::collections::HashMap::new();
                 let mut next = 0usize;
                 let keys: Vec<usize> = plans
                     .iter()
@@ -214,8 +220,11 @@ fn apply_affinity_order(plans: &mut Vec<EPlan>, layer: usize, aff: &AffinityHint
                         None => usize::MAX,
                     })
                     .collect();
-                let mut zipped: Vec<(usize, usize, EPlan)> =
-                    plans.drain(..).enumerate().map(|(i, p)| (keys[i], i, p)).collect();
+                let mut zipped: Vec<(usize, usize, EPlan)> = plans
+                    .drain(..)
+                    .enumerate()
+                    .map(|(i, p)| (keys[i], i, p))
+                    .collect();
                 zipped.sort_by_key(|&(k, i, _)| (k, i));
                 plans.extend(zipped.into_iter().map(|(_, _, p)| p));
             }
@@ -240,7 +249,9 @@ fn apply_affinity_order(plans: &mut Vec<EPlan>, layer: usize, aff: &AffinityHint
 /// Default CPU-lane width: the machine's parallelism, capped so a huge core
 /// count doesn't oversubscribe memory bandwidth on the quantized kernels.
 pub fn default_workers() -> usize {
-    std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(4)
+    std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4)
 }
 
 /// One on-disk quantized tensor region + the shape/format to rebuild it.
@@ -303,7 +314,8 @@ fn merge_run(plans: &[TPlan; 3], weights: bool) -> Option<Extent> {
             (t.s_fd, t.s_fd_direct, t.s_off, t.s_len)
         }
     };
-    let mut r: [(RawFd, Option<RawFd>, u64, usize); 3] = [part(&plans[0]), part(&plans[1]), part(&plans[2])];
+    let mut r: [(RawFd, Option<RawFd>, u64, usize); 3] =
+        [part(&plans[0]), part(&plans[1]), part(&plans[2])];
     r.sort_by_key(|&(fd, _, off, _)| (fd, off));
     let (fd, fd_direct, off, _) = r[0];
     let mut end = off;
@@ -316,7 +328,12 @@ fn merge_run(plans: &[TPlan; 3], weights: bool) -> Option<Extent> {
         }
         end = o.checked_add(l as u64)?;
     }
-    Some(Extent { fd, fd_direct, off, len: usize::try_from(end.checked_sub(off)?).ok()? })
+    Some(Extent {
+        fd,
+        fd_direct,
+        off,
+        len: usize::try_from(end.checked_sub(off)?).ok()?,
+    })
 }
 
 /// Whether to coalesce an expert's adjacent regions into one read per run.
@@ -379,8 +396,11 @@ impl ExpertIndex {
                     (Ok(g), Ok(u), Ok(d)) => [g, u, d],
                     _ => continue,
                 };
-                entries[layer * n_experts + e] =
-                    Some(ExpertEntry { w_run: merge_run(&plans, true), s_run: merge_run(&plans, false), plans });
+                entries[layer * n_experts + e] = Some(ExpertEntry {
+                    w_run: merge_run(&plans, true),
+                    s_run: merge_run(&plans, false),
+                    plans,
+                });
             }
         }
         ExpertIndex { n_experts, entries }
@@ -391,7 +411,9 @@ impl ExpertIndex {
         if expert >= self.n_experts {
             return None;
         }
-        self.entries.get(layer.checked_mul(self.n_experts)?.checked_add(expert)?)?.as_ref()
+        self.entries
+            .get(layer.checked_mul(self.n_experts)?.checked_add(expert)?)?
+            .as_ref()
     }
 
     /// How many experts resolved — the denominator for the index-agreement test.
@@ -402,7 +424,11 @@ impl ExpertIndex {
     /// How many resolved experts can be read as two extents instead of six
     /// regions. Reported by the census so the layout claim is checkable.
     pub fn mergeable(&self) -> usize {
-        self.entries.iter().flatten().filter(|e| e.w_run.is_some() && e.s_run.is_some()).count()
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|e| e.w_run.is_some() && e.s_run.is_some())
+            .count()
     }
 
     /// Bytes one token's routing touches: `topk` experts in every sparse layer,
@@ -424,12 +450,21 @@ impl ExpertIndex {
         for layer in (cfg.first_dense.max(0) as usize)..=(cfg.n_layers.max(0) as usize) {
             // One resolved expert stands in for its layer: within a layer every
             // expert has the same shape and format.
-            let Some(base) = layer.checked_mul(n_experts) else { continue };
-            let Some(e) = self.entries.get(base..base.saturating_add(n_experts)).and_then(|r| r.iter().flatten().next())
+            let Some(base) = layer.checked_mul(n_experts) else {
+                continue;
+            };
+            let Some(e) = self
+                .entries
+                .get(base..base.saturating_add(n_experts))
+                .and_then(|r| r.iter().flatten().next())
             else {
                 continue;
             };
-            let per_expert: u64 = e.plans.iter().map(|t| t.w_len as u64 + t.s_len as u64).sum();
+            let per_expert: u64 = e
+                .plans
+                .iter()
+                .map(|t| t.w_len as u64 + t.s_len as u64)
+                .sum();
             total = total.saturating_add(per_expert.saturating_mul(topk));
         }
         total
@@ -457,7 +492,11 @@ fn entry_for(
         tplan(st, &p("up_proj.weight"), mi, hidden)?,
         tplan(st, &p("down_proj.weight"), hidden, mi)?,
     ];
-    Ok(ExpertEntry { w_run: merge_run(&plans, true), s_run: merge_run(&plans, false), plans })
+    Ok(ExpertEntry {
+        w_run: merge_run(&plans, true),
+        s_run: merge_run(&plans, false),
+        plans,
+    })
 }
 
 /// The `(fd, offset, len)` regions to read for one expert, and how many there are.
@@ -484,6 +523,22 @@ fn expert_regions(e: &ExpertEntry, direct: bool) -> Vec<(RawFd, u64, usize)> {
     out
 }
 
+/// Total bytes [`expert_regions`] would read for one expert — the same merge
+/// branch without building the region vec. Used by the SSD-aware scheduler to
+/// price a plan; sizes are identical on the direct and buffered paths by
+/// construction (`w_len`/`s_len` do not depend on which fd serves them).
+fn expert_bytes(e: &ExpertEntry) -> u64 {
+    if expert_merge_enabled() {
+        if let (Some(w), Some(s)) = (e.w_run, e.s_run) {
+            return w.len as u64 + s.len as u64;
+        }
+    }
+    e.plans
+        .iter()
+        .map(|t| t.w_len as u64 + t.s_len as u64)
+        .sum()
+}
+
 /// Rebuild an [`peregrine_io::ExpertSlab`] from whatever [`expert_regions`] asked
 /// for: either the six unmerged regions in order, or two coalesced extents that
 /// get carved into six refcounted windows.
@@ -499,20 +554,35 @@ fn pack_slab_from(e: &ExpertEntry, mut got: Vec<Bytes>) -> Result<peregrine_io::
         return pack_slab(got);
     }
     let (Some(w), Some(s)) = (e.w_run, e.s_run) else {
-        return Err(Error::Format(format!("expert read returned {} regions with no merged extents", got.len())));
+        return Err(Error::Format(format!(
+            "expert read returned {} regions with no merged extents",
+            got.len()
+        )));
     };
     if got.len() != 2 {
-        return Err(Error::Format(format!("expert read returned wrong region count: {} (want 2 or 6)", got.len())));
+        return Err(Error::Format(format!(
+            "expert read returned wrong region count: {} (want 2 or 6)",
+            got.len()
+        )));
     }
-    let w_arc = got.pop().ok_or_else(|| Error::Format("merged weight extent missing".into()))?.into_arc();
-    let s_arc = got.pop().ok_or_else(|| Error::Format("merged scale extent missing".into()))?.into_arc();
+    let w_arc = got
+        .pop()
+        .ok_or_else(|| Error::Format("merged weight extent missing".into()))?
+        .into_arc();
+    let s_arc = got
+        .pop()
+        .ok_or_else(|| Error::Format("merged scale extent missing".into()))?
+        .into_arc();
     let carve = |arc: &std::sync::Arc<[u8]>, base: u64, off: u64, len: usize, what: &str| {
         let head = off
             .checked_sub(base)
             .and_then(|h| usize::try_from(h).ok())
             .ok_or_else(|| Error::Format(format!("{what} region lies before its extent")))?;
-        Bytes::view(arc, head, len)
-            .ok_or_else(|| Error::Format(format!("{what} region [{head}, {head}+{len}) escapes its extent")))
+        Bytes::view(arc, head, len).ok_or_else(|| {
+            Error::Format(format!(
+                "{what} region [{head}, {head}+{len}) escapes its extent"
+            ))
+        })
     };
     let mut regions: Vec<Bytes> = Vec::with_capacity(6);
     for t in e.plans.iter() {
@@ -562,7 +632,12 @@ struct GPlan {
 /// anchor in the suite holds with the knob unset.
 fn fused_reduce_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| matches!(std::env::var("COLI_CUDA_FUSED_REDUCE").ok().as_deref(), Some("1") | Some("true")))
+    *V.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_CUDA_FUSED_REDUCE").ok().as_deref(),
+            Some("1") | Some("true")
+        )
+    })
 }
 
 /// What a lane hands the collector.
@@ -607,12 +682,29 @@ fn tplan(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<TPlan, Erro
              load this container resident instead"
         )));
     }
-    let (w_fd, w_off, w_len) = st.region(name).ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
+    let (w_fd, w_off, w_len) = st
+        .region(name)
+        .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
     let sname = format!("{name}.qs");
-    let (s_fd, s_off, s_len) = st.region(&sname).ok_or_else(|| Error::Format(format!("missing tensor {sname}")))?;
+    let (s_fd, s_off, s_len) = st
+        .region(&sname)
+        .ok_or_else(|| Error::Format(format!("missing tensor {sname}")))?;
     let w_fd_direct = st.region_direct(name).map(|(fd, _, _)| fd);
     let s_fd_direct = st.region_direct(&sname).map(|(fd, _, _)| fd);
-    Ok(TPlan { w_fd, w_off, w_len, s_fd, s_off, s_len, w_fd_direct, s_fd_direct, fmt, o, i, gs: info.gs as usize })
+    Ok(TPlan {
+        w_fd,
+        w_off,
+        w_len,
+        s_fd,
+        s_off,
+        s_len,
+        w_fd_direct,
+        s_fd_direct,
+        fmt,
+        o,
+        i,
+        gs: info.gs as usize,
+    })
 }
 
 /// The reactor a ring-backed engine requires.
@@ -622,7 +714,9 @@ fn tplan(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<TPlan, Erro
 /// unwrap: the engine is env-resolved and a mismatch should name itself.
 fn need_ring(r: Option<&mut Reactor>) -> Result<&mut Reactor, Error> {
     r.ok_or_else(|| {
-        Error::Format("a ring-backed io engine was selected but no io_uring ring was constructed".into())
+        Error::Format(
+            "a ring-backed io engine was selected but no io_uring ring was constructed".into(),
+        )
     })
 }
 
@@ -632,17 +726,31 @@ fn need_ring(r: Option<&mut Reactor>) -> Result<&mut Reactor, Error> {
 /// to work on both. With a ring it reuses `read_exact`; without one it re-issues
 /// plain `pread` until the tail is filled, which is what makes the pread engine
 /// usable on a host that has no io_uring to fall back to.
-fn complete_short_read(r: Option<&mut Reactor>, fd: RawFd, off: u64, buf: &mut [u8]) -> Result<(), Error> {
+fn complete_short_read(
+    r: Option<&mut Reactor>,
+    fd: RawFd,
+    off: u64,
+    buf: &mut [u8],
+) -> Result<(), Error> {
     if let Some(r) = r {
-        return r.read_exact(fd, off, buf).ctx(|| "io_uring short-read completion".to_string());
+        return r
+            .read_exact(fd, off, buf)
+            .ctx(|| "io_uring short-read completion".to_string());
     }
     let total = buf.len();
     let mut done = 0usize;
     while done < total {
-        let mut req = [ReadReq { fd, offset: off + done as u64, buf: &mut buf[done..], tag: 0 }];
+        let mut req = [ReadReq {
+            fd,
+            offset: off + done as u64,
+            buf: &mut buf[done..],
+            tag: 0,
+        }];
         let res = peregrine_io::pread_many(&mut req);
         let Some(&n) = res.first() else {
-            return Err(Error::Format("pread short-read completion returned no result".into()));
+            return Err(Error::Format(
+                "pread short-read completion returned no result".into(),
+            ));
         };
         if n < 0 {
             return Err(Error::Io(std::io::Error::from_raw_os_error((-n) as i32)));
@@ -670,8 +778,12 @@ fn complete_short_read(r: Option<&mut Reactor>, fd: RawFd, off: u64, buf: &mut [
 ///   any short read is completed per region.
 /// - **pread** — `COLI_IO_ENGINE=pread`: N OS threads of blocking `pread`,
 ///   bypassing io_uring entirely. See [`io_engine`] for why this exists.
-fn read_regions(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, usize)], direct: bool) -> Result<Vec<Bytes>, Error> {
-    if direct && io_engine() != IoEngine::Pread {
+fn read_regions(
+    mut r: Option<&mut Reactor>,
+    regions: &[(RawFd, u64, usize)],
+    direct: bool,
+) -> Result<Vec<Bytes>, Error> {
+    if direct && engine_supports_direct() {
         return need_ring(r.as_deref_mut())?
             .read_direct_aligned(regions)
             .ctx(|| "io_uring O_DIRECT zero-copy expert read".to_string());
@@ -696,9 +808,18 @@ fn read_regions(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, usize)], di
             let mut sub = 0usize;
             let mut rest: &mut [u8] = buf.as_mut_slice();
             loop {
-                let take = if split > 0 && rest.len() > split { split } else { rest.len() };
+                let take = if split > 0 && rest.len() > split {
+                    split
+                } else {
+                    rest.len()
+                };
                 let (head, tail) = rest.split_at_mut(take);
-                reqs.push(ReadReq { fd, offset: off + sub as u64, buf: head, tag: 0 });
+                reqs.push(ReadReq {
+                    fd,
+                    offset: off + sub as u64,
+                    buf: head,
+                    tag: 0,
+                });
                 meta.push((i, sub, take));
                 sub += take;
                 rest = tail;
@@ -713,6 +834,7 @@ fn read_regions(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, usize)], di
         // positioned read may return short on either path.
         let res = match io_engine() {
             IoEngine::Pread => peregrine_io::pread_many_threaded(&mut reqs, pread_threads()),
+            IoEngine::Mmap => peregrine_io::mmap_many(&mut reqs),
             IoEngine::RegBuf => {
                 // Registered buffers must exist before the first read. Sizing
                 // them needs the largest region in the batch, which is only
@@ -722,7 +844,9 @@ fn read_regions(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, usize)], di
                 let want = reqs.iter().map(|q| q.buf.len()).max().unwrap_or(0);
                 let r = need_ring(r.as_deref_mut())?;
                 match ensure_fixed_buffers(r, want) {
-                    Ok(()) => r.read_fixed_many(&mut reqs).ctx(|| "io_uring fixed-buffer expert read".to_string())?,
+                    Ok(()) => r
+                        .read_fixed_many(&mut reqs)
+                        .ctx(|| "io_uring fixed-buffer expert read".to_string())?,
                     Err(e) => {
                         // ENOMEM here almost always means RLIMIT_MEMLOCK, not
                         // RAM: registered buffers are pinned pages, and a pool
@@ -732,7 +856,8 @@ fn read_regions(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, usize)], di
                             "register fixed buffers (raise RLIMIT_MEMLOCK / ulimit -l?); using plain submit",
                             &e,
                         );
-                        r.read_many(&mut reqs).ctx(|| "io_uring batched expert read".to_string())?
+                        r.read_many(&mut reqs)
+                            .ctx(|| "io_uring batched expert read".to_string())?
                     }
                 }
             }
@@ -767,6 +892,7 @@ enum IoEngine {
     Uring,
     /// N threads of blocking `pread`.
     Pread,
+    Mmap,
     /// io_uring through pre-registered fixed buffers (`IORING_OP_READ_FIXED`).
     RegBuf,
 }
@@ -843,7 +969,7 @@ fn uring_available() -> bool {
 /// `load_streaming` asks before constructing any, so the `pread` engine costs no
 /// ring — and, more importantly, cannot fail to load on a host that has none.
 pub(crate) fn engine_needs_rings() -> bool {
-    !matches!(io_engine(), IoEngine::Pread)
+    matches!(io_engine(), IoEngine::Uring | IoEngine::RegBuf)
 }
 
 /// Can the resolved engine issue O_DIRECT reads?
@@ -855,13 +981,29 @@ pub(crate) fn engine_needs_rings() -> bool {
 /// its own predicate rather than folded into [`engine_needs_rings`] because the
 /// two happen to agree today for different reasons.
 pub(crate) fn engine_supports_direct() -> bool {
-    !matches!(io_engine(), IoEngine::Pread)
+    matches!(io_engine(), IoEngine::Uring | IoEngine::RegBuf)
+}
+
+pub(crate) fn engine_name() -> &'static str {
+    match io_engine() {
+        IoEngine::Uring => "uring",
+        IoEngine::Pread => "pread",
+        IoEngine::Mmap => "mmap",
+        IoEngine::RegBuf => "regbuf",
+    }
 }
 
 fn io_engine() -> IoEngine {
     static V: std::sync::OnceLock<IoEngine> = std::sync::OnceLock::new();
     *V.get_or_init(|| match std::env::var("COLI_IO_ENGINE").as_deref() {
         Ok("pread") => IoEngine::Pread,
+        Ok("mmap") => {
+            if cfg!(target_os = "linux") {
+                IoEngine::Mmap
+            } else {
+                IoEngine::Pread
+            }
+        }
         Ok("regbuf") => IoEngine::RegBuf,
         // Historical spelling: `COLI_REGBUF=1` was documented and benchmarked
         // for a year while being read by no code at all. Honour it here so the
@@ -869,7 +1011,13 @@ fn io_engine() -> IoEngine {
         // changing what a published benchmark arm did. It stays *ahead* of the
         // explicit `uring` arm below because that is the precedence it already
         // had, and reordering it would change a published arm just as silently.
-        _ if matches!(std::env::var("COLI_REGBUF").as_deref(), Ok("1") | Ok("true")) => IoEngine::RegBuf,
+        _ if matches!(
+            std::env::var("COLI_REGBUF").as_deref(),
+            Ok("1") | Ok("true")
+        ) =>
+        {
+            IoEngine::RegBuf
+        }
         // An *explicit* `uring` stays strict — no probe, and a missing ring stays
         // fatal. A benchmark arm that asked for io_uring must fail loudly rather
         // than quietly become a pread arm and report its number under the wrong
@@ -920,11 +1068,12 @@ fn io_split_bytes() -> usize {
 /// weight+scale). Errors (rather than panics) if the reader returned the wrong
 /// count — keeps the no-unwrap gate satisfied.
 fn pack_slab(six: Vec<Bytes>) -> Result<peregrine_io::ExpertSlab, Error> {
-    let [gw, gs, uw, us, dw, ds]: [Bytes; 6] = six
-        .try_into()
-        .map_err(|wrong: Vec<Bytes>| {
-            Error::Format(format!("expert read returned wrong region count: {} (want 6)", wrong.len()))
-        })?;
+    let [gw, gs, uw, us, dw, ds]: [Bytes; 6] = six.try_into().map_err(|wrong: Vec<Bytes>| {
+        Error::Format(format!(
+            "expert read returned wrong region count: {} (want 6)",
+            wrong.len()
+        ))
+    })?;
     Ok([(gw, gs), (uw, us), (dw, ds)])
 }
 
@@ -932,7 +1081,11 @@ fn pack_slab(six: Vec<Bytes>) -> Result<peregrine_io::ExpertSlab, Error> {
 /// a **single batched submit**. Zero-copy on the O_DIRECT lane (see [`read_regions`]);
 /// byte-identical to six `read_exact`s either way, so the streamed output stays
 /// bit-identical to the resident path.
-fn read_expert(r: Option<&mut Reactor>, e: &ExpertEntry, direct: bool) -> Result<peregrine_io::ExpertSlab, Error> {
+fn read_expert(
+    r: Option<&mut Reactor>,
+    e: &ExpertEntry,
+    direct: bool,
+) -> Result<peregrine_io::ExpertSlab, Error> {
     let regions = expert_regions(e, direct);
     pack_slab_from(e, read_regions(r, &regions, direct)?)
 }
@@ -971,7 +1124,10 @@ fn device_claim_groups(
 ) -> Vec<Vec<usize>> {
     let mut by_dev: std::collections::BTreeMap<u8, Vec<usize>> = std::collections::BTreeMap::new();
     for (idx, fd) in fds.enumerate() {
-        by_dev.entry(table.get(&fd).copied().unwrap_or(u8::MAX)).or_default().push(idx);
+        by_dev
+            .entry(table.get(&fd).copied().unwrap_or(u8::MAX))
+            .or_default()
+            .push(idx);
     }
     by_dev.into_values().collect()
 }
@@ -988,15 +1144,18 @@ fn ring_homes(group_sizes: &[usize], n_rings: usize) -> Vec<usize> {
     }
     // Ideal share per group, floored; then hand leftover rings to the largest
     // remainders, seeding empty-handed non-empty groups first.
-    let mut share: Vec<usize> =
-        group_sizes.iter().map(|&s| n_rings * s / total).collect();
+    let mut share: Vec<usize> = group_sizes.iter().map(|&s| n_rings * s / total).collect();
     let mut assigned: usize = share.iter().sum();
     let mut order: Vec<usize> = (0..group_sizes.len()).collect();
     order.sort_by_key(|&g| {
         // Zero-share non-empty groups first, then by remainder, descending.
         let starved = share[g] == 0 && group_sizes[g] > 0;
         let rem = n_rings * group_sizes[g] % total;
-        (std::cmp::Reverse(starved as usize), std::cmp::Reverse(rem), g)
+        (
+            std::cmp::Reverse(starved as usize),
+            std::cmp::Reverse(rem),
+            g,
+        )
     });
     for &g in order.iter().cycle() {
         if assigned >= n_rings {
@@ -1041,7 +1200,11 @@ fn fadvise_drop_enabled() -> bool {
 /// completed per region, so the returned bytes are identical to [`read_expert`] —
 /// the streamed output stays bit-identical to the resident path. Slabs are returned
 /// in `plans` order.
-fn read_experts_batched(mut r: Option<&mut Reactor>, plans: &[&EPlan], direct: bool) -> Result<Vec<peregrine_io::ExpertSlab>, Error> {
+fn read_experts_batched(
+    mut r: Option<&mut Reactor>,
+    plans: &[&EPlan],
+    direct: bool,
+) -> Result<Vec<peregrine_io::ExpertSlab>, Error> {
     let n = plans.len();
     if n == 0 {
         return Ok(Vec::new());
@@ -1127,7 +1290,12 @@ fn read_experts_batched(mut r: Option<&mut Reactor>, plans: &[&EPlan], direct: b
 fn io_recovery_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("COLI_IO_RECOVERY").as_deref(), Ok("0") | Ok("false")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_IO_RECOVERY").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 /// Cache-admission heat threshold: a just-streamed expert is admitted into the
@@ -1140,7 +1308,10 @@ fn cache_admit_min_heat() -> u32 {
     use std::sync::OnceLock;
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("COLI_CACHE_ADMIT_MIN_HEAT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        std::env::var("COLI_CACHE_ADMIT_MIN_HEAT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
     })
 }
 
@@ -1148,7 +1319,10 @@ fn cache_admit_min_heat() -> u32 {
 /// `Reactor::read_exact_retry` (transient EIO/EAGAIN/EINTR retried with linear
 /// backoff). Slower than the batched submit, but preserves the byte-identical
 /// contract when the batched path suffers a transient failure.
-fn read_regions_with_retry(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, usize)]) -> Result<Vec<Bytes>, Error> {
+fn read_regions_with_retry(
+    mut r: Option<&mut Reactor>,
+    regions: &[(RawFd, u64, usize)],
+) -> Result<Vec<Bytes>, Error> {
     let mut out: Vec<Bytes> = Vec::with_capacity(regions.len());
     for &(fd, off, len) in regions {
         let mut buf = vec![0u8; len];
@@ -1175,7 +1349,12 @@ fn read_regions_with_retry(mut r: Option<&mut Reactor>, regions: &[(RawFd, u64, 
 fn completion_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !matches!(std::env::var("COLI_IO_COMPLETION").as_deref(), Ok("0") | Ok("false")))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("COLI_IO_COMPLETION").as_deref(),
+            Ok("0") | Ok("false")
+        )
+    })
 }
 
 /// Stream a claim of experts through the owned-completion lane: submit every
@@ -1217,35 +1396,44 @@ fn stream_experts_completion(
         remaining.push(regs.len());
         parts.push((0..regs.len()).map(|_| None).collect());
         for (j, &(fd, off, len)) in regs.iter().enumerate() {
-            reqs.push(OwnedReadReq { fd, offset: off, len, tag: ((k as u64) << 32) | j as u64 });
+            reqs.push(OwnedReadReq {
+                fd,
+                offset: off,
+                len,
+                tag: ((k as u64) << 32) | j as u64,
+            });
         }
         all_regions.extend_from_slice(&regs);
     }
     let mut forwarded = vec![false; n];
     let outcome: Result<bool, Error> = (|| {
-        r.submit_owned(reqs, direct).ctx(|| "owned-completion expert submit".to_string())?;
+        r.submit_owned(reqs, direct)
+            .ctx(|| "owned-completion expert submit".to_string())?;
         let mut done_buf: Vec<RegionDone> = Vec::new();
         while r.pending_owned() > 0 {
-            r.reap_some(&mut done_buf).ctx(|| "owned-completion expert reap".to_string())?;
+            r.reap_some(&mut done_buf)
+                .ctx(|| "owned-completion expert reap".to_string())?;
             for d in done_buf.drain(..) {
                 let k = (d.tag >> 32) as usize;
                 let j = (d.tag & 0xffff_ffff) as usize;
-                let slot = parts
-                    .get_mut(k)
-                    .and_then(|p| p.get_mut(j))
-                    .ok_or_else(|| Error::Format(format!("owned completion for unknown region {k}/{j}")))?;
+                let slot = parts.get_mut(k).and_then(|p| p.get_mut(j)).ok_or_else(|| {
+                    Error::Format(format!("owned completion for unknown region {k}/{j}"))
+                })?;
                 if slot.is_some() {
-                    return Err(Error::Format(format!("duplicate owned completion for region {k}/{j}")));
+                    return Err(Error::Format(format!(
+                        "duplicate owned completion for region {k}/{j}"
+                    )));
                 }
                 *slot = Some(d.bytes);
-                let rem = remaining
-                    .get_mut(k)
-                    .ok_or_else(|| Error::Format(format!("owned completion for unknown expert {k}")))?;
+                let rem = remaining.get_mut(k).ok_or_else(|| {
+                    Error::Format(format!("owned completion for unknown expert {k}"))
+                })?;
                 *rem -= 1; // safe: the duplicate guard above means each region decrements once
                 if *rem == 0 {
                     let got: Option<Vec<Bytes>> = parts[k].iter_mut().map(|o| o.take()).collect();
-                    let got =
-                        got.ok_or_else(|| Error::Format(format!("expert {k} completed with a region missing")))?;
+                    let got = got.ok_or_else(|| {
+                        Error::Format(format!("expert {k} completed with a region missing"))
+                    })?;
                     let slab = pack_slab_from(&plans[k].entry, got)?;
                     forwarded[k] = true;
                     if !forward(k, slab) {
@@ -1310,9 +1498,16 @@ fn restream_expert_blocking(e: &ExpertEntry) -> Result<peregrine_io::ExpertSlab,
         let mut done = 0usize;
         while done < len {
             let n = {
-                let mut req =
-                    [ReadReq { fd, offset: off + done as u64, buf: &mut buf[done..], tag: 0 }];
-                peregrine_io::pread_many(&mut req).first().copied().unwrap_or(-5)
+                let mut req = [ReadReq {
+                    fd,
+                    offset: off + done as u64,
+                    buf: &mut buf[done..],
+                    tag: 0,
+                }];
+                peregrine_io::pread_many(&mut req)
+                    .first()
+                    .copied()
+                    .unwrap_or(-5)
             };
             if n < 0 {
                 return Err(Error::Io(std::io::Error::from_raw_os_error((-n) as i32)));
@@ -1332,7 +1527,12 @@ fn rebuild(t: &TPlan, wb: Bytes, sb: Bytes) -> QtWeight {
     // scale bytes → f32 (a copy inherent to the reinterpret; scales are tiny). The
     // weight bytes `wb` move into the QtWeight with no copy — zero-copy end to end
     // when `wb` is an O_DIRECT aligned region.
-    let scale: Vec<f32> = sb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let scale: Vec<f32> = sb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect();
     match t.fmt {
         QuantFmt::Int4Grouped => QtWeight::new_grouped(t.o, t.i, wb, scale, t.gs),
         f => QtWeight::new(f, t.o, t.i, wb, scale),
@@ -1433,18 +1633,43 @@ pub fn moe_forward_dispatch(
     s_n: usize,
 ) -> Result<Vec<f32>, Error> {
     if ctx.demand_experts {
-        return moe_forward_on_demand(ctx, MoeCall { layer, x, router_w, router_bias, shared, s_n });
+        return moe_forward_on_demand(
+            ctx,
+            MoeCall {
+                layer,
+                x,
+                router_w,
+                router_bias,
+                shared,
+                s_n,
+            },
+        );
     }
     match MOE_ENGINE.get() {
-        Some(engine) => {
-            engine.moe_forward(ctx, MoeCall { layer, x, router_w, router_bias, shared, s_n })
-        }
+        Some(engine) => engine.moe_forward(
+            ctx,
+            MoeCall {
+                layer,
+                x,
+                router_w,
+                router_bias,
+                shared,
+                s_n,
+            },
+        ),
         None => moe_forward_concurrent(ctx, layer, x, router_w, router_bias, shared, s_n),
     }
 }
 
 fn moe_forward_on_demand(ctx: &ForwardCtx, call: MoeCall) -> Result<Vec<f32>, Error> {
-    let MoeCall { layer, x, router_w, router_bias, shared, s_n } = call;
+    let MoeCall {
+        layer,
+        x,
+        router_w,
+        router_bias,
+        shared,
+        s_n,
+    } = call;
     let cfg = ctx.cfg;
     let hidden = cfg.hidden as usize;
     let inter = cfg.moe_inter as usize;
@@ -1469,7 +1694,12 @@ fn moe_forward_on_demand(ctx: &ForwardCtx, call: MoeCall) -> Result<Vec<f32>, Er
     };
     let weights = TensorReader::new(ctx.st);
     let out = crate::mlp::moe_forward_demand(&r, x, shared, shape, e_n, |expert| {
-        Mlp::load(&weights, &format!("{prefix}mlp.experts.{expert}."), hidden, inter)
+        Mlp::load(
+            &weights,
+            &format!("{prefix}mlp.experts.{expert}."),
+            hidden,
+            inter,
+        )
     })?;
     record_routing(ctx, layer, &r, batch_union(&r, s_n), s_n);
     Ok(out)
@@ -1489,9 +1719,9 @@ pub fn moe_forward_concurrent(
     let workers = ctx.workers;
     let cfg = ctx.cfg;
     let ecache = ctx.ecache; // Copy `Option<&Mutex<WarmCache>>`; captured only by the I/O lane
-    // Lock-free residency filter, fetched once per layer call (one brief lock),
-    // so each ring can answer "definitely absent → stream it" without queueing
-    // on the cache mutex behind every other ring's probe and insert.
+                             // Lock-free residency filter, fetched once per layer call (one brief lock),
+                             // so each ring can answer "definitely absent → stream it" without queueing
+                             // on the cache mutex behind every other ring's probe and insert.
     let cache_hint = ecache.map(|c| c.lock().hint());
     let cache_hint = &cache_hint;
     let use_direct = ctx.direct; // O_DIRECT streaming (page-cache-bypassing); Copy bool
@@ -1503,13 +1733,48 @@ pub fn moe_forward_concurrent(
     // or a container whose seccomp profile blocks `io_uring_setup`. It is still
     // fatal for the engines that genuinely need a ring.
     if reactors.is_empty() && engine_needs_rings() {
-        return Err(Error::Format("streaming mode without io_uring reactors".into()));
+        return Err(Error::Format(
+            "streaming mode without io_uring reactors".into(),
+        ));
     }
     let hidden = cfg.hidden as usize;
     // `moe_inter` is no longer read here: the expert map (or `plans_for`'s
     // fallback) owns the tensor shapes now.
     let (e_n, k) = (cfg.n_experts as usize, cfg.topk as usize);
-    let r = route(x, router_w, router_bias, RouterCfg { s_n, d_n: hidden, e_n, k, norm_topk: cfg.norm_topk, routed_scale: cfg.routed_scale, min_share: crate::router::route_min_share() });
+    let mut r = if cfg.arch == peregrine_core::Arch::Qwen4Exp {
+        crate::qwen4::route(x, router_w, cfg)?
+    } else {
+        route(
+            x,
+            router_w,
+            router_bias,
+            RouterCfg {
+                s_n,
+                d_n: hidden,
+                e_n,
+                k,
+                norm_topk: cfg.norm_topk,
+                routed_scale: cfg.routed_scale,
+                min_share: crate::router::route_min_share(),
+            },
+        )
+    };
+    if cfg.arch != peregrine_core::Arch::Qwen4Exp {
+        crate::router::apply_route_topp(
+            &mut r,
+            s_n,
+            crate::router::route_topp(),
+            cfg.norm_topk,
+            cfg.routed_scale,
+        );
+        crate::router::apply_expert_budget(
+            &mut r,
+            s_n,
+            crate::router::expert_budget(),
+            cfg.norm_topk,
+            cfg.routed_scale,
+        );
+    }
 
     // Partition the batch-union into GPU-resident (compute on device) and disk
     // (stream + CPU) experts, assigning each a global `pos` in batch-union order
@@ -1527,8 +1792,10 @@ pub fn moe_forward_concurrent(
     // sparse layer, on the critical path before any lane can be dispatched.
     // Emission order (batch-union) and per-expert row order (ascending `s`,
     // first matching `kk`) are unchanged, so the reduce stays bit-identical.
-    let mut rows_of: Vec<(Vec<usize>, Vec<f32>)> = uniq.iter().map(|_| (Vec::new(), Vec::new())).collect();
-    let mut slot_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::with_capacity(uniq.len());
+    let mut rows_of: Vec<(Vec<usize>, Vec<f32>)> =
+        uniq.iter().map(|_| (Vec::new(), Vec::new())).collect();
+    let mut slot_of: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::with_capacity(uniq.len());
     for (i, &e) in uniq.iter().enumerate() {
         // `batch_union` only yields ids the router selected, and the router
         // never emits a negative id — a conversion failure would mean corrupt
@@ -1538,7 +1805,9 @@ pub fn moe_forward_concurrent(
     }
     for s in 0..s_n {
         for kk in 0..(r.keff[s].max(0) as usize).min(r.k) {
-            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else { continue };
+            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else {
+                continue;
+            };
             let Some(&i) = slot_of.get(&e) else { continue };
             if rows_of[i].0.last() == Some(&s) {
                 continue; // one row per position per expert (the old `break`)
@@ -1562,7 +1831,10 @@ pub fn moe_forward_concurrent(
         // CPU lane serves it from the warm cache with no disk read.
         let route_to_gpu = match (ctx.balancer, ctx.heat_counts) {
             (Some(bal), Some(counts)) => {
-                let heat = counts.get(layer * n_experts_layer + e).copied().unwrap_or(0);
+                let heat = counts
+                    .get(layer * n_experts_layer + e)
+                    .copied()
+                    .unwrap_or(0);
                 // Exhaustive on purpose: a *mid-forward* upload path still does
                 // not exist, so `GpuSpill` resolves to the CPU lane this
                 // forward. What changed (2026-08-13): the verdict is no longer
@@ -1588,12 +1860,25 @@ pub fn moe_forward_concurrent(
             let nr = rows.len();
             let mut xg = vec![0f32; nr * hidden];
             for (ri, &s) in rows.iter().enumerate() {
-                xg[ri * hidden..ri * hidden + hidden].copy_from_slice(&x[s * hidden..s * hidden + hidden]);
+                xg[ri * hidden..ri * hidden + hidden]
+                    .copy_from_slice(&x[s * hidden..s * hidden + hidden]);
             }
-            gplans.push(GPlan { pos: this_pos, e, rows, rw, xg });
+            gplans.push(GPlan {
+                pos: this_pos,
+                e,
+                rows,
+                rw,
+                xg,
+            });
         } else {
             let entry = entry_for(ctx.expert_index, st, cfg, layer, e)?;
-            plans.push(EPlan { pos: this_pos, expert: e, rows, rw, entry });
+            plans.push(EPlan {
+                pos: this_pos,
+                expert: e,
+                rows,
+                rw,
+                entry,
+            });
         }
     }
     let n = pos;
@@ -1615,7 +1900,10 @@ pub fn moe_forward_concurrent(
     if ctx.expert_index.is_some() {
         plans.sort_by_key(|p| {
             let t = &p.entry.plans[0];
-            (p.entry.w_run.map_or(t.w_fd, |r| r.fd), p.entry.w_run.map_or(t.w_off, |r| r.off))
+            (
+                p.entry.w_run.map_or(t.w_fd, |r| r.fd),
+                p.entry.w_run.map_or(t.w_off, |r| r.off),
+            )
         });
     } else if let Some(sched) = ctx.layout_schedule {
         if let Some(row) = sched.get(layer) {
@@ -1668,11 +1956,32 @@ pub fn moe_forward_concurrent(
     // own lock-free cursor; rings claim from their home group first and steal
     // device-pure windows from the others when it runs dry, so no expert is
     // read twice and no ring idles while any device still has work.
+    //
+    // SSD-aware scheduling (`COLI_SSD_AWARE_SCHED`) then reorders *inside* each
+    // group shortest-job-first by predicted service time, so a claim window's
+    // small experts complete while its large ones are still on the wire and the
+    // CPU pool starts earlier. Group membership is untouched.
+    let ssd_aware = crate::ssdclock::enabled() && ctx.fd_devices.is_some();
+    let plan_bytes: Vec<u64> = if ssd_aware {
+        plans.iter().map(|p| expert_bytes(&p.entry)).collect()
+    } else {
+        Vec::new()
+    };
     let claim_groups: Vec<Vec<usize>> = match ctx.fd_devices {
-        Some(table) if reactors.len() > 1 => device_claim_groups(
-            plans.iter().map(|p| p.entry.w_run.map_or(p.entry.plans[0].w_fd, |r| r.fd)),
-            table,
-        ),
+        Some(table) if reactors.len() > 1 => {
+            let mut groups = device_claim_groups(
+                plans
+                    .iter()
+                    .map(|p| p.entry.w_run.map_or(p.entry.plans[0].w_fd, |r| r.fd)),
+                table,
+            );
+            if ssd_aware {
+                for g in &mut groups {
+                    crate::ssdclock::group_order_ssjf(g, &plan_bytes);
+                }
+            }
+            groups
+        }
         _ => vec![(0..plans.len()).collect()],
     };
     let group_cursors: Vec<AtomicUsize> =
@@ -1682,9 +1991,39 @@ pub fn moe_forward_concurrent(
     // Lanes, not rings: with `pread` there are no reactors, but the claim
     // geometry (home groups, steal order, batch sizes) must stay identical, so
     // the lane count falls back to what `io_rings()` would have built.
-    let n_rings = if reactors.is_empty() { crate::model::io_rings() } else { reactors.len() }.max(1);
+    let n_rings = if reactors.is_empty() {
+        crate::model::io_rings()
+    } else {
+        reactors.len()
+    }
+    .max(1);
     let group_sizes: Vec<usize> = claim_groups.iter().map(|g| g.len()).collect();
-    let homes = ring_homes(&group_sizes, n_rings);
+    // Ring homes: proportional to claim **count** historically, to predicted
+    // **seconds** under the SSD-aware scheduler — a slow device earns more
+    // rings per byte. Identical weights until the clock has measured a spread,
+    // so the knob is neutral on cold start and adapts as windows land.
+    let home_weights: Vec<usize> = if ssd_aware {
+        match ctx.fd_devices {
+            Some(table) => claim_groups
+                .iter()
+                .map(|g| {
+                    let dev = g
+                        .first()
+                        .and_then(|&i| plans.get(i))
+                        .map(|p| p.entry.w_run.map_or(p.entry.plans[0].w_fd, |r| r.fd))
+                        .and_then(|fd| table.get(&fd).copied())
+                        .unwrap_or(u8::MAX);
+                    let ms =
+                        crate::ssdclock::group_weight_ms(g, &plan_bytes, crate::ssdclock::bw(dev));
+                    usize::try_from(ms).unwrap_or(usize::MAX)
+                })
+                .collect(),
+            None => group_sizes.clone(),
+        }
+    } else {
+        group_sizes.clone()
+    };
+    let homes = ring_homes(&home_weights, n_rings);
     let rings_in: Vec<usize> = (0..claim_groups.len())
         .map(|g| homes.iter().filter(|&&h| h == g).count())
         .collect();
@@ -1700,6 +2039,9 @@ pub fn moe_forward_concurrent(
     let gplans_ref = &gplans;
     let x_ref = x;
     let completed_ref = &completed;
+    // Glm5Next: streamed experts clamp their SwiGLU pre-activations exactly
+    // like resident ones (`Mlp::limit`); 0.0 on every other architecture.
+    let swiglu_limit = ctx.cfg.swiglu_limit;
     // Per-lane wall-time accumulator (or `None` for the no-tracking path). Copied
     // into each scoped thread so the atomic bumps in the accumulator's four counters
     // are the only synchronization the timing incurs.
@@ -1709,6 +2051,21 @@ pub fn moe_forward_concurrent(
     // default) admits everything.
     let heat_ref = ctx.heat;
     let admit_min_heat = cache_admit_min_heat();
+    // SSD-clock feed: price one completed claim window against its device.
+    // The span is submit→complete as seen by the claiming ring thread, queue
+    // wait included — a relative-speed signal, not device service time (the
+    // module doc says why that is still the right quantity to learn on).
+    let observe_window = |chunk: &[&EPlan], elapsed: std::time::Duration| {
+        if !ssd_aware {
+            return;
+        }
+        let Some(table) = ctx.fd_devices else { return };
+        let Some(p0) = chunk.first() else { return };
+        let fd = p0.entry.w_run.map_or(p0.entry.plans[0].w_fd, |r| r.fd);
+        let Some(&dev) = table.get(&fd) else { return };
+        let bytes: u64 = chunk.iter().map(|p| expert_bytes(&p.entry)).sum();
+        crate::ssdclock::observe(dev, bytes, elapsed);
+    };
     // Completion lane vs wave, resolved once: pread/regbuf are wave-shaped
     // measurement arms whose request shape *is* what they measure, so only the
     // uring engine streams per-expert. `COLI_IO_COMPLETION=0` is the escape
@@ -1716,7 +2073,9 @@ pub fn moe_forward_concurrent(
     let completion = completion_enabled() && matches!(io_engine(), IoEngine::Uring);
     // Fixed at cache construction; read once here so workers can run the zstd
     // encode (`WarmCache::prepare_insert`) without touching the cache lock.
-    let cache_compress = ecache.map(|c| c.lock().compress_on_admit()).unwrap_or(false);
+    let cache_compress = ecache
+        .map(|c| c.lock().compress_on_admit())
+        .unwrap_or(false);
 
     // `(per-expert slots, the GPU lane's device-reduced partial)`. The partial is
     // `None` unless `COLI_CUDA_FUSED_REDUCE` is on and the layer had GPU experts.
@@ -1772,7 +2131,8 @@ pub fn moe_forward_concurrent(
                         if glen == 0 {
                             continue;
                         }
-                        let start = group_cursors_ref[gi].fetch_add(batches_ref[gi], Ordering::Relaxed);
+                        let start =
+                            group_cursors_ref[gi].fetch_add(batches_ref[gi], Ordering::Relaxed);
                         if start >= glen {
                             continue; // this group is dry
                         }
@@ -1793,20 +2153,18 @@ pub fn moe_forward_concurrent(
                         // entirely and go straight to disk. Races are byte-safe
                         // (see `ResidencyHint`); the wait on the lock we do
                         // take is metered as evidence for/against sharding.
-                        let hit = ecache.and_then(|c| {
-                            match cache_hint.as_ref() {
-                                Some(h) if !h.might_contain(key) => {
-                                    h.note_fast_miss();
-                                    None
+                        let hit = ecache.and_then(|c| match cache_hint.as_ref() {
+                            Some(h) if !h.might_contain(key) => {
+                                h.note_fast_miss();
+                                None
+                            }
+                            _ => {
+                                let t_lock = std::time::Instant::now();
+                                let mut g = c.lock();
+                                if let Some(t) = timings_ref {
+                                    t.add_cache_wait(t_lock.elapsed().as_micros() as u64);
                                 }
-                                _ => {
-                                    let t_lock = std::time::Instant::now();
-                                    let mut g = c.lock();
-                                    if let Some(t) = timings_ref {
-                                        t.add_cache_wait(t_lock.elapsed().as_micros() as u64);
-                                    }
-                                    g.get_hit(key)
-                                }
+                                g.get_hit(key)
                             }
                         });
                         match hit {
@@ -1856,22 +2214,28 @@ pub fn moe_forward_concurrent(
                             // only means the readahead lands in the page cache
                             // it shares. Same-group by construction, so the hint
                             // stays on this claim's device.
-                            let ahead_end =
-                                (end + batches_ref[gi]).min(claim_groups_ref[gi].len());
+                            let ahead_end = (end + batches_ref[gi]).min(claim_groups_ref[gi].len());
                             let mut ahead: Vec<(RawFd, u64, usize)> = Vec::new();
                             for &ai in &claim_groups_ref[gi][end..ahead_end] {
-                                ahead.extend_from_slice(&expert_regions(&plans_ref[ai].entry, false));
+                                ahead.extend_from_slice(&expert_regions(
+                                    &plans_ref[ai].entry,
+                                    false,
+                                ));
                             }
                             if !ahead.is_empty() {
                                 r.queue_willneed(&ahead);
                             }
                         }
-                        let streamed = stream_experts_completion(&mut r, &chunk_plans, use_direct, |k, slab| {
-                            job_tx.send(Job::Stream(miss[k], slab)).is_ok()
-                        });
+                        let streamed = stream_experts_completion(
+                            &mut r,
+                            &chunk_plans,
+                            use_direct,
+                            |k, slab| job_tx.send(Job::Stream(miss[k], slab)).is_ok(),
+                        );
                         if let Some(t) = timings_ref {
                             t.add_io(t_io.elapsed().as_micros() as u64);
                         }
+                        observe_window(&chunk_plans, t_io.elapsed());
                         match streamed {
                             Ok(true) => continue,
                             // A dropped receiver means the collector saw an
@@ -1879,7 +2243,10 @@ pub fn moe_forward_concurrent(
                             Ok(false) => return,
                             Err(e) => {
                                 if res_tx.send(Err(e)).is_err() {
-                                    peregrine_io::note_advisory_err("io lane error forward", &"collector already gone");
+                                    peregrine_io::note_advisory_err(
+                                        "io lane error forward",
+                                        &"collector already gone",
+                                    );
                                 }
                                 return;
                             }
@@ -1899,11 +2266,15 @@ pub fn moe_forward_concurrent(
                     if let Some(t) = timings_ref {
                         t.add_io(t_io.elapsed().as_micros() as u64);
                     }
+                    observe_window(&chunk_plans, t_io.elapsed());
                     let slabs: Vec<Bytes3> = match slabs {
                         Ok(s) => s,
                         Err(e) => {
                             if res_tx.send(Err(e)).is_err() {
-                                peregrine_io::note_advisory_err("io lane error forward", &"collector already gone");
+                                peregrine_io::note_advisory_err(
+                                    "io lane error forward",
+                                    &"collector already gone",
+                                );
                             }
                             return;
                         }
@@ -1923,20 +2294,31 @@ pub fn moe_forward_concurrent(
             if !gplans_ref.is_empty() {
                 let res_tx = res_tx.clone();
                 scope.spawn(move || {
-                    let jobs: Vec<(usize, Vec<f32>)> = gplans_ref.iter().map(|p| (p.e, p.xg.clone())).collect();
+                    let jobs: Vec<(usize, Vec<f32>)> =
+                        gplans_ref.iter().map(|p| (p.e, p.xg.clone())).collect();
                     let t_gpu = std::time::Instant::now();
                     // Fused: the device folds every GPU expert into one
                     // `[s_n, hidden]` partial, so `dst`/`weights` describe the
                     // gathered rows in the same flattened order `jobs` builds
                     // them — plan by plan, rows within a plan in plan order.
                     let fused = if fused_reduce {
-                        let dst: Vec<usize> = gplans_ref.iter().flat_map(|p| p.rows.iter().copied()).collect();
-                        let rw: Vec<f32> = gplans_ref.iter().flat_map(|p| p.rw.iter().copied()).collect();
+                        let dst: Vec<usize> = gplans_ref
+                            .iter()
+                            .flat_map(|p| p.rows.iter().copied())
+                            .collect();
+                        let rw: Vec<f32> = gplans_ref
+                            .iter()
+                            .flat_map(|p| p.rw.iter().copied())
+                            .collect();
                         Some(g.compute_reduced(layer, &jobs, hidden, &dst, &rw, s_n))
                     } else {
                         None
                     };
-                    let plain = if fused.is_none() { Some(g.compute(layer, &jobs, hidden)) } else { None };
+                    let plain = if fused.is_none() {
+                        Some(g.compute(layer, &jobs, hidden))
+                    } else {
+                        None
+                    };
                     if let Some(t) = timings_ref {
                         t.add_gpu(t_gpu.elapsed().as_micros() as u64);
                     }
@@ -1951,7 +2333,11 @@ pub fn moe_forward_concurrent(
                             let mut last = Ok(());
                             for (gp, h) in gplans_ref.iter().zip(hs) {
                                 completed_ref.fetch_add(1, Ordering::Relaxed);
-                                let out = EOut { rows: gp.rows.clone(), rw: gp.rw.clone(), h };
+                                let out = EOut {
+                                    rows: gp.rows.clone(),
+                                    rw: gp.rw.clone(),
+                                    h,
+                                };
                                 last = res_tx.send(Ok(LaneMsg::Slot(gp.pos, out)));
                                 if last.is_err() {
                                     break;
@@ -1963,7 +2349,10 @@ pub fn moe_forward_concurrent(
                         (None, None) => Ok(()), // unreachable: exactly one of the two ran
                     };
                     if sent.is_err() {
-                        peregrine_io::note_advisory_err("gpu lane error forward", &"collector already gone");
+                        peregrine_io::note_advisory_err(
+                            "gpu lane error forward",
+                            &"collector already gone",
+                        );
                     }
                 });
             }
@@ -2038,20 +2427,23 @@ pub fn moe_forward_concurrent(
                                 // which lane owned the cache.
                                 let expert = plans_ref[idx].expert;
                                 let admit = admit_min_heat == 0
-                                    || heat_ref.is_none_or(|h| h.get(layer, expert) >= admit_min_heat);
+                                    || heat_ref
+                                        .is_none_or(|h| h.get(layer, expert) >= admit_min_heat);
                                 if admit {
                                     // Share-convert once: the cache slot and this
                                     // worker's compute alias the same refcounted
                                     // bytes. (The old ring-thread admission
                                     // deep-copied the whole slab instead.)
-                                    let shared = bytes.map(|(w, s)| (w.into_shared(), s.into_shared()));
-                                    let prepared = WarmCache::prepare_insert(shared.clone(), cache_compress);
+                                    let shared =
+                                        bytes.map(|(w, s)| (w.into_shared(), s.into_shared()));
+                                    let prepared =
+                                        WarmCache::prepare_insert(shared.clone(), cache_compress);
                                     let t_lock = std::time::Instant::now();
                                     let mut g = c.lock();
                                     if let Some(t) = timings_ref {
                                         t.add_cache_wait(t_lock.elapsed().as_micros() as u64);
                                     }
-                                    g.note_disk_read(layer as u32);
+                                    g.note_disk_read(layer as u32, (layer as u32, expert as u32));
                                     g.insert_prepared((layer as u32, expert as u32), prepared);
                                     (idx, shared)
                                 } else {
@@ -2060,7 +2452,7 @@ pub fn moe_forward_concurrent(
                                     if let Some(t) = timings_ref {
                                         t.add_cache_wait(t_lock.elapsed().as_micros() as u64);
                                     }
-                                    g.note_disk_read(layer as u32);
+                                    g.note_disk_read(layer as u32, (layer as u32, expert as u32));
                                     (idx, bytes)
                                 }
                             }
@@ -2079,18 +2471,24 @@ pub fn moe_forward_concurrent(
                         gate: rebuild(&plan.entry.plans[0], gw, gs),
                         up: rebuild(&plan.entry.plans[1], uw, us),
                         down: rebuild(&plan.entry.plans[2], dw, ds),
+                        limit: swiglu_limit,
                     };
                     let nr = plan.rows.len();
                     let mut xg = vec![0f32; nr * hidden];
                     for (ri, &s) in plan.rows.iter().enumerate() {
-                        xg[ri * hidden..ri * hidden + hidden].copy_from_slice(&x_ref[s * hidden..s * hidden + hidden]);
+                        xg[ri * hidden..ri * hidden + hidden]
+                            .copy_from_slice(&x_ref[s * hidden..s * hidden + hidden]);
                     }
                     let h = mlp.swiglu(&xg, nr);
                     if let Some(t) = timings_ref {
                         t.add_cpu(t_cpu.elapsed().as_micros() as u64);
                     }
                     completed_ref.fetch_add(1, Ordering::Relaxed);
-                    let out = EOut { rows: plan.rows.clone(), rw: plan.rw.clone(), h };
+                    let out = EOut {
+                        rows: plan.rows.clone(),
+                        rw: plan.rw.clone(),
+                        h,
+                    };
                     if res_tx.send(Ok(LaneMsg::Slot(plan.pos, out))).is_err() {
                         break;
                     }
@@ -2154,7 +2552,9 @@ pub fn moe_forward_concurrent(
                     // Exactly one is expected; a second would double-count every
                     // GPU expert's contribution into the layer output.
                     if gpu_partial.is_some() {
-                        failure = Some(Error::Format("concurrent MoE: duplicate GPU reduce partial".into()));
+                        failure = Some(Error::Format(
+                            "concurrent MoE: duplicate GPU reduce partial".into(),
+                        ));
                         break;
                     }
                     if p.len() != s_n * hidden {
@@ -2183,7 +2583,11 @@ pub fn moe_forward_concurrent(
                     // distinguishes "a lane died before computing" from "results
                     // were computed but never delivered".
                     let done = completed_ref.load(Ordering::Relaxed);
-                    let missing_partial = if fused_reduce && gpu_partial.is_none() { " (GPU partial missing)" } else { "" };
+                    let missing_partial = if fused_reduce && gpu_partial.is_none() {
+                        " (GPU partial missing)"
+                    } else {
+                        ""
+                    };
                     failure = Some(Error::Format(format!(
                         "concurrent MoE: io/cpu lane ended early ({got}/{want_slots} experts collected, \
                          {done} computed){missing_partial}: {recv_err}"
@@ -2334,8 +2738,12 @@ fn record_routing(ctx: &ForwardCtx, layer: usize, r: &Routed, uniq: Vec<i32>, s_
         for s in 0..s_n {
             let keff = r.keff.get(s).copied().unwrap_or(0).max(0) as usize;
             let base = s * r.k;
-            let ids: Vec<i32> = (0..keff).filter_map(|kk| r.idx.get(base + kk).copied()).collect();
-            let w: Vec<f32> = (0..keff).filter_map(|kk| r.w.get(base + kk).copied()).collect();
+            let ids: Vec<i32> = (0..keff)
+                .filter_map(|kk| r.idx.get(base + kk).copied())
+                .collect();
+            let w: Vec<f32> = (0..keff)
+                .filter_map(|kk| r.w.get(base + kk).copied())
+                .collect();
             gt.push(layer, ids, w);
         }
     }
@@ -2368,13 +2776,20 @@ pub fn prefetch_item(
     expert: usize,
 ) -> Result<PrefetchItem, Error> {
     let entry = entry_for(index, st, cfg, layer, expert)?;
-    Ok(PrefetchItem { key: (layer as u32, expert as u32), entry })
+    Ok(PrefetchItem {
+        key: (layer as u32, expert as u32),
+        entry,
+    })
 }
 
 /// Stream one prefetch item's six regions through `reactor` into an owned slab
 /// (one batched submit) — the exact bytes the I/O lane would read, so a later hit
 /// is bit-identical.
-pub fn prefetch_read(reactor: &mut Reactor, item: &PrefetchItem, direct: bool) -> Result<peregrine_io::ExpertSlab, Error> {
+pub fn prefetch_read(
+    reactor: &mut Reactor,
+    item: &PrefetchItem,
+    direct: bool,
+) -> Result<peregrine_io::ExpertSlab, Error> {
     read_expert(Some(reactor), &item.entry, direct)
 }
 
@@ -2430,7 +2845,9 @@ pub fn prefetch_hint_item(
 ) -> Result<HintItem, Error> {
     let entry = entry_for(index, st, cfg, layer, expert)?;
     // `direct: false` — this is the buffered-fd list by construction.
-    Ok(HintItem { regions: expert_regions(&entry, false) })
+    Ok(HintItem {
+        regions: expert_regions(&entry, false),
+    })
 }
 
 #[cfg(test)]
@@ -2476,8 +2893,7 @@ mod tests {
     fn device_pure_claims_are_bit_identical_to_the_blind_cursor() -> Result<(), Error> {
         use peregrine_core::Cfg;
 
-        let dir = std::env::temp_dir()
-            .join(format!("peregrine_devsched_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peregrine_devsched_{}", std::process::id()));
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
         }
@@ -2512,7 +2928,9 @@ mod tests {
         // Deterministic inputs, no rand dependency: a small LCG.
         let mut state = 0x00C0_FFEEu64;
         let mut f = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
         };
         let x: Vec<f32> = (0..s_n * hidden).map(|_| f()).collect();
@@ -2566,6 +2984,127 @@ mod tests {
         Ok(())
     }
 
+    /// The same correctness argument for the SSD-aware scheduler: SJF claim
+    /// order inside device-pure groups plus seconds-weighted ring homing must
+    /// leave the token output **bit-identical** — claims may land in any
+    /// order because the reduce is `pos`-keyed.
+    ///
+    /// Both arms live in one test on purpose: `COLI_SSD_AWARE_SCHED` is read
+    /// per forward (not latched), and env is process-global state that two
+    /// concurrent tests would race. The clock may carry samples from other
+    /// tests running in this process; that is fine — the assertion is exactly
+    /// that *any* learned state leaves the output untouched.
+    #[test]
+    fn ssd_aware_scheduling_is_bit_identical_to_the_blind_cursor() -> Result<(), Error> {
+        use peregrine_core::Cfg;
+
+        let dir = std::env::temp_dir().join(format!("peregrine_ssdclock_{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+        }
+        crate::testkit::build_tiny_model_seeded(&dir, 0x55DCA)?;
+        let cfg = Cfg::load(&dir)?;
+        let st = SafeTensors::open(&dir)?;
+
+        let reactors = match (Reactor::new(32), Reactor::new(32)) {
+            (Ok(a), Ok(b)) => vec![Mutex::new(a), Mutex::new(b)],
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("skipping: io_uring unavailable: {e}");
+                std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+                return Ok(());
+            }
+        };
+        // Synthetic two-ordinal split: the fixture lives on one real device,
+        // so homing only bites if the table says otherwise.
+        let table: HashMap<RawFd, u8> = st
+            .fd_devices()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (fd, _))| (fd, (i % 2) as u8))
+            .collect();
+        assert!(table.values().any(|&d| d == 1));
+
+        let (hidden, e_n) = (cfg.hidden as usize, cfg.n_experts as usize);
+        let s_n = 3usize;
+        let layer = cfg.first_dense as usize;
+        let mut state = 0x5EED_C10Cu64;
+        let mut f = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let x: Vec<f32> = (0..s_n * hidden).map(|_| f()).collect();
+        let router_w: Vec<f32> = (0..e_n * hidden).map(|_| f()).collect();
+        let router_bias: Vec<f32> = (0..e_n).map(|_| f() * 0.1).collect();
+
+        let ctx_of = |fd_devices| ForwardCtx {
+            gate_trace: None,
+            st: &st,
+            absorb: false,
+            dsa: false,
+            reactors: &reactors,
+            gpu: None,
+            gpu_dense: None,
+            workers: 2,
+            cfg: &cfg,
+            stream_experts: true,
+            demand_experts: false,
+            ecache: None,
+            route_log: None,
+            calib: None,
+            route_log_multi: None,
+            direct: false,
+            heat: None,
+            pins: None,
+            spill: None,
+            timings: None,
+            balancer: None,
+            heat_counts: None,
+            layout_schedule: None,
+            affinity: None,
+            expert_index: None,
+            fd_devices,
+        };
+
+        // Seed the clock so the ON arm runs with a non-prior model: without
+        // this the two arms could agree for the boring reason that every
+        // device priced identically. Ordinal 0 gets the slow reading.
+        crate::ssdclock::observe(0, 50_000_000, std::time::Duration::from_secs(1));
+        crate::ssdclock::observe(1, 277_000_000, std::time::Duration::from_secs(1));
+
+        let blind =
+            moe_forward_concurrent(&ctx_of(None), layer, &x, &router_w, &router_bias, None, s_n)?;
+
+        // ON arm.
+        std::env::set_var("COLI_SSD_AWARE_SCHED", "1");
+        let scheduled = moe_forward_concurrent(
+            &ctx_of(Some(&table)),
+            layer,
+            &x,
+            &router_w,
+            &router_bias,
+            None,
+            s_n,
+        );
+        std::env::remove_var("COLI_SSD_AWARE_SCHED");
+        let scheduled = scheduled?;
+        assert_eq!(
+            blind.len(),
+            scheduled.len(),
+            "scheduling may not change how many outputs exist"
+        );
+        for (i, (a, b)) in blind.iter().zip(&scheduled).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "ssd-aware diverged at f32 index {i}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+        Ok(())
+    }
+
     /// Ring homes are proportional to group size, and a non-empty group is never
     /// orphaned while rings remain — a device with little work must not wait for
     /// a stealing ring to run dry elsewhere before its reads start.
@@ -2587,7 +3126,11 @@ mod tests {
     /// A fresh tiny-model checkpoint on disk. Mirrors `model.rs`'s `tmp_model_dir`:
     /// this crate has no `tempfile` dependency, and the tests are per-process.
     fn tmp_expert_index_dir(tag: &str) -> Result<std::path::PathBuf, Error> {
-        let d = std::env::temp_dir().join(format!("peregrine_expert_index_{}_{}", std::process::id(), tag));
+        let d = std::env::temp_dir().join(format!(
+            "peregrine_expert_index_{}_{}",
+            std::process::id(),
+            tag
+        ));
         if d.exists() {
             std::fs::remove_dir_all(&d).map_err(Error::Io)?;
         }
@@ -2613,7 +3156,9 @@ mod tests {
         let mut checked = 0usize;
         for layer in (cfg.first_dense as usize)..=(cfg.n_layers as usize) {
             for e in 0..(cfg.n_experts as usize) {
-                let Some(entry) = index.get(layer, e) else { continue };
+                let Some(entry) = index.get(layer, e) else {
+                    continue;
+                };
                 let p = |t: &str| format!("model.layers.{layer}.mlp.experts.{e}.{t}");
                 let want = [
                     tplan(&st, &p("gate_proj.weight"), mi, hidden)?,
@@ -2621,16 +3166,32 @@ mod tests {
                     tplan(&st, &p("down_proj.weight"), hidden, mi)?,
                 ];
                 for (got, want) in entry.plans.iter().zip(want.iter()) {
-                    assert_eq!((got.w_fd, got.w_off, got.w_len), (want.w_fd, want.w_off, want.w_len));
-                    assert_eq!((got.s_fd, got.s_off, got.s_len), (want.s_fd, want.s_off, want.s_len));
-                    assert_eq!((got.w_fd_direct, got.s_fd_direct), (want.w_fd_direct, want.s_fd_direct));
+                    assert_eq!(
+                        (got.w_fd, got.w_off, got.w_len),
+                        (want.w_fd, want.w_off, want.w_len)
+                    );
+                    assert_eq!(
+                        (got.s_fd, got.s_off, got.s_len),
+                        (want.s_fd, want.s_off, want.s_len)
+                    );
+                    assert_eq!(
+                        (got.w_fd_direct, got.s_fd_direct),
+                        (want.w_fd_direct, want.s_fd_direct)
+                    );
                     // The shape/format half — the "correct type" the request needs.
-                    assert_eq!((got.fmt, got.o, got.i, got.gs), (want.fmt, want.o, want.i, want.gs));
+                    assert_eq!(
+                        (got.fmt, got.o, got.i, got.gs),
+                        (want.fmt, want.o, want.i, want.gs)
+                    );
                 }
                 checked += 1;
             }
         }
-        assert_eq!(checked, index.resolved(), "walked a different set than the index holds");
+        assert_eq!(
+            checked,
+            index.resolved(),
+            "walked a different set than the index holds"
+        );
         Ok(())
     }
 
@@ -2654,10 +3215,16 @@ mod tests {
         // Independently: sum each sparse layer's own per-expert bytes × topk.
         let mut want = 0u64;
         for &l in &layers {
-            let e = (0..cfg.n_experts as usize).find_map(|e| index.get(l, e)).ok_or_else(|| {
-                Error::Format("layer reported sparse but resolved no expert".into())
-            })?;
-            let per: u64 = e.plans.iter().map(|t| t.w_len as u64 + t.s_len as u64).sum();
+            let e = (0..cfg.n_experts as usize)
+                .find_map(|e| index.get(l, e))
+                .ok_or_else(|| {
+                    Error::Format("layer reported sparse but resolved no expert".into())
+                })?;
+            let per: u64 = e
+                .plans
+                .iter()
+                .map(|t| t.w_len as u64 + t.s_len as u64)
+                .sum();
             want += per * cfg.topk.max(0) as u64;
         }
         assert_eq!(index.per_token_bytes(&cfg), want);
@@ -2703,7 +3270,9 @@ mod tests {
     fn the_ring_free_read_path_returns_the_same_bytes() -> Result<(), Error> {
         use std::io::Write;
         let path = std::env::temp_dir().join(format!("peregrine_noring_{}", std::process::id()));
-        let regions_src: Vec<Vec<u8>> = (0..4usize).map(|i| vec![(i as u8).wrapping_mul(37); 1024 + i * 97]).collect();
+        let regions_src: Vec<Vec<u8>> = (0..4usize)
+            .map(|i| vec![(i as u8).wrapping_mul(37); 1024 + i * 97])
+            .collect();
         {
             let mut f = std::fs::File::create(&path)?;
             for r in &regions_src {
@@ -2724,14 +3293,22 @@ mod tests {
         let got = read_regions_with_retry(None, &regions)?;
         assert_eq!(got.len(), regions_src.len());
         for (i, (g, want)) in got.iter().zip(regions_src.iter()).enumerate() {
-            assert_eq!(&g[..], &want[..], "region {i} differs on the ring-free path");
+            assert_eq!(
+                &g[..],
+                &want[..],
+                "region {i} differs on the ring-free path"
+            );
         }
 
         // `complete_short_read` is the piece that has to loop to a full buffer
         // when a positioned read comes back short; check it fills exactly.
         let mut buf = vec![0u8; regions_src[2].len()];
         complete_short_read(None, fd, regions[2].1, &mut buf)?;
-        assert_eq!(&buf[..], &regions_src[2][..], "short-read completion filled wrong bytes");
+        assert_eq!(
+            &buf[..],
+            &regions_src[2][..],
+            "short-read completion filled wrong bytes"
+        );
 
         // The hints are advisory, but they must not error on a healthy fd —
         // a failure here would spam the advisory log on every claim.
@@ -2749,9 +3326,14 @@ mod tests {
         // Six regions (gate/up/down × weight+scale) laid into one file; the batched
         // read must return exactly those bytes, in order — proving the single-submit
         // path is byte-identical to six separate reads.
-        let path = std::env::temp_dir().join(format!("peregrine_read_expert_{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("peregrine_read_expert_{}", std::process::id()));
         let regions: Vec<Vec<u8>> = (0..6usize)
-            .map(|k| (0..(16 + k * 7)).map(|b| (b as u8).wrapping_add(k as u8 * 31)).collect())
+            .map(|k| {
+                (0..(16 + k * 7))
+                    .map(|b| (b as u8).wrapping_add(k as u8 * 31))
+                    .collect()
+            })
             .collect();
         let mut f = std::fs::File::create(&path)?;
         let mut offs = Vec::new();
@@ -2782,8 +3364,15 @@ mod tests {
         let plans = [tp(0, 1), tp(2, 3), tp(4, 5)];
         // Weights and scales alternate in this fixture, so neither run is
         // contiguous and the expert deliberately takes the six-region path.
-        let entry = ExpertEntry { w_run: merge_run(&plans, true), s_run: merge_run(&plans, false), plans };
-        assert!(entry.w_run.is_none() && entry.s_run.is_none(), "interleaved fixture must not coalesce");
+        let entry = ExpertEntry {
+            w_run: merge_run(&plans, true),
+            s_run: merge_run(&plans, false),
+            plans,
+        };
+        assert!(
+            entry.w_run.is_none() && entry.s_run.is_none(),
+            "interleaved fixture must not coalesce"
+        );
 
         let mut reactor = match Reactor::new(16) {
             Ok(r) => r,
@@ -2851,12 +3440,24 @@ mod tests {
         };
         // gate, up, down — pointing at their scattered-on-disk homes.
         let plans = [tp(4, 1), tp(5, 2), tp(3, 0)];
-        let entry = ExpertEntry { w_run: merge_run(&plans, true), s_run: merge_run(&plans, false), plans };
-        let w = entry.w_run.ok_or_else(|| Error::Format("weights should coalesce".into()))?;
-        let s = entry.s_run.ok_or_else(|| Error::Format("scales should coalesce".into()))?;
+        let entry = ExpertEntry {
+            w_run: merge_run(&plans, true),
+            s_run: merge_run(&plans, false),
+            plans,
+        };
+        let w = entry
+            .w_run
+            .ok_or_else(|| Error::Format("weights should coalesce".into()))?;
+        let s = entry
+            .s_run
+            .ok_or_else(|| Error::Format("scales should coalesce".into()))?;
         assert_eq!((w.off, w.len), (offs[3], 96 * 3));
         assert_eq!((s.off, s.len), (offs[0], 24 + 8 + 8));
-        assert_eq!(expert_regions(&entry, false).len(), 2, "coalesced expert must issue two reads");
+        assert_eq!(
+            expert_regions(&entry, false).len(),
+            2,
+            "coalesced expert must issue two reads"
+        );
 
         let mut reactor = match Reactor::new(16) {
             Ok(r) => r,
@@ -2878,7 +3479,10 @@ mod tests {
 
         // The six views tile their two extents exactly, so the cache budgets a
         // coalesced expert at its real size rather than treble-counting it.
-        let total: usize = slab.iter().map(|(w, s)| w.footprint() + s.footprint()).sum();
+        let total: usize = slab
+            .iter()
+            .map(|(w, s)| w.footprint() + s.footprint())
+            .sum();
         assert_eq!(total, w.len + s.len);
         std::fs::remove_file(&path)?;
         Ok(())
@@ -2891,14 +3495,22 @@ mod tests {
     fn completion_fixture(
         tag: &str,
     ) -> Result<(std::fs::File, std::path::PathBuf, ExpertEntry, ExpertEntry), Error> {
-        let path = std::env::temp_dir().join(format!("peregrine_completion_{}_{}", std::process::id(), tag));
+        let path = std::env::temp_dir().join(format!(
+            "peregrine_completion_{}_{}",
+            std::process::id(),
+            tag
+        ));
         // Expert A: weight/scale alternate on disk → merge_run finds no
         // contiguous run and the expert reads six regions. Expert B mirrors the
         // real container: scales pooled, then weights, both alphabetical
         // (down, gate, up) → two coalesced regions. Distinct fills per region
         // so a positional mix-up fails loudly.
         let a_regions: Vec<Vec<u8>> = (0..6usize)
-            .map(|k| (0..(24 + k * 11)).map(|b| (b as u8).wrapping_mul(3).wrapping_add(k as u8 * 37)).collect())
+            .map(|k| {
+                (0..(24 + k * 11))
+                    .map(|b| (b as u8).wrapping_mul(3).wrapping_add(k as u8 * 37))
+                    .collect()
+            })
             .collect();
         let b_regions: [Vec<u8>; 6] = [
             vec![0xD5; 24], // down scale
@@ -2919,7 +3531,11 @@ mod tests {
         f.sync_all()?;
         let rf = std::fs::File::open(&path)?;
         let fd = rf.as_raw_fd();
-        let lens: Vec<usize> = a_regions.iter().chain(b_regions.iter()).map(Vec::len).collect();
+        let lens: Vec<usize> = a_regions
+            .iter()
+            .chain(b_regions.iter())
+            .map(Vec::len)
+            .collect();
         let tp = |wi: usize, si: usize| TPlan {
             w_fd: fd,
             w_off: offs[wi],
@@ -2935,19 +3551,39 @@ mod tests {
             gs: 0,
         };
         let a_plans = [tp(0, 1), tp(2, 3), tp(4, 5)];
-        let entry_a = ExpertEntry { w_run: merge_run(&a_plans, true), s_run: merge_run(&a_plans, false), plans: a_plans };
-        assert!(entry_a.w_run.is_none() && entry_a.s_run.is_none(), "interleaved expert must not coalesce");
+        let entry_a = ExpertEntry {
+            w_run: merge_run(&a_plans, true),
+            s_run: merge_run(&a_plans, false),
+            plans: a_plans,
+        };
+        assert!(
+            entry_a.w_run.is_none() && entry_a.s_run.is_none(),
+            "interleaved expert must not coalesce"
+        );
         // gate, up, down — pointing at their scattered-on-disk homes (offsets
         // 6.. are expert B's block).
         let b_plans = [tp(6 + 4, 6 + 1), tp(6 + 5, 6 + 2), tp(6 + 3, 6)];
-        let entry_b = ExpertEntry { w_run: merge_run(&b_plans, true), s_run: merge_run(&b_plans, false), plans: b_plans };
-        assert!(entry_b.w_run.is_some() && entry_b.s_run.is_some(), "pooled expert must coalesce");
+        let entry_b = ExpertEntry {
+            w_run: merge_run(&b_plans, true),
+            s_run: merge_run(&b_plans, false),
+            plans: b_plans,
+        };
+        assert!(
+            entry_b.w_run.is_some() && entry_b.s_run.is_some(),
+            "pooled expert must coalesce"
+        );
         assert_eq!(expert_regions(&entry_b, false).len(), 2);
         Ok((rf, path, entry_a, entry_b))
     }
 
     fn eplan(expert: usize, entry: ExpertEntry) -> EPlan {
-        EPlan { pos: expert, expert, rows: Vec::new(), rw: Vec::new(), entry }
+        EPlan {
+            pos: expert,
+            expert,
+            rows: Vec::new(),
+            rw: Vec::new(),
+            entry,
+        }
     }
 
     /// The owned-completion lane must deliver exactly the bytes the blocking
@@ -2977,13 +3613,20 @@ mod tests {
             got.push((k, slab));
             true
         })?;
-        assert!(all, "every expert must be forwarded when the consumer stays");
+        assert!(
+            all,
+            "every expert must be forwarded when the consumer stays"
+        );
         got.sort_by_key(|(k, _)| *k);
         let ks: Vec<usize> = got.iter().map(|(k, _)| *k).collect();
         assert_eq!(ks, vec![0, 1], "each expert forwarded exactly once");
         for ((_, got), want) in got.iter().zip([&want_a, &want_b]) {
             for (g, w) in got.iter().zip(want.iter()) {
-                assert_eq!(&g.0[..], &w.0[..], "weight bytes identical to the wave path");
+                assert_eq!(
+                    &g.0[..],
+                    &w.0[..],
+                    "weight bytes identical to the wave path"
+                );
                 assert_eq!(&g.1[..], &w.1[..], "scale bytes identical to the wave path");
             }
         }

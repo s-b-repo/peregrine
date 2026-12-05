@@ -8,6 +8,25 @@
 
 use crate::draftdist::DraftDist;
 
+pub(crate) fn ensure_finite_rows(
+    values: &[f32],
+    width: usize,
+    context: &str,
+) -> Result<(), peregrine_core::Error> {
+    if let Some((index, value)) = values
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(peregrine_core::Error::Format(format!(
+            "nonfinite {context} at row {}, column {}: {value}",
+            index / width.max(1),
+            index % width.max(1),
+        )));
+    }
+    Ok(())
+}
+
 /// The C engine's default xorshift64 seed. Also the substitute for a caller
 /// seed of 0, which xorshift64 maps to itself forever (a dead RNG stream).
 const DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -105,7 +124,14 @@ impl Sampler {
         // `--seed 0` is the most natural determinism knob a caller would reach
         // for, so map it to the documented default stream.
         let rng = if seed == 0 { DEFAULT_SEED } else { seed };
-        Sampler { rng, temp, nucleus, top_k: 0, p: Vec::new(), idx: Vec::new() }
+        Sampler {
+            rng,
+            temp,
+            nucleus,
+            top_k: 0,
+            p: Vec::new(),
+            idx: Vec::new(),
+        }
     }
 
     /// Also truncate to the `k` most likely tokens. `0` disables it, which is
@@ -190,7 +216,11 @@ impl Sampler {
     fn truncate(&mut self, v: usize, hard_k: usize, nucleus_on: bool) {
         // A count the answer provably cannot exceed: the top-k cutoff itself
         // when there is one, and otherwise the exponent bound.
-        let mut ranked = if hard_k < v { hard_k } else { self.nucleus_bound(v) };
+        let mut ranked = if hard_k < v {
+            hard_k
+        } else {
+            self.nucleus_bound(v)
+        };
         self.rank_top(v, ranked);
         let mut keep = ranked;
         if nucleus_on {
@@ -340,7 +370,9 @@ impl Sampler {
         // Resolve the ban to an in-range index once: a ban past the vocabulary
         // (a draft id from a mismatched tokenizer, a stale id after a vocab
         // change) would otherwise index `self.p` out of range and abort.
-        let ban_idx: Option<usize> = usize::try_from(ban).ok().filter(|&b| b < v.min(self.p.len()));
+        let ban_idx: Option<usize> = usize::try_from(ban)
+            .ok()
+            .filter(|&b| b < v.min(self.p.len()));
         let ban: i32 = match ban_idx {
             Some(b) => b as i32,
             None => -1,
@@ -355,11 +387,11 @@ impl Sampler {
         }
         let u = self.rndu() * z;
         let mut cum = 0f64;
-        for i in 0..v {
+        for (i, &p) in self.p.iter().enumerate().take(v) {
             if i as i32 == ban {
                 continue;
             }
-            cum += self.p[i] as f64;
+            cum += p as f64;
             // `cum > u` (not `>=`) so a draw of exactly 0.0 cannot select a
             // token the nucleus truncation zeroed out.
             if cum > u {
@@ -489,6 +521,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn finite_row_validation_rejects_nan_and_both_infinities() -> Result<(), peregrine_core::Error>
+    {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let values = [1.0, 2.0, 3.0, value];
+            let error = ensure_finite_rows(&values, 2, "final inference logits")
+                .err()
+                .ok_or_else(|| peregrine_core::Error::Format("accepted nonfinite row".into()))?;
+            assert!(error
+                .to_string()
+                .contains("nonfinite final inference logits at row 1, column 1"));
+            assert_eq!(values[3].to_bits(), value.to_bits());
+        }
+        assert!(ensure_finite_rows(&[f32::NAN; 4], 2, "logits").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn finite_row_validation_preserves_extremes_zeros_and_sampling(
+    ) -> Result<(), peregrine_core::Error> {
+        let values = [
+            f32::MIN,
+            -0.0,
+            0.0,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+        ];
+        let bits = values.map(f32::to_bits);
+        ensure_finite_rows(&values, 3, "logits")?;
+        ensure_finite_rows(&[], 3, "logits")?;
+        assert_eq!(values.map(f32::to_bits), bits);
+        let logits = [-8.0, 0.0, 2.0, 2.0];
+        for temp in [0.0, 0.8] {
+            let mut checked = Sampler::new(temp, 0.9, 42);
+            let mut unchecked = Sampler::new(temp, 0.9, 42);
+            for _ in 0..32 {
+                ensure_finite_rows(&logits, 4, "logits")?;
+                assert_eq!(checked.pick(&logits, -1), unchecked.pick(&logits, -1));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn argmax_lowest_index_wins_ties() {
         assert_eq!(argmax(&[1.0, 3.0, 2.0]), 1);
         assert_eq!(argmax(&[5.0, 5.0, 1.0]), 0); // tie → lowest index
@@ -530,7 +606,9 @@ mod tests {
     #[test]
     fn pick_batch_greedy_argmaxes_each_row() {
         // three rows of vocab=4; each row's token is its own argmax
-        let logits = [0.1, 0.9, 0.3, 0.2, /**/ 5.0, 1.0, 2.0, 3.0, /**/ 0.0, 0.0, 0.0, 1.0];
+        let logits = [
+            0.1, 0.9, 0.3, 0.2, /**/ 5.0, 1.0, 2.0, 3.0, /**/ 0.0, 0.0, 0.0, 1.0,
+        ];
         let mut out = [0i32; 3];
         pick_batch_greedy(&logits, 4, &mut out);
         assert_eq!(out, [1, 0, 3]);
@@ -590,7 +668,11 @@ mod tests {
         // to index 0 — greedy decode then emitted token 0 forever.
         assert_eq!(argmax(&[f32::NAN, 1.0, 9.0, 2.0]), 2);
         assert_eq!(argmax(&[f32::NAN, f32::NAN, 3.0]), 2);
-        assert_eq!(argmax(&[f32::NAN, f32::NAN]), 0, "all-NaN still returns a valid index");
+        assert_eq!(
+            argmax(&[f32::NAN, f32::NAN]),
+            0,
+            "all-NaN still returns a valid index"
+        );
         assert_eq!(argmax(&[]), 0, "empty row returns a valid index");
     }
 
@@ -625,7 +707,10 @@ mod tests {
         let lo = [1.0f32, 1.0, 1.0, 1.0, 1.0];
         let mut s = Sampler::new(1.0, 1.0, 0);
         let picks: std::collections::HashSet<usize> = (0..200).map(|_| s.pick(&lo, -1)).collect();
-        assert!(picks.len() > 1, "seed 0 must not collapse to one token: {picks:?}");
+        assert!(
+            picks.len() > 1,
+            "seed 0 must not collapse to one token: {picks:?}"
+        );
     }
 
     /// The pre-DFlash `dist_build`, verbatim: softmax, a **full stable sort of
@@ -673,7 +758,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn f32(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((self.0 >> 40) as f32 / 16_777_216.0) * 12.0 - 6.0
         }
     }
@@ -691,12 +779,21 @@ mod tests {
             // and flat enough that a large nucleus needs several rounds of it.
             let v = 200;
             let lo: Vec<f32> = (0..v)
-                .map(|i| if trial % 3 == 0 { (i % 7) as f32 } else { rng.f32() })
+                .map(|i| {
+                    if trial % 3 == 0 {
+                        (i % 7) as f32
+                    } else {
+                        rng.f32()
+                    }
+                })
                 .collect();
             for &nucleus in &[0.0f32, 0.1, 0.5, 0.9, 0.95, 0.999, 1.0] {
                 let want = reference_dist(&lo, 0.8, nucleus);
                 let got = Sampler::new(0.8, nucleus, 1).distribution(&lo).to_vec();
-                assert_eq!(got, want, "trial {trial}, nucleus {nucleus}: truncation changed");
+                assert_eq!(
+                    got, want,
+                    "trial {trial}, nucleus {nucleus}: truncation changed"
+                );
             }
         }
     }
@@ -708,8 +805,14 @@ mod tests {
         let mut s = Sampler::new(1.0, 1.0, 1).with_top_k(2);
         let p = s.distribution(&lo).to_vec();
         assert_eq!(p.iter().filter(|&&x| x > 0.0).count(), 2);
-        assert!(p[4] > 0.0 && p[5] > 0.0, "the two highest logits must be the survivors");
-        assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5, "and must be renormalized");
+        assert!(
+            p[4] > 0.0 && p[5] > 0.0,
+            "the two highest logits must be the survivors"
+        );
+        assert!(
+            (p.iter().sum::<f32>() - 1.0).abs() < 1e-5,
+            "and must be renormalized"
+        );
 
         // The nucleus then applies to the *renormalized* top-k, DFlash's order:
         // token 5 alone already holds ~73% of the two-token mass.
@@ -746,13 +849,20 @@ mod tests {
         let lo = [0.0f32, 1.0, 2.0, 3.0];
         let mut s = Sampler::new(1.0, 1.0, 1);
         s.distribution(&lo);
-        assert_eq!(s.support(), None, "an untruncated distribution has no smaller form");
+        assert_eq!(
+            s.support(),
+            None,
+            "an untruncated distribution has no smaller form"
+        );
 
         let mut s = Sampler::new(1.0, 0.5, 1);
         s.distribution(&lo);
         let sup = s.support().unwrap_or(&[]);
         assert!(!sup.is_empty() && sup.len() < lo.len());
-        assert_eq!(sup[0], 3, "the support is ordered by descending probability");
+        assert_eq!(
+            sup[0], 3,
+            "the support is ordered by descending probability"
+        );
     }
 
     #[test]
@@ -763,14 +873,26 @@ mod tests {
         // preserving and no other test would say so.
         let mut rng = Lcg(0xFEED_BEEF);
         let lo: Vec<f32> = (0..300).map(|_| rng.f32()).collect();
-        for &(temp, nucleus, k) in &[(0.7f32, 0.9f32, 0usize), (1.0, 1.0, 0), (1.0, 0.95, 32), (0.5, 1.0, 8)] {
+        for &(temp, nucleus, k) in &[
+            (0.7f32, 0.9f32, 0usize),
+            (1.0, 1.0, 0),
+            (1.0, 0.95, 32),
+            (0.5, 1.0, 8),
+        ] {
             let mut dense = Sampler::new(temp, nucleus, 4242).with_top_k(k);
             let mut sparse = Sampler::new(temp, nucleus, 4242).with_top_k(k);
             for step in 0..25 {
                 let (td, qd) = dense.pick_with_distribution(&lo);
                 let (ts, qs) = sparse.pick_with_draft_dist(&lo);
-                assert_eq!(td, ts, "temp {temp} nucleus {nucleus} k {k} step {step}: token");
-                assert_eq!(qd, qs.to_dense(), "temp {temp} nucleus {nucleus} k {k} step {step}: q");
+                assert_eq!(
+                    td, ts,
+                    "temp {temp} nucleus {nucleus} k {k} step {step}: token"
+                );
+                assert_eq!(
+                    qd,
+                    qs.to_dense(),
+                    "temp {temp} nucleus {nucleus} k {k} step {step}: q"
+                );
             }
         }
     }
@@ -781,10 +903,20 @@ mod tests {
         // GLM-5.2's vocabulary, and a decode distribution shaped like a real one:
         // a decaying head over a floor the softmax puts nothing on.
         const V: usize = 154_880;
-        let peaked: Vec<f32> = (0..V).map(|i| if i < 64 { 10.0 - i as f32 * 0.3 } else { -20.0 }).collect();
+        let peaked: Vec<f32> = (0..V)
+            .map(|i| if i < 64 { 10.0 - i as f32 * 0.3 } else { -20.0 })
+            .collect();
         let (_, q) = Sampler::new(1.0, 0.95, 9).pick_with_draft_dist(&peaked);
-        assert!(q.bytes() < 4096, "a peaked draft q should be kilobytes, got {} B", q.bytes());
-        assert_eq!(DraftDist::dense(vec![0.0; V]).bytes(), 619_520, "what it replaces");
+        assert!(
+            q.bytes() < 4096,
+            "a peaked draft q should be kilobytes, got {} B",
+            q.bytes()
+        );
+        assert_eq!(
+            DraftDist::dense(vec![0.0; V]).bytes(),
+            619_520,
+            "what it replaces"
+        );
 
         // Greedy drafts are one token wide.
         let (_, q) = Sampler::new(0.0, 0.95, 9).pick_with_draft_dist(&peaked);
@@ -795,17 +927,27 @@ mod tests {
         // than the dense one. It must fall back rather than grow.
         let flat = vec![0.0f32; V];
         let (_, q) = Sampler::new(1.0, 0.95, 9).pick_with_draft_dist(&flat);
-        assert!(q.is_dense(), "a near-full support must not be stored as a support");
-        assert!(q.bytes() <= 619_520, "and can never cost more than the dense form");
+        assert!(
+            q.is_dense(),
+            "a near-full support must not be stored as a support"
+        );
+        assert!(
+            q.bytes() <= 619_520,
+            "and can never cost more than the dense form"
+        );
 
         // Which is what `top_k` is for: it bounds the support no matter how flat
         // the distribution underneath it is.
-        let (_, q) = Sampler::new(1.0, 1.0, 9).with_top_k(64).pick_with_draft_dist(&flat);
+        let (_, q) = Sampler::new(1.0, 1.0, 9)
+            .with_top_k(64)
+            .pick_with_draft_dist(&flat);
         assert_eq!(q.support_len(), 64);
         assert_eq!(q.bytes(), 64 * 8);
         // With the nucleus on top it can only be tighter — 61 of 64 equal
         // masses reach 0.95, which is the composition order working.
-        let (_, q) = Sampler::new(1.0, 0.95, 9).with_top_k(64).pick_with_draft_dist(&flat);
+        let (_, q) = Sampler::new(1.0, 0.95, 9)
+            .with_top_k(64)
+            .pick_with_draft_dist(&flat);
         assert_eq!(q.support_len(), 61);
     }
 
