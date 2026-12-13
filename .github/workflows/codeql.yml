@@ -1,0 +1,22 @@
+name: CodeQL
+# Thin caller — analysis logic lives in s-b-repo/ci-automation (_reuse-codeql.yml),
+# so improvements there apply here automatically.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '18 2 * * *'
+
+permissions:
+  security-events: write
+  contents: read
+  actions: read
+
+jobs:
+  codeql:
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-codeql.yml@main
+    with:
+      language: python
+      build_mode: none
