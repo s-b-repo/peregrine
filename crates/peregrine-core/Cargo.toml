@@ -12,7 +12,7 @@ serde_json.workspace = true
 peregrine-io = { path = "../peregrine-io" }
 thiserror.workspace = true
 parking_lot.workspace = true
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 # O_DIRECT flag is architecture-specific — don't hardcode it. Linux-only.
 [target.'cfg(target_os = "linux")'.dependencies]
