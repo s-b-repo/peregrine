@@ -2,11 +2,15 @@
 
 # `peregrine` CLI reference
 
-The engine binary (crate `peregrine-engine`). All arguments are positional —
-there are no flags; an unrecognized first argument is treated as a model
-directory (serve mode). Exit code is `0` on success, `1` on any error
-(printed as `peregrine: <error>` on stderr). Build with `--features cuda` on
-an NVIDIA host to enable the GPU lane (runtime opt-in via `COLI_GPU`).
+The engine binary (crate `peregrine-engine`). Subcommand arguments are
+positional; serve mode additionally accepts `--draft N` (MTP draft depth,
+also read by `bench`). `peregrine help` (also `--help`/`-h`) prints the
+subcommand list. An unrecognized first argument that is not an existing
+directory (and no `COLI_MODEL`) is rejected with the usage text instead of
+a model-load error. Exit code is `0` on success, `1` on any error
+(printed as `peregrine: <error>` on stderr).
+Build with `--features cuda` on an NVIDIA host to enable the GPU lane
+(runtime opt-in via `COLI_GPU`).
 
 ```
 peregrine demo
@@ -16,8 +20,13 @@ peregrine bench [B ...]                                (model from COLI_MODEL)
 peregrine build-automaton <model-dir> [corpus-len]
 peregrine dump-routes <model-dir> <out.json> [corpus-len] [--text FILE] [--weights]
 peregrine galactic <model-dir> [corpus-len]
+peregrine calib-capture <model-dir> <out.json> [corpus-len] [--text FILE]
+peregrine flip-rate <src> <cand|--reference-json FILE> [--text FILE] [--tokens N] [--dump-flips FILE] [--candidate-env KEY=VAL]...
+peregrine align-cost <model-dir>
+peregrine route-stats <routes.json> [n_experts]
+peregrine expert-map <name=routes.json> [name=routes.json ...]
 peregrine compile-plan <model-dir>
-peregrine <model-dir>                                  serve mode (stdio protocol)
+peregrine <model-dir> [--draft N]                        serve mode (stdio protocol)
 ```
 
 ## Subcommands
@@ -101,6 +110,15 @@ Streaming only: routing is recorded from `moe_forward_concurrent`, and the
 resident path logs nothing. A resident model is refused with that reason rather
 than writing an empty trace.
 
+### `calib-capture <model-dir> <out.json> [corpus-len] [--text FILE]`
+
+Teacher-forces the corpus with the calibration capture hook installed and
+writes the mean-|x|-per-channel sidecar that `peregrine-requantize --calib`
+reads (default corpus length 2048). Pass `--text` for anything real: without
+it the capture runs on uniform-random token ids and warns loudly that the
+importance profile is noise a conversion would bake into the container's
+rounding. Composable with `COLI_PREDICT_EVAL=1` in the same process.
+
 ### `galactic <model-dir> [corpus-len]`
 
 The one-shot offline preprocessing pass: ONE corpus run emits every artifact —
@@ -154,6 +172,21 @@ peregrine flip-rate ~/models/GLM-5.2 ~/models/GLM-5.2 \
   itself is pinned in both directions by `flip_rate_gate.rs`: zero flips against
   an identical container, non-zero against a deliberately lossy one.
 
+#### `flip-rate --reference-json FILE [--dump-flips FILE]`
+
+`--reference-json` replaces the candidate-container form: instead of loading
+a second container, the reference arm is read from a dump shaped
+`{"tokens": [...], "argmax": [...]}` (as produced by
+`scripts/qwen-parity-reference.py` against the HF bf16/FP8 model). Token ids
+come **from the dump**, so tokenization is out of the equation entirely and
+the number is pure model-forward agreement. Consequences worth knowing:
+
+- `--text` is **rejected** alongside `--reference-json` (the dump carries its
+  own token ids; drop `--text`). `--tokens N` truncates the dump's sequence.
+- Give a candidate dir **or** `--reference-json`, never both.
+- `--dump-flips FILE` writes the disagreeing positions (position, reference
+  argmax, candidate argmax) to a JSON file for inspection.
+
 ### `align-cost <model-dir>`
 
 Prices aligning the container's routed-expert regions to the **drive's own**
@@ -180,6 +213,25 @@ lane is already 4096-aligned, so any win lives above that; and the padding
 inflates the container, which is the quantity §13 exists to reduce. A unit count
 is not a latency — confirm with `iobench` on the real shards with a cold cache
 before touching the writer.
+
+### `route-stats <routes.json> [n_experts]`
+
+Reads a trace written by `dump-routes`/`galactic` and reports what the router
+actually does: consecutive-token expert overlap against the independence
+null, and union growth over speculative windows / batch proxies. The pool
+size is not recorded in the trace, so it is the optional third argument
+(GLM-5.2: 256); omit it and the report prints overlap **without** a null
+rather than guessing one — it says so on stderr.
+
+### `expert-map <name=routes.json> [name=routes.json ...]`
+
+Do these domains route to different expert cores? Pure analysis over traces,
+no model load (at least two labelled traces required). Each trace is split
+contiguously into four chunks (contiguous on purpose: an interleaved split
+would give every chunk the same span and hide the positional drift the pair
+table exists to expose), and pairwise separations are reported against a
+permutation null at core sizes of 100 / 600 / 2400 slots (bracketing the
+~600-slot stable component measured on GLM-5.2).
 
 ### `compile-plan <model-dir>`
 

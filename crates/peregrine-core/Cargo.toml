@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-core"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "colibrì engine core: config, safetensors index, quantized-tensor formats, dtype conversion"
@@ -9,8 +10,8 @@ description = "colibrì engine core: config, safetensors index, quantized-tensor
 [dependencies]
 serde_json.workspace = true
 peregrine-io = { path = "../peregrine-io" }
-thiserror = "2"
-parking_lot = "0.13"
+thiserror.workspace = true
+parking_lot.workspace = true
 zstd = { version = "0.13", default-features = false }
 
 # O_DIRECT flag is architecture-specific — don't hardcode it. Linux-only.

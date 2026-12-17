@@ -11,6 +11,13 @@ tools — `peregrine-layout-reorg` and `peregrine-prune` — have their own page
 | [`peregrine-gen`](#peregrine-gen) | streaming client: watch generation live and time it | any time you want a decode number that means something |
 | [`peregrine-requantize`](#peregrine-requantize) | rewrite a container at lower precision | when bytes-per-expert is the bottleneck |
 | [`peregrine-skipbound`](#peregrine-skipbound) | measure whether reads could be skipped at all | before anyone touches the read path for skipping |
+| [`peregrine-basisfit`](#peregrine-basisfit) | cross-expert factorization priced as rate–distortion on activations | measuring whether a shared basis buys bytes |
+| [`peregrine-import-hf`](#peregrine-import-hf) | convert an HF checkpoint directory into a peregrine container | putting a new checkpoint on disk in served form |
+| `peregrine-import-step5` | convert a StepFun Step5 Preview HF checkpoint (FP8/BF16, fused experts) into a peregrine container | importing the real 600B Step5 (see [Step 5 Preview](step5-preview.md#importing-the-real-checkpoint)) |
+| [`peregrine-reshard`](#peregrine-reshard) | split a container's shards across devices by named groups | spreading one checkpoint over several drives |
+| [`peregrine-layout-reorg`](layout-tools.md) / [`peregrine-prune`](layout-tools.md) | routing-trace → disk schedule; drop experts by gate mass | layout work (own page) |
+| `peregrine-coactivation-experiment` | does co-activation ordering reduce disk runs? (synthetic by default, real trace by path) | validating the §17c idea #5 claim before building on it |
+| `peregrine-replay` | offline replay of a weighted routing trace: HOBBIT-style graded-fetch threshold curves + warm-cache policy simulation (LRU/LFU/sweep/ghost) | pricing a byte-saving or cache-policy idea on a trace before any engine change |
 | [`bench-serve-arrivals.py`](#bench-serve-arrivalspy) | open-loop load: fixed request *rate*, not fixed concurrency | finding the saturation knee, and anything about queue time |
 
 ---
@@ -95,6 +102,19 @@ peregrine-requantize <indir> <outdir> [options]
                        (by routing heat) at --tier-hot, the rest at --target
   --tier-hot <scheme>  precision for the hot fraction      (default int4)
   --mtp-target <scheme>  precision for the MTP head's own expert pool
+  --down <policy>      .down_proj precision inside experts: same (follow
+                       --target), keep (byte-identical pass-through), or its
+                       own scheme. The evidenced low-bit recipes quantize
+                       gate/up harder than down — down feeds the residual
+                       stream directly
+  --keep-last-layers N pass the last N expert layer indices through untouched
+                       (the MTP head row counts as one) — the hybrid hedge
+                       for the layers closest to the logits
+  --calib <sidecar>    importance-weighted rounding from a calibration
+                       sidecar (mean |x| per hidden channel per layer, from
+                       `peregrine calib-capture`). int3-g64 only; applies to
+                       gate/up. Same bytes on disk — only the rounding
+                       objective changes
 ```
 
 ### `--mtp-target`: the one rung on this ladder with no quality gate
@@ -189,7 +209,12 @@ the root rather than compressing it.
 
 ```
 peregrine-skipbound <model-dir> [--trace <routes.json>] [--out <bounds.json>] [--no-write]
+peregrine-skipbound --bounds <bounds.json> --trace <routes.json>
 ```
+
+`--bounds` measures against an existing sidecar instead of computing one (no
+container is touched in that mode); `--bounds` and `--out` are mutually
+exclusive.
 
 The bound, transplanted from Quest's per-page min/max keys to expert weights:
 
@@ -218,6 +243,16 @@ peregrine calib-capture <model-dir> calib.json 512 --text corpus.txt
 peregrine-basisfit <model-dir> --calib calib.json --rank 2 --groups 8 \
     --residual int2-g64 --control
 ```
+
+Other flags: `--calib <path>` (without it every projection is scored
+**unweighted** — plain Frobenius — and the report says so), `--rank <n>`
+(default 0), `--groups <n>` (default 1), `--residual <fmt>` (default
+int2-g64), `--baseline <fmt>` (no-basis comparison precision; defaults to
+`--residual` so both arms stream the same bytes), `--layers <n>` (sparse
+layers from the first, default 2, 0=all), `--experts <n>` (default 0=all),
+`--control [seed]` (shuffled-grouping control at equal rank), `--shuffled
+<seed>` (run only the shuffled arm). Formats: `int8 int4 int4-g<N> int3-g64
+int2 int2-g64`.
 
 **Why it does not measure reconstruction error.** `‖W − (B + Δ)‖_F` is minimized
 *by construction* when `B` is the group mean and `Δ` is stored exactly. That
@@ -254,6 +289,63 @@ any of it.
 
 Proposed by `orionzion` (2026-08-21). The sweep on real GLM-5.2 weights is still
 owed; the harness is validated on fixtures only.
+
+## `peregrine-import-hf`
+
+```
+peregrine-import-hf <hf-checkpoint-dir> <outdir> [--shard-bytes N]
+```
+
+Imports the text stack of a bf16 HF checkpoint (Qwen3 dense GQA or Qwen3.5
+hybrid) into the peregrine container format: projections to int4 + `.qs`,
+`embed_tokens` to int8 + `.qs`, norms and gated-DeltaNet scalars kept float,
+vision tower skipped, names verbatim. A tensor outside the Track C REV 2
+contract fails the import by name. The output is lossless-except-quantization —
+gate it with the dense teacher-forcing parity check against the HF reference
+before serving.
+
+## `peregrine-reshard`
+
+```
+peregrine-reshard --model <dir> --out <dir> --groups <name>:<w>,... [options]
+peregrine-reshard --model <dir> --out <dir> --layer-drive <dir> [--layer-drive <dir> ...] [options]
+```
+
+Splits a container's shards across devices. `--groups` takes comma-separated
+`<name>:<weight>` storage groups (weights are relative device bandwidth;
+trunk tensors ride the first group). Options: `--route-stats <path>` (heat
+for the greedy packer; uniform when omitted), `--layer-drive <dir>` (alternate
+whole layers across directories, writing `model_paths.json`), `--dry-run`
+(per-group file counts/bytes, writes nothing), `--verify` (byte-compare every
+output tensor against the source). Output carries per-(layer, group) expert
+shards plus a `manifest.json` of files/bytes/assignments.
+
+## `peregrine-replay`
+
+```
+peregrine-replay <weighted-trace.json> [--slots N]
+peregrine-replay --synthetic [positions] [--slots N]
+```
+
+Offline replay over a **weighted** routing trace (`peregrine dump-routes <model>
+<out> <len> --weights`), or a deterministic synthetic trace when no checkpoint
+trace exists. Two reports, both deliberately labelled as upper bounds:
+
+1. **Graded-fetch curves.** HOBBIT's cumulative-gate-share grading (fetch a
+   cold expert at lower precision above a share threshold) is priced over
+   *all* reads — the engine would apply it on cache misses only — with the
+   byte saving of "low reads cost half, skips cost zero". A curve that fails
+   its kill bar (the cross-read's ~10 % of disk bytes) as an upper bound needs
+   no flip-rate run to reject. The skip tier is printed but is peregrine's
+   closed route-pruning negative; do not build on it.
+2. **Cache-policy replay.** The same access stream through LRU / LFU / sweep /
+   ghost-segmented simulators at a fixed slot budget, priced in misses. Fit
+   on one workload family, validate on another — priority weights overfit to
+   one trace distribution otherwise.
+
+No engine code runs, no weights are loaded, nothing here measures quality.
+`--slots` defaults to 227 (the measured warm-cache operating point against a
+600-expert working set).
 
 ## Related pages
 

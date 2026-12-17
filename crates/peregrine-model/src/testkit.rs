@@ -291,6 +291,18 @@ pub fn build_tiny_model(dir: &Path) -> Result<(), Error> {
     build_tiny_model_seeded(dir, 0xC0FFEE)
 }
 
+/// Tiny model with an explicit vocabulary size (everything else identical to
+/// [`build_tiny_model`]). For serve tests that pair the fixture model with
+/// the real GPT-2 tokenizer (vocab 50257): the model/embed/lm_head must span
+/// that vocabulary or every real token id is out-of-range for it.
+pub fn build_tiny_model_with_vocab(dir: &Path, vocab: i64) -> Result<(), Error> {
+    let mut cj = tiny_cfg_json();
+    if let Some(o) = cj.as_object_mut() {
+        o.insert("vocab_size".into(), serde_json::json!(vocab));
+    }
+    build_tiny_model_cfg(dir, 0xC0FFEE, cj)
+}
+
 /// The tiny GLM-5.3-Flash-shaped config: the multimodal wrapper nesting, a
 /// KDA/DSA hybrid schedule (3 KDA + 1 DSA over 4 layers, like the real 3:1),
 /// one dense-prefix layer, the k-pool indexer, mHC hyper-connections and the
@@ -1100,7 +1112,44 @@ pub fn tiny_step5_cfg_json() -> serde_json::Value {
 /// importer emits (trunk `model.` naming, per-expert tensors, the sparse
 /// indexer on the full-attention layer) at the tiny config's shapes.
 pub fn build_tiny_step5_model(dir: &Path, seed: u64) -> Result<(), Error> {
-    let cfg: Cfg = Cfg::from_json(&tiny_step5_cfg_json())?;
+    build_step5_model_cfg(dir, seed, tiny_step5_cfg_json())
+}
+
+/// Bench-scale Step5 config (hidden 512, 8 layers, 16 experts top-4): large
+/// enough that matmul/indexer costs dominate launch overhead, small enough
+/// to build and hold resident on a laptop. Same 3:1 SWA:CSA schedule and
+/// dense-layer pattern (first three + last) as the real checkpoint.
+pub fn bench_step5_cfg_json() -> serde_json::Value {
+    serde_json::json!({
+        "model_type": "step5", "hidden_size": 512, "vocab_size": 4096,
+        "num_hidden_layers": 8, "num_attention_heads": 16, "num_key_value_heads": 4,
+        "head_dim": 32, "sliding_window": 512,
+        "layer_types": ["sliding_window_attention","sliding_window_attention",
+            "sliding_window_attention","full_attention",
+            "sliding_window_attention","sliding_window_attention",
+            "sliding_window_attention","full_attention"],
+        "moe_layer_list": [4,5,6,7],
+        "moe_num_experts": 16, "moe_top_k": 4,
+        "moe_intermediate_size": 1024, "shared_expert_intermediate_size": 1024,
+        "intermediate_size": 2048,
+        "indexer_region_size": 8, "indexer_topk_regions": 8,
+        "indexer_num_heads": 8, "indexer_num_groups": 4, "indexer_head_dim": 32,
+        "rope_theta": 10000.0, "sparse_rope_theta": 1000000.0,
+        "sparse_rope_head_dim": 16, "eos_token_id": 0,
+        "attn_output_gate": true, "qk_norm": true,
+        "moe_router_scaling_factor": 1.0, "rms_norm_eps": 1e-6
+    })
+}
+
+/// Step5 fixture at an arbitrary config (same container contract): the
+/// benchmark/example entry point for scaled shapes. The config must pass
+/// the same `Cfg::from_json` Step5 validation the tiny one does.
+pub fn build_step5_model_cfg(
+    dir: &Path,
+    seed: u64,
+    cfg_json: serde_json::Value,
+) -> Result<(), Error> {
+    let cfg: Cfg = Cfg::from_json(&cfg_json)?;
     let s5 = cfg
         .step5
         .as_ref()
@@ -1255,7 +1304,15 @@ pub fn build_tiny_step5_model(dir: &Path, seed: u64) -> Result<(), Error> {
         let e_n = cfg.n_experts as usize;
         let mi = cfg.moe_inter as usize;
         let si = (cfg.moe_inter * cfg.n_shared) as usize;
-        if !sparse.get(i).copied().unwrap_or(false) && i < cfg.first_dense as usize {
+        // Dense-FFN partition is the config's explicit layer list (Step5's
+        // last layer is dense *and* CSA — the attention-sparse flag above
+        // must not decide the FFN shape).
+        let dense_ffn = s5
+            .dense_layers
+            .get(i)
+            .copied()
+            .unwrap_or(i < cfg.first_dense as usize);
+        if dense_ffn {
             w4(
                 &mut blobs,
                 &format!("{pre}.mlp.gate_proj.weight"),
@@ -1322,10 +1379,7 @@ pub fn build_tiny_step5_model(dir: &Path, seed: u64) -> Result<(), Error> {
     }
     wf1(&mut blobs, "model.norm.weight", d, &mut r);
     std::fs::create_dir_all(dir)?;
-    std::fs::write(
-        dir.join("config.json"),
-        serde_json::to_vec(&tiny_step5_cfg_json())?,
-    )?;
+    std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg_json)?)?;
     write_safetensors(dir, &blobs)?;
     Ok(())
 }

@@ -22,7 +22,7 @@ pub mod sha256;
 
 pub use compress::{decode, encode, Compression};
 pub use config::{Arch, Cfg};
-pub use dtype::{bf16_to_f32, f16_to_f32, f32_to_f16, Dtype};
+pub use dtype::{bf16_to_f32, f16_to_f32, f32_to_f16, f32_to_f8e4m3, f8e4m3_to_f32, Dtype};
 pub use durable::{commit_atomic, temp_sibling, write_atomic};
 /// Re-export of the shared advisory-failure reporter (`COLI_DEBUG=1` surfaces
 /// best-effort failures on stderr) so downstream crates that only depend on

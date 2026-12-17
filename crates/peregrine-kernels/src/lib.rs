@@ -15,9 +15,9 @@ pub mod matmul;
 pub mod quant;
 
 pub use idot::{
-    dot_i2i8, dot_i2i8_g64, dot_i2i8_g64_scalar, dot_i2i8_scalar, dot_i3i8_g64, dot_i3i8_g64_scalar, dot_i4i8, dot_i4i8_grouped, dot_i4i8_grouped_scalar,
-    dot_i4i8_scalar,
-    dot_i8i8, dot_i8i8_scalar,
+    dot_i2i8, dot_i2i8_g64, dot_i2i8_g64_scalar, dot_i2i8_scalar, dot_i3i8_g64,
+    dot_i3i8_g64_scalar, dot_i4i8, dot_i4i8_grouped, dot_i4i8_grouped_scalar, dot_i4i8_scalar,
+    dot_i8i8, dot_i8i8_scalar, resolve_dot_i4, resolve_dot_i8, DotI4Fn, DotI8Fn,
 };
 pub use matmul::{
     matmul_f32, matmul_i4_from_f32, matmul_i4_idot, matmul_i4g_from_f32, matmul_i4g_idot,
@@ -60,6 +60,9 @@ mod tests {
     #[test]
     fn aarch64_does_not_silently_fall_back_to_scalar() {
         let b = super::cpu_kernel_tier();
-        assert!(b.starts_with("aarch64"), "expected a NEON backend on aarch64, got {b:?}");
+        assert!(
+            b.starts_with("aarch64"),
+            "expected a NEON backend on aarch64, got {b:?}"
+        );
     }
 }

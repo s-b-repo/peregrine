@@ -39,8 +39,9 @@ batched-submit / io-wq-worker-cap ownership the design needs.
   SQPOLL the tuner's `sq_full` signal reads near-zero (the kthread drains
   the SQ continuously); the read-µs EWMA remains the live signal.
 - **Registered buffers**: `register_read_buffers()` + `IORING_OP_READ_FIXED`
-  are implemented and tested, but **not reachable from the streaming path** —
-  nothing calls them outside tests, and `COLI_REGBUF` is read by no code.
+  are implemented, tested, and reachable from the streaming path —
+  `COLI_REGBUF` is read by the concurrent MoE lane (`concurrent.rs`) to select
+  the registered-buffer read form.
 - **Batched submits**: `read_experts_batched()` issues one deep submit per claim.
   An expert costs **two SQEs when its regions coalesce, six when they do not** —
   its three weight tensors are contiguous on disk (18,874,368 bytes at int4,

@@ -1,9 +1,17 @@
-name: Release
-# Thin caller — the logic lives in s-b-repo/ci-automation (_reuse-release.yml),
-# so improvements there apply here automatically.
+name: Release (manual)
+
+# MANUAL RELEASES ONLY — one dispatch at a time, with an explicit version.
+#
+# Push-triggered releases are Release Please's job (.github/workflows/
+# release-please.yml). This workflow existed as a second push tagger and,
+# firing alongside Release Please on every push to main, produced the empty
+# v0.2.1–v0.2.9 tags of Dec 2026 (see CHANGELOG.md). It is kept — wired to
+# workflow_dispatch only — as the deliberate escape hatch: dispatch it with
+# an explicit_version (e.g. v0.3.0) when a release must be cut by hand.
+# It must never gain a push/pull_request trigger again.
+#
+# Logic lives in s-b-repo/ci-automation (_reuse-release.yml), pinned by SHA.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       release_as:
@@ -21,7 +29,7 @@ permissions:
 
 jobs:
   release:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-release.yml@main
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-release.yml@b2088e7dcd389f580633b888b1e5dd0ffb87a40c
     with:
       release_as: ${{ inputs.release_as || 'auto' }}
       explicit_version: ${{ inputs.explicit_version || '' }}

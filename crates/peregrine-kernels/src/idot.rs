@@ -25,68 +25,138 @@ pub fn dot_i4i8_scalar(w4: &[u8], x: &[i8], n: usize) -> i32 {
     let mut sum = 0i32;
     for i in 0..n {
         let byte = w4[i >> 1];
-        let nib = if i & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
+        let nib = if i & 1 == 0 {
+            (byte & 0x0F) as i32
+        } else {
+            (byte >> 4) as i32
+        };
         sum += (nib - 8) * x[i] as i32;
     }
     sum
 }
 
-/// Best available int8·int8 dot for this CPU (runtime feature dispatch).
-#[inline]
-pub fn dot_i8i8(w: &[i8], x: &[i8], n: usize) -> i32 {
-    let w = &w[..n];
-    let x = &x[..n];
+/// A resolved int8·int8 kernel. `unsafe` because the SIMD variants carry
+/// `#[target_feature]`; [`resolve_dot_i8`] only returns one after detecting
+/// the exact features it requires, and the scalar variant is always sound.
+/// The wrapper narrows both slices to `n`, same contract as [`dot_i8i8`].
+///
+/// Resolving once per matmul (instead of dispatching per dot) removes the
+/// per-dot feature-detect branches from the hot loop — at grouped-int4's
+/// 128-element granularity they were a measurable fraction of a ~128-MAC
+/// dot's cost. The resolved kernel is identical either way (integer addition
+/// is associative; the i32 accumulator does not depend on who dispatched).
+pub type DotI8Fn = unsafe fn(&[i8], &[i8], usize) -> i32;
+
+/// A resolved packed-int4·int8 kernel; same contract as [`DotI8Fn`], with
+/// the weight slice narrowed to `ceil(n/2)` packed bytes.
+pub type DotI4Fn = unsafe fn(&[u8], &[i8], usize) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn dot_i8i8_vnni_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i8` after avx2+avxvnni detection.
+    unsafe { x86::dot_i8i8_vnni(&w[..n], &x[..n], n) }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn dot_i8i8_avx2_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i8` after avx2 detection.
+    unsafe { x86::dot_i8i8_avx2(&w[..n], &x[..n], n) }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn dot_i4i8_avx2_w(w4: &[u8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i4` after avx2 detection.
+    unsafe { x86::dot_i4i8_avx2(&w4[..n.div_ceil(2)], &x[..n], n) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i8i8_dotprod_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i8` after dotprod detection.
+    unsafe { aarch64::dot_i8i8_dotprod(&w[..n], &x[..n], n) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i8i8_neon_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i8` after neon detection.
+    unsafe { aarch64::dot_i8i8_neon(&w[..n], &x[..n], n) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i4i8_dotprod_w(w4: &[u8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i4` after dotprod detection.
+    unsafe { aarch64::dot_i4i8_dotprod(&w4[..n.div_ceil(2)], &x[..n], n) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i4i8_neon_w(w4: &[u8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: only returned by `resolve_dot_i4` after neon detection.
+    unsafe { aarch64::dot_i4i8_neon(&w4[..n.div_ceil(2)], &x[..n], n) }
+}
+
+/// The int8·int8 kernel for this CPU, resolved once. Detection results are
+/// cached by `std` (an atomic load), so resolving per matmul is cheap; the
+/// win is removing the branch from every dot in the inner loop.
+pub fn resolve_dot_i8() -> DotI8Fn {
     #[cfg(target_arch = "x86_64")]
     {
         // The VNNI kernel is `#[target_feature(enable = "avx2,avxvnni")]`, so BOTH
         // must be present — checking only avxvnni would be unsound on a
         // (hypothetical) CPU reporting avxvnni without avx2.
-        // SAFETY: each branch calls a target_feature fn only after detecting the
-        // exact features it requires at runtime.
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
-            return unsafe { x86::dot_i8i8_vnni(w, x, n) };
+            return dot_i8i8_vnni_w;
         }
         if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::dot_i8i8_avx2(w, x, n) };
+            return dot_i8i8_avx2_w;
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: each branch calls a target_feature fn only after detecting the
-        // exact features it requires at runtime.
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { aarch64::dot_i8i8_dotprod(w, x, n) };
+            return dot_i8i8_dotprod_w;
         }
         if std::arch::is_aarch64_feature_detected!("neon") {
-            return unsafe { aarch64::dot_i8i8_neon(w, x, n) };
+            return dot_i8i8_neon_w;
         }
     }
-    dot_i8i8_scalar(w, x, n)
+    dot_i8i8_scalar
 }
 
-/// Best available packed-int4·int8 dot for this CPU.
-#[inline]
-pub fn dot_i4i8(w4: &[u8], x: &[i8], n: usize) -> i32 {
-    let w4 = &w4[..n.div_ceil(2)];
-    let x = &x[..n];
+/// The packed-int4·int8 kernel for this CPU, resolved once; see
+/// [`resolve_dot_i8`].
+pub fn resolve_dot_i4() -> DotI4Fn {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: the avx2 kernel is only called after detecting avx2 at runtime.
         if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::dot_i4i8_avx2(w4, x, n) };
+            return dot_i4i8_avx2_w;
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: as above — detection precedes each target_feature call.
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { aarch64::dot_i4i8_dotprod(w4, x, n) };
+            return dot_i4i8_dotprod_w;
         }
         if std::arch::is_aarch64_feature_detected!("neon") {
-            return unsafe { aarch64::dot_i4i8_neon(w4, x, n) };
+            return dot_i4i8_neon_w;
         }
     }
-    dot_i4i8_scalar(w4, x, n)
+    dot_i4i8_scalar
+}
+
+/// Best available int8·int8 dot for this CPU (runtime feature dispatch).
+/// Hot loops should resolve once via [`resolve_dot_i8`] instead.
+#[inline]
+pub fn dot_i8i8(w: &[i8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: the resolver only returns a kernel whose target features were
+    // detected on this CPU (or the always-sound scalar kernel).
+    unsafe { resolve_dot_i8()(w, x, n) }
+}
+
+/// Best available packed-int4·int8 dot for this CPU. Hot loops should
+/// resolve once via [`resolve_dot_i4`] instead.
+#[inline]
+pub fn dot_i4i8(w4: &[u8], x: &[i8], n: usize) -> i32 {
+    // SAFETY: as above.
+    unsafe { resolve_dot_i4()(w4, x, n) }
 }
 
 /// grouped packed-int4·int8 dot → f32. The weight row is split into groups of
@@ -121,12 +191,20 @@ pub fn dot_i4i8_grouped_scalar(w4: &[u8], x: &[i8], scales: &[f32], n: usize, gs
 /// group order, so this equals [`dot_i4i8_grouped_scalar`] exactly.
 #[inline]
 pub fn dot_i4i8_grouped(w4: &[u8], x: &[i8], scales: &[f32], n: usize, gs: usize) -> f32 {
+    // `gs == 0` would spin forever (`start` never advances) before indexing
+    // past `scales`; refuse it up front in every profile, not just debug.
+    assert!(gs > 0, "dot_i4i8_grouped: group size must be positive");
+    // Resolve the inner dot once per row, not once per 128-element group:
+    // at this granularity the per-dot dispatch branch rivalled the dot.
+    let dot = resolve_dot_i4();
     let mut acc = 0f32;
     let mut start = 0usize;
     let mut g = 0usize;
     while start < n {
         let len = gs.min(n - start);
-        let d = dot_i4i8(&w4[start >> 1..], &x[start..], len);
+        // SAFETY: the resolved kernel's target features were detected by
+        // `resolve_dot_i4` on this CPU (or it is the scalar kernel).
+        let d = unsafe { dot(&w4[start >> 1..], &x[start..], len) };
         acc += scales[g] * d as f32;
         start += gs;
         g += 1;
@@ -257,12 +335,24 @@ pub mod aarch64 {
         let mut acc1 = vdupq_n_s32(0);
         let mut i = 0usize;
         while i + 32 <= n {
-            acc0 = sdot(acc0, vld1q_s8(w.as_ptr().add(i)), vld1q_s8(x.as_ptr().add(i)));
-            acc1 = sdot(acc1, vld1q_s8(w.as_ptr().add(i + 16)), vld1q_s8(x.as_ptr().add(i + 16)));
+            acc0 = sdot(
+                acc0,
+                vld1q_s8(w.as_ptr().add(i)),
+                vld1q_s8(x.as_ptr().add(i)),
+            );
+            acc1 = sdot(
+                acc1,
+                vld1q_s8(w.as_ptr().add(i + 16)),
+                vld1q_s8(x.as_ptr().add(i + 16)),
+            );
             i += 32;
         }
         while i + 16 <= n {
-            acc0 = sdot(acc0, vld1q_s8(w.as_ptr().add(i)), vld1q_s8(x.as_ptr().add(i)));
+            acc0 = sdot(
+                acc0,
+                vld1q_s8(w.as_ptr().add(i)),
+                vld1q_s8(x.as_ptr().add(i)),
+            );
             i += 16;
         }
         let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
@@ -505,7 +595,8 @@ pub mod x86 {
             let n1_b = _mm_unpackhi_epi8(lo_b, hi_b);
             let wv_b = _mm256_sub_epi8(_mm256_set_m128i(n1_b, n0_b), b8);
             let xv_b = _mm256_loadu_si256(x.as_ptr().add(j) as *const __m256i);
-            let p_b = _mm256_maddubs_epi16(_mm256_sign_epi8(wv_b, wv_b), _mm256_sign_epi8(xv_b, wv_b));
+            let p_b =
+                _mm256_maddubs_epi16(_mm256_sign_epi8(wv_b, wv_b), _mm256_sign_epi8(xv_b, wv_b));
             acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p_b, ones));
             i += 64;
         }
@@ -547,7 +638,7 @@ pub mod x86 {
         let mut i = 0usize;
         while i + 32 <= n {
             let by = _mm_loadl_epi64(w2.as_ptr().add(i >> 2) as *const __m128i); // 8B = 32 fields
-            // f_j[k] = field j of byte k (>>2 clears higher bits before the mask)
+                                                                                 // f_j[k] = field j of byte k (>>2 clears higher bits before the mask)
             let f0 = _mm_and_si128(by, m2);
             let f1 = _mm_and_si128(_mm_srli_epi16::<2>(by), m2);
             let f2 = _mm_and_si128(_mm_srli_epi16::<4>(by), m2);
@@ -688,7 +779,10 @@ mod x86_i2g {
                 // exact.
                 let (d0, s0) = block32(w2.as_ptr().add(base), x.as_ptr().add(start));
                 let (d1, s1) = block32(w2.as_ptr().add(base + 8), x.as_ptr().add(start + 32));
-                (hsum256(_mm256_add_epi32(d0, d1)), hsum256(_mm256_add_epi32(s0, s1)))
+                (
+                    hsum256(_mm256_add_epi32(d0, d1)),
+                    hsum256(_mm256_add_epi32(s0, s1)),
+                )
             } else {
                 // Ragged final group: fall back rather than masking. Integer
                 // sums are order-independent, so this is still bit-identical.
@@ -781,10 +875,16 @@ mod tests {
                 .collect();
             // Activations spanning the i8 extremes: the Σx accumulator is where
             // a saturating or unsigned mistake would show up.
-            let x: Vec<i8> = (0..n).map(|k| ((((k * 37) % 255) as i32) - 128) as i8).collect();
+            let x: Vec<i8> = (0..n)
+                .map(|k| ((((k * 37) % 255) as i32) - 128) as i8)
+                .collect();
             let want = dot_i2i8_g64_scalar(&q, &x, &sc, n);
             let got = dot_i2i8_g64(&q, &x, &sc, n);
-            assert_eq!(want.to_bits(), got.to_bits(), "n={n}: avx2 must be bit-identical to scalar");
+            assert_eq!(
+                want.to_bits(),
+                got.to_bits(),
+                "n={n}: avx2 must be bit-identical to scalar"
+            );
         }
     }
 
@@ -801,7 +901,9 @@ mod tests {
         for (k, &u) in codes.iter().enumerate() {
             q[(k / 64) * 16 + ((k % 64) >> 2)] |= (u & 0x03) << (2 * ((k % 64) & 3));
         }
-        let sc: Vec<f32> = (0..ng).flat_map(|g| [0.5 + g as f32, -1.25 * (g + 1) as f32]).collect();
+        let sc: Vec<f32> = (0..ng)
+            .flat_map(|g| [0.5 + g as f32, -1.25 * (g + 1) as f32])
+            .collect();
         let x: Vec<i8> = (0..n).map(|k| ((k % 17) as i32 - 8) as i8).collect();
 
         let mut want = 0f64;
@@ -811,7 +913,10 @@ mod tests {
             want += w * x[k] as f64;
         }
         let got = dot_i2i8_g64(&q, &x, &sc, n) as f64;
-        assert!((got - want).abs() < 1e-3, "kernel {got} vs dequantized reference {want}");
+        assert!(
+            (got - want).abs() < 1e-3,
+            "kernel {got} vs dequantized reference {want}"
+        );
     }
 
     #[test]
@@ -841,10 +946,16 @@ mod tests {
             let q = pack(&codes);
             let ng = n.div_ceil(64);
             let sc: Vec<f32> = (0..ng).map(|g| 0.125 + g as f32 * 0.5).collect();
-            let x: Vec<i8> = (0..n).map(|k| ((k * 53 % 255) as i32 - 127) as i8).collect();
+            let x: Vec<i8> = (0..n)
+                .map(|k| ((k * 53 % 255) as i32 - 127) as i8)
+                .collect();
             let want = dot_i3i8_g64_scalar(&q, &x, &sc, n);
             let got = dot_i3i8_g64(&q, &x, &sc, n);
-            assert_eq!(want.to_bits(), got.to_bits(), "n={n}: SIMD path diverged from the reference");
+            assert_eq!(
+                want.to_bits(),
+                got.to_bits(),
+                "n={n}: SIMD path diverged from the reference"
+            );
         }
     }
 
@@ -854,7 +965,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0
         }
         fn i8_full(&mut self) -> i8 {
@@ -895,10 +1009,19 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") {
-                    assert_eq!(unsafe { x86::dot_i8i8_avx2(&w, &x, n) }, reference, "avx2 n={n}");
+                    assert_eq!(
+                        unsafe { x86::dot_i8i8_avx2(&w, &x, n) },
+                        reference,
+                        "avx2 n={n}"
+                    );
                 }
-                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
-                    assert_eq!(unsafe { x86::dot_i8i8_vnni(&w, &x, n) }, reference, "vnni n={n}");
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(
+                        unsafe { x86::dot_i8i8_vnni(&w, &x, n) },
+                        reference,
+                        "vnni n={n}"
+                    );
                 }
             }
             #[cfg(target_arch = "aarch64")]
@@ -907,10 +1030,18 @@ mod tests {
                 // without `dotprod` runs the `smull` path and nothing else would
                 // ever check it.
                 if std::arch::is_aarch64_feature_detected!("neon") {
-                    assert_eq!(unsafe { aarch64::dot_i8i8_neon(&w, &x, n) }, reference, "neon n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i8i8_neon(&w, &x, n) },
+                        reference,
+                        "neon n={n}"
+                    );
                 }
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    assert_eq!(unsafe { aarch64::dot_i8i8_dotprod(&w, &x, n) }, reference, "sdot n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i8i8_dotprod(&w, &x, n) },
+                        reference,
+                        "sdot n={n}"
+                    );
                 }
             }
             assert_eq!(dot_i8i8(&w, &x, n), reference, "dispatch n={n}");
@@ -921,7 +1052,14 @@ mod tests {
     fn i4_grouped_scalar_matches_dispatch_and_hand() {
         let mut rng = Lcg(0xdead_beef);
         // (n, gs) pairs: exact multiples and ragged tails, gs>n, single group.
-        for &(n, gs) in &[(32usize, 16usize), (96, 32), (128, 128), (70, 16), (10, 16), (256, 64)] {
+        for &(n, gs) in &[
+            (32usize, 16usize),
+            (96, 32),
+            (128, 128),
+            (70, 16),
+            (10, 16),
+            (256, 64),
+        ] {
             let vals: Vec<i32> = (0..n).map(|_| rng.nib()).collect();
             let w4 = pack_i4(&vals);
             let x: Vec<i8> = (0..n).map(|_| rng.i8_127()).collect();
@@ -947,7 +1085,7 @@ mod tests {
         let mut rng = Lcg(0x2222_2222);
         for &n in &LENS {
             let vals: Vec<i32> = (0..n).map(|_| (rng.next() >> 40) as i32 % 4 - 2).collect(); // [-2,1]
-            // pack 4 fields/byte, field i in bits [2*(i&3) .. +2)
+                                                                                              // pack 4 fields/byte, field i in bits [2*(i&3) .. +2)
             let mut w2 = vec![0u8; n.div_ceil(4)];
             for (i, &v) in vals.iter().enumerate() {
                 w2[i >> 2] |= (((v + 2) as u8) & 0x03) << (2 * (i & 3));
@@ -972,13 +1110,21 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") {
-                    assert_eq!(unsafe { x86::dot_i2i8_avx2(&w2, &x, n) }, reference, "avx2 i2 n={n}");
+                    assert_eq!(
+                        unsafe { x86::dot_i2i8_avx2(&w2, &x, n) },
+                        reference,
+                        "avx2 i2 n={n}"
+                    );
                 }
             }
             #[cfg(target_arch = "aarch64")]
             {
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    assert_eq!(unsafe { aarch64::dot_i2i8_dotprod(&w2, &x, n) }, reference, "sdot i2 n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i2i8_dotprod(&w2, &x, n) },
+                        reference,
+                        "sdot i2 n={n}"
+                    );
                 }
             }
             assert_eq!(dot_i2i8(&w2, &x, n), reference, "dispatch i2 n={n}");
@@ -999,16 +1145,28 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") {
-                    assert_eq!(unsafe { x86::dot_i4i8_avx2(&w4, &x, n) }, reference, "avx2 i4 n={n}");
+                    assert_eq!(
+                        unsafe { x86::dot_i4i8_avx2(&w4, &x, n) },
+                        reference,
+                        "avx2 i4 n={n}"
+                    );
                 }
             }
             #[cfg(target_arch = "aarch64")]
             {
                 if std::arch::is_aarch64_feature_detected!("neon") {
-                    assert_eq!(unsafe { aarch64::dot_i4i8_neon(&w4, &x, n) }, reference, "neon i4 n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i4i8_neon(&w4, &x, n) },
+                        reference,
+                        "neon i4 n={n}"
+                    );
                 }
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    assert_eq!(unsafe { aarch64::dot_i4i8_dotprod(&w4, &x, n) }, reference, "sdot i4 n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i4i8_dotprod(&w4, &x, n) },
+                        reference,
+                        "sdot i4 n={n}"
+                    );
                 }
             }
             assert_eq!(dot_i4i8(&w4, &x, n), reference, "dispatch i4 n={n}");
@@ -1078,7 +1236,7 @@ mod x86_i3 {
         let mut acc = _mm256_setzero_si256();
         for half in 0..2 {
             let k = half * 32; // first value of this half within the group
-            // low plane: 8 bytes = 32 two-bit fields, identical to int2
+                               // low plane: 8 bytes = 32 two-bit fields, identical to int2
             let by = _mm_loadl_epi64(w3.as_ptr().add(base + (k >> 2)) as *const __m128i);
             let f0 = _mm_and_si128(by, m2);
             let f1 = _mm_and_si128(_mm_srli_epi16::<2>(by), m2);

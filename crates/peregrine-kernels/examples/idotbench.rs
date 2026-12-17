@@ -15,7 +15,11 @@
 
 fn main() {
     // (name, n) — the reduction length, i.e. the input width of the matmul row.
-    let shapes = [("qwen mlp gate/up (n=5120)", 5120usize), ("qwen mlp down (n=17408)", 17408), ("glm expert (n=4096)", 4096)];
+    let shapes = [
+        ("qwen mlp gate/up (n=5120)", 5120usize),
+        ("qwen mlp down (n=17408)", 17408),
+        ("glm expert (n=4096)", 4096),
+    ];
     for (name, n) in shapes {
         // Deterministic inputs; the kernel's cost does not depend on values.
         let w4: Vec<u8> = (0..n / 2).map(|i| (i * 37 + 11) as u8).collect();

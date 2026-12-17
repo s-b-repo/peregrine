@@ -12,7 +12,10 @@
 /// with round-half-to-even (the default `lrintf` rounding mode).
 #[inline]
 pub fn qrow_i8(x: &[f32], q: &mut [i8]) -> f32 {
-    debug_assert_eq!(x.len(), q.len());
+    // A real `assert!`, not `debug_assert!`: in release (the shipped profile)
+    // a length mismatch would otherwise silently truncate via `zip` while the
+    // scale is computed over the full row — wrong numbers, no signal.
+    assert_eq!(x.len(), q.len(), "qrow_i8: x and q length mismatch");
     let mut amax = 0.0f32;
     for &v in x {
         let a = v.abs();

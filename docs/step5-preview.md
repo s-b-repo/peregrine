@@ -96,6 +96,27 @@ RAM: `COLI_STREAM=1` holds the non-expert weights resident and streams routed
 experts per forward. The Qwen4-style demand path applies unchanged
 (`moe_forward_step5` takes the same resident/demand split).
 
+## Importing the real checkpoint
+
+`peregrine-import-step5` converts the HF FP8 (or BF16) release
+(`stepfun-ai/Step-5-Preview[-BF16]`) into a peregrine container:
+FP8 block-dequantized fused experts split per-expert and requantized int4,
+head-wise gate expansion into the packed q_proj, indexer projections
+widened to F32, config translated (layer-type spellings, the 0-indexed →
+1-indexed `moe_layer_list` shift). Mapping details and deliberate skips are
+documented at the top of `crates/peregrine-tools/src/step5_import.rs`;
+the conversion is verified end-to-end on a synthetic HF fixture
+(`synthetic_hf_step5_imports_loads_and_tracks_sources`).
+
+`scripts/download-step5-convert.sh` runs the full 635 GiB FP8 download as a
+disk-bounded, resumable shard-by-shard pipeline (download → convert →
+delete source; peak ≈350 GiB). At the ~3.4 MB/s sustained bandwidth
+measured from Hugging Face on the reference box that is ~52 h of transfer
+plus conversion — start it and let it run; progress is in
+`step5-work/pipeline.log`, and re-running resumes where it stopped. The
+finished container lands in `step5-work/peregrine-step5/`; serve it with
+`COLI_STREAM=1`.
+
 ## How it is verified
 
 `crates/peregrine-model/src/step5_tests.rs`, on a tiny fixture that exercises
@@ -114,3 +135,15 @@ every mechanism at toy dims (`testkit::build_tiny_step5_model`):
 - **end-to-end** — the tiny model loads, decodes deterministically across two
   instances, reproduces chunked-prefill bit-exactly through stepwise decode, and
   agrees between resident and streamed experts.
+
+## Benchmarks
+
+`crates/peregrine-model/examples/step5_bench.rs` benches the mechanisms on
+generated fixture containers (tiny shipped fixture, or the bench-scale
+`testkit::bench_step5_cfg_json`): teacher-forcing throughput, prefill vs
+decode split, chunked-vs-stepwise forward, context growth, resident vs
+streamed timing, and the batched-serving refusal. Latest run:
+[`bench-data/2026-12-14-step5/`](../bench-data/2026-12-14-step5/summary.md) —
+including a finding that record carries: at bench scale (not tiny dims)
+resident and streamed experts deterministically diverge from position 263
+on; that discrepancy is **not** yet explained or fixed (see the summary).

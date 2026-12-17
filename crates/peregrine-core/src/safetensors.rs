@@ -457,6 +457,27 @@ impl SafeTensors {
                         path.display()
                     )));
                 }
+                // Expansion cap: a compressed tensor's declared original size
+                // is header-controlled, and downstream readers allocate it
+                // verbatim — a few-KB payload declaring gigabytes would abort
+                // on allocation before any decode ran. Real zstd payloads of
+                // model weights sit near 1:1 (never near zstd's ~10³:1 ceiling
+                // for zero-filled data), so 1024× the on-disk size plus a
+                // fixed slack is far above anything legitimate and far below
+                // an allocation bomb.
+                if compression != Compression::None {
+                    const MAX_EXPANSION: i64 = 1024;
+                    const SLACK: i64 = 16 << 20;
+                    let cap = on_disk_nbytes
+                        .saturating_mul(MAX_EXPANSION)
+                        .saturating_add(SLACK);
+                    if uncompressed_nbytes > cap {
+                        return Err(Error::Format(format!(
+                            "{}: tensor '{name}' declares {uncompressed_nbytes} uncompressed bytes for {on_disk_nbytes} on disk (cap {cap})",
+                            path.display()
+                        )));
+                    }
+                }
                 // The shape and the payload length are independent fields; nothing
                 // tied them together, so a short payload for a declared shape read
                 // partially and left the tail of the destination at zero while

@@ -13,9 +13,9 @@
 //! reproducing dense attention.
 
 use crate::dsa::IndexerWeights;
-use crate::math::{rmsnorm_inplace, rope_interleave, softmax};
+use crate::math::{rmsnorm_inplace, rope_interleave_with, softmax};
 use crate::weight::QtWeight;
-use peregrine_core::{f16_to_f32, f32_to_f16, Cfg, Error};
+use peregrine_core::{f16_to_f32, f32_to_f16, f32_to_f8e4m3, f8e4m3_to_f32, Cfg, Error};
 use std::sync::Arc;
 
 /// Element type of the stored KV latents (`COLI_KV_DTYPE`).
@@ -27,13 +27,24 @@ use std::sync::Arc;
 /// KV-quantization result is measured against an fp16 baseline: at f32 the
 /// engine starts a full 2× behind the number it would be compared to.
 ///
-/// **It changes token values.** The latents are stored rounded, so this is not
-/// an output-neutral knob; size it with `Model::prediction_flip_rate`.
+/// **`F8`** (OCP FP8 E4M3) halves it again — 43.9 KiB/token at GLM-5.2 shapes,
+/// a quarter of the f32 cache — the storage effect vLLM's FP8-KV work measures
+/// (its *kernel* speedups are large-GPU tensor-core effects and do not apply
+/// here; only the bytes do). The encoder saturates past ±448 rather than
+/// producing NaN, so a merely-large latent stays a bounded error instead of
+/// poisoning every dot it touches.
+///
+/// **All three narrower variants change token values.** The latents are
+/// stored rounded, so none of them is an output-neutral knob; size them with
+/// `Model::prediction_flip_rate`. Expect `F8` to cost roughly an order of
+/// magnitude more error than `F16` (3 mantissa bits against 10) — it is a
+/// capacity lever for long sessions under a byte budget, not a free win.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum KvDtype {
     #[default]
     F32,
     F16,
+    F8,
 }
 
 impl KvDtype {
@@ -44,6 +55,7 @@ impl KvDtype {
         match s.trim().to_ascii_lowercase().as_str() {
             "f32" | "fp32" | "" => Some(KvDtype::F32),
             "f16" | "fp16" | "half" => Some(KvDtype::F16),
+            "f8" | "fp8" | "e4m3" | "f8e4m3" => Some(KvDtype::F8),
             _ => None,
         }
     }
@@ -52,6 +64,7 @@ impl KvDtype {
         match self {
             KvDtype::F32 => 4,
             KvDtype::F16 => 2,
+            KvDtype::F8 => 1,
         }
     }
 }
@@ -93,6 +106,7 @@ const KV_GROW_ROWS: usize = 256;
 struct KvPool {
     f32s: Vec<Vec<f32>>,
     f16s: Vec<Vec<u16>>,
+    f8s: Vec<Vec<u8>>,
     bytes: usize,
     cap_bytes: usize,
 }
@@ -102,6 +116,7 @@ impl KvPool {
         KvPool {
             f32s: Vec::new(),
             f16s: Vec::new(),
+            f8s: Vec::new(),
             bytes: 0,
             cap_bytes,
         }
@@ -131,6 +146,13 @@ impl KvPool {
                 v.clear();
                 Some(KvBuf::F16(v))
             }
+            KvDtype::F8 => {
+                let i = Self::pick(self.f8s.iter().map(|v| v.capacity()), min_elems)?;
+                let mut v = self.f8s.swap_remove(i);
+                self.bytes = self.bytes.saturating_sub(v.capacity());
+                v.clear();
+                Some(KvBuf::F8(v))
+            }
         }
     }
 
@@ -149,6 +171,7 @@ impl KvPool {
         let b = match &buf {
             KvBuf::F32(v) => v.capacity() * 4,
             KvBuf::F16(v) => v.capacity() * 2,
+            KvBuf::F8(v) => v.capacity(),
         };
         if b == 0 || self.bytes.saturating_add(b) > self.cap_bytes {
             return;
@@ -162,6 +185,10 @@ impl KvPool {
             KvBuf::F16(mut v) => {
                 v.clear();
                 self.f16s.push(v);
+            }
+            KvBuf::F8(mut v) => {
+                v.clear();
+                self.f8s.push(v);
             }
         }
     }
@@ -191,6 +218,7 @@ fn kv_pool() -> Option<&'static parking_lot::Mutex<KvPool>> {
 enum KvBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
+    F8(Vec<u8>),
 }
 
 /// Move rows `keep` (ascending, relative to the buffer's own row 0) down so they
@@ -212,6 +240,7 @@ impl KvBuf {
         match dt {
             KvDtype::F32 => KvBuf::F32(Vec::new()),
             KvDtype::F16 => KvBuf::F16(Vec::new()),
+            KvDtype::F8 => KvBuf::F8(Vec::new()),
         }
     }
 
@@ -219,6 +248,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(_) => KvDtype::F32,
             KvBuf::F16(_) => KvDtype::F16,
+            KvBuf::F8(_) => KvDtype::F8,
         }
     }
 
@@ -226,6 +256,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.len(),
             KvBuf::F16(v) => v.len(),
+            KvBuf::F8(v) => v.len(),
         }
     }
 
@@ -243,6 +274,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => gather_rows(v, from, keep, width),
             KvBuf::F16(v) => gather_rows(v, from, keep, width),
+            KvBuf::F8(v) => gather_rows(v, from, keep, width),
         }
     }
 
@@ -251,6 +283,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.extend_from_slice(row),
             KvBuf::F16(v) => v.extend(row.iter().map(|&x| f32_to_f16(x))),
+            KvBuf::F8(v) => v.extend(row.iter().map(|&x| f32_to_f8e4m3(x))),
         }
     }
 
@@ -273,6 +306,7 @@ impl KvBuf {
         let (len, cap) = match self {
             KvBuf::F32(v) => (v.len(), v.capacity()),
             KvBuf::F16(v) => (v.len(), v.capacity()),
+            KvBuf::F8(v) => (v.len(), v.capacity()),
         };
         if cap - len >= width {
             return;
@@ -295,6 +329,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.reserve_exact(grow),
             KvBuf::F16(v) => v.reserve_exact(grow),
+            KvBuf::F8(v) => v.reserve_exact(grow),
         }
     }
 
@@ -312,6 +347,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
+            KvBuf::F8(v) => v.capacity(),
         }
     }
 
@@ -319,6 +355,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.truncate(elems),
             KvBuf::F16(v) => v.truncate(elems),
+            KvBuf::F8(v) => v.truncate(elems),
         }
     }
 
@@ -330,6 +367,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => KvRun::F32(v),
             KvBuf::F16(v) => KvRun::F16(v),
+            KvBuf::F8(v) => KvRun::F8(v),
         }
     }
 
@@ -340,8 +378,17 @@ impl KvBuf {
         match (self, r) {
             (KvBuf::F32(v), KvRun::F32(s)) => v.extend_from_slice(s),
             (KvBuf::F16(v), KvRun::F16(s)) => v.extend_from_slice(s),
+            (KvBuf::F8(v), KvRun::F8(s)) => v.extend_from_slice(s),
             (KvBuf::F32(v), KvRun::F16(s)) => v.extend(s.iter().map(|&x| f16_to_f32(x))),
             (KvBuf::F16(v), KvRun::F32(s)) => v.extend(s.iter().map(|&x| f32_to_f16(x))),
+            (KvBuf::F32(v), KvRun::F8(s)) => v.extend(s.iter().map(|&x| f8e4m3_to_f32(x))),
+            (KvBuf::F8(v), KvRun::F32(s)) => v.extend(s.iter().map(|&x| f32_to_f8e4m3(x))),
+            (KvBuf::F16(v), KvRun::F8(s)) => {
+                v.extend(s.iter().map(|&x| f32_to_f16(f8e4m3_to_f32(x))))
+            }
+            (KvBuf::F8(v), KvRun::F16(s)) => {
+                v.extend(s.iter().map(|&x| f32_to_f8e4m3(f16_to_f32(x))))
+            }
         }
     }
 }
@@ -351,6 +398,7 @@ impl KvBuf {
 enum KvRun<'a> {
     F32(&'a [f32]),
     F16(&'a [u16]),
+    F8(&'a [u8]),
 }
 
 impl<'a> KvRun<'a> {
@@ -358,6 +406,7 @@ impl<'a> KvRun<'a> {
         match b {
             KvBuf::F32(_) => KvRun::F32(&[]),
             KvBuf::F16(_) => KvRun::F16(&[]),
+            KvBuf::F8(_) => KvRun::F8(&[]),
         }
     }
 
@@ -366,6 +415,7 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(v) => v.len(),
             KvRun::F16(v) => v.len(),
+            KvRun::F8(v) => v.len(),
         }
     }
 
@@ -380,6 +430,7 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(v) => KvRun::F32(&v[..n]),
             KvRun::F16(v) => KvRun::F16(&v[..n]),
+            KvRun::F8(v) => KvRun::F8(&v[..n]),
         }
     }
 
@@ -399,6 +450,11 @@ impl<'a> KvRun<'a> {
                 .zip(v)
                 .map(|(&x, &y)| f16_to_f32(x) * y)
                 .sum(),
+            KvRun::F8(s) => s[off..off + width]
+                .iter()
+                .zip(v)
+                .map(|(&x, &y)| f8e4m3_to_f32(x) * y)
+                .sum(),
         }
     }
 
@@ -416,6 +472,11 @@ impl<'a> KvRun<'a> {
                     *o += a * f16_to_f32(x);
                 }
             }
+            KvRun::F8(s) => {
+                for (o, &x) in acc.iter_mut().zip(&s[off..off + width]) {
+                    *o += a * f8e4m3_to_f32(x);
+                }
+            }
         }
     }
 
@@ -423,6 +484,7 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(s) => out.extend_from_slice(s),
             KvRun::F16(s) => out.extend(s.iter().map(|&x| f16_to_f32(x))),
+            KvRun::F8(s) => out.extend(s.iter().map(|&x| f8e4m3_to_f32(x))),
         }
     }
 }
@@ -1059,11 +1121,17 @@ fn project_batched(
 
     let mut lc_rows = vec![0f32; s_n * kvl];
     let mut rc_rows = vec![0f32; s_n * qk_rope];
+    // One RoPE table for the whole projection: it depends only on the config,
+    // so rebuilding it per head per row (a Vec alloc + `powf` per pair, behind
+    // `rope_interleave`) was pure overhead — ~n_heads+1 rebuilds per layer per
+    // row. `rope_interleave_with` is bit-identical (same frequencies, same
+    // order of operations), as the GQA path below already relies on.
+    let table = crate::math::RopeTable::from_cfg(c);
     for s in 0..s_n {
         let pos = pos_of[s];
         for h in 0..h_n {
             let off = s * h_n * qh + h * qh + qk_nope;
-            rope_interleave(&mut q[off..off + qk_rope], pos, c);
+            rope_interleave_with(&mut q[off..off + qk_rope], pos, &table);
         }
         let cs = &comp[s * cw..s * cw + cw];
         let dst_lc = &mut lc_rows[s * kvl..s * kvl + kvl];
@@ -1071,7 +1139,7 @@ fn project_batched(
         rmsnorm_inplace(dst_lc, w.kv_a_ln, c.eps);
         let dst_rc = &mut rc_rows[s * qk_rope..s * qk_rope + qk_rope];
         dst_rc.copy_from_slice(&cs[kvl..cw]);
-        rope_interleave(dst_rc, pos, c);
+        rope_interleave_with(dst_rc, pos, &table);
     }
     (q, qr, lc_rows, rc_rows)
 }
@@ -1112,6 +1180,25 @@ fn project(
 /// decode gives one row per owner and no sharing (which is why absorb exists);
 /// a prefill chunk gives many rows on one owner and full sharing.
 ///
+/// Keys per reconstruction block in the tiled dense path (`TiledDense`).
+const DENSE_TILE_KEYS: usize = 64;
+
+/// Above this many bytes of materialized `[tk, H·(qk_nope+v_head)]` KV, the
+/// dense path switches to tiled reconstruction: the materialization (and its
+/// allocation) grew without bound in context length — at tk=8192 on a
+/// GLM-shape layer it is a ~10² MB transient *per chunk*, reallocated per
+/// call. 64 MiB keeps every short-context call on the original single-pass
+/// path (identical bits by construction) and bounds the transient beyond it.
+const DENSE_MATERIALIZE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Retained-scores budget for the tiled path. Within it, pass 1 saves the
+/// score matrix and the values pass needs only one more reconstruction;
+/// beyond it scores are recomputed per pass (bounded memory, one extra
+/// reconstruction). Either way the accumulation order — and therefore every
+/// bit — matches the materialized path: blocks ascend by key, keys ascend
+/// within a block, softmax is max/exp/sum/divide over the same order.
+const DENSE_RETAIN_LIMIT: usize = 64 * 1024 * 1024;
+
 /// `sel`, when `Some`, restricts row `r` to the cached key indices in `sel[r]`
 /// (the DSA lightning-indexer selection); `None` attends all causal keys.
 /// Selecting every causal key is identical to dense.
@@ -1165,6 +1252,61 @@ fn attend_dense_rows(
                 &scratch
             }
         };
+        // Long-context owners reconstruct `kv_b` block by block instead of
+        // materializing `[tk, H·(qk_nope+v_head)]` (see `TiledDense`).
+        // Dense owners tile with implicit ranges; owners carrying DSA
+        // selections tile over their resolved key lists when every list is
+        // strictly ascending (the block walk bisects them — an unsorted
+        // selection, e.g. a k-pool tail interleave, keeps the materialized
+        // reconstruction below, bit-identical either way).
+        let kvb_bytes = tk
+            .saturating_mul(h_n)
+            .saturating_mul(kvb_head)
+            .saturating_mul(4);
+        if tk > DENSE_TILE_KEYS && kvb_bytes > DENSE_MATERIALIZE_LIMIT {
+            let any_sel = members
+                .iter()
+                .any(|&r| matches!(sel.and_then(|sets| sets.get(r)), Some(Some(_))));
+            let tile_keys: Option<Option<Vec<Vec<usize>>>> = if !any_sel {
+                members.iter().all(|&r| rows[r].len > 0).then_some(None)
+            } else {
+                let resolved: Vec<Vec<usize>> = members
+                    .iter()
+                    .map(|&r| {
+                        let nt = rows[r].len;
+                        let mut keys: Vec<usize> = match sel.and_then(|sets| sets.get(r)) {
+                            Some(Some(set)) => set.iter().copied().filter(|&t| t < nt).collect(),
+                            Some(None) => (0..nt).collect(),
+                            None => match sel {
+                                Some(_) => Vec::new(),
+                                None => (0..nt).collect(),
+                            },
+                        };
+                        if keys.is_empty() {
+                            keys.push(nt.saturating_sub(1));
+                        }
+                        keys
+                    })
+                    .collect();
+                let sorted = resolved.iter().all(|k| k.windows(2).all(|w| w[0] < w[1]));
+                sorted.then_some(Some(resolved))
+            };
+            if let Some(sel_keys) = &tile_keys {
+                TiledDense {
+                    w,
+                    q,
+                    rows,
+                    members: &members,
+                    lc_all,
+                    tk,
+                    cfg: c,
+                    retain_budget_bytes: DENSE_RETAIN_LIMIT,
+                    sel_keys: sel_keys.as_deref(),
+                }
+                .run(&mut ctx);
+                continue;
+            }
+        }
         let kvb_all = w.kv_b.apply_vec(lc_all, tk);
 
         for &r in &members {
@@ -1219,6 +1361,214 @@ fn attend_dense_rows(
         }
     }
     ctx
+}
+
+/// Tiled dense attention for one owner at long context: reconstructs `kv_b`
+/// in blocks of [`DENSE_TILE_KEYS`] keys instead of materializing all of it,
+/// in three passes over the blocks — (1) per-(row,head) score max, saving the
+/// scores when they fit `retain_budget_bytes`; (2) exp-sum in key order;
+/// (3) weighted-value accumulation. A retained-scores run reconstructs twice,
+/// a recomputing run three times; both are memory-bounded where the
+/// materialized path was not.
+///
+/// **Bit-identical to the materialized path.** Every block is `kv_b` applied
+/// to a slice of the same `lc_all` the materialized path uses wholesale, and
+/// a quantized matmul's rows are independent, so block rows equal the
+/// corresponding rows of the full reconstruction. Scores use the same
+/// expression in the same key order; softmax's max/exp/sum/divide runs over
+/// the same sequence (including its non-finite fallbacks); the value
+/// accumulation adds in ascending key order exactly as the materialized
+/// loop does. The only difference is how many times `kv_b` is re-applied and
+/// how much transient memory is live — pinned by
+/// `tiled_dense_matches_materialized_bit_for_bit`.
+///
+/// Key sets per member: `None` means dense (`0..nt` per row, the implicit
+/// range); `Some` carries each member's resolved key list (DSA selections
+/// included, ascending — the caller verifies sortedness before choosing
+/// this path, since block iteration bisects the lists). Either way the
+/// passes below walk keys in the same ascending order the materialized
+/// loop accumulates them, so bits match.
+struct TiledDense<'a> {
+    w: &'a AttnWeights<'a>,
+    q: &'a [f32],
+    rows: &'a [RowAttn<'a>],
+    members: &'a [usize],
+    lc_all: &'a [f32],
+    tk: usize,
+    cfg: &'a Cfg,
+    retain_budget_bytes: usize,
+    sel_keys: Option<&'a [Vec<usize>]>,
+}
+
+#[derive(Clone, Copy)]
+struct HeadScoreState {
+    max: f32,
+    sum: f32,
+}
+
+impl TiledDense<'_> {
+    fn kv_block(&self, t0: usize, t1: usize) -> Vec<f32> {
+        let kvl = self.cfg.kv_lora as usize;
+        self.w
+            .kv_b
+            .apply_vec(&self.lc_all[t0 * kvl..t1 * kvl], t1 - t0)
+    }
+
+    /// The score of key `t` for row `r`, head `h` — the materialized path's
+    /// expression, verbatim: `(q_nope·k_nope(t,h) + rc(t)·q_rope) · scale`.
+    /// `kvb` is one block `[t0, t0+blen)`, so the block-local row is
+    /// `t - t0`; the rc (rope-key) lookup stays in absolute positions.
+    fn score(&self, kvb: &[f32], r: usize, h: usize, t: usize, t0: usize) -> f32 {
+        let c = self.cfg;
+        let (h_n, qk_nope, qk_rope, qh) = (
+            c.n_heads as usize,
+            c.qk_nope as usize,
+            c.qk_rope as usize,
+            (c.qk_nope + c.qk_rope) as usize,
+        );
+        let kvb_head = qk_nope + c.v_head as usize;
+        let qp = &self.q[r * h_n * qh + h * qh..r * h_n * qh + h * qh + qh];
+        let (q_nope, q_rope) = qp.split_at(qk_nope);
+        let base = (t - t0) * h_n * kvb_head + h * kvb_head;
+        (dot(q_nope, &kvb[base..base + qk_nope]) + self.rows[r].rc.dot_row(t, qk_rope, q_rope))
+            * c.attn_scale
+    }
+
+    fn run(&self, ctx: &mut [f32]) {
+        let c = self.cfg;
+        let (h_n, vh) = (c.n_heads as usize, c.v_head as usize);
+        let mcount = self.members.len();
+        // Flat state per (member, head); `offs[mi]` bases the retained-score
+        // block for member `mi` at `[mi][h][t]` (dense keys are t itself).
+        let mut state = vec![
+            HeadScoreState {
+                max: f32::NEG_INFINITY,
+                sum: 0.0
+            };
+            mcount * h_n
+        ];
+        // Per-member key count and the block-local index range of its keys:
+        // dense rows index keys by position `t` itself; selected rows index
+        // their (ascending, caller-verified) key list, bisected per block.
+        let nkeys: Vec<usize> = (0..mcount)
+            .map(|mi| match self.sel_keys {
+                None => self.rows[self.members[mi]].len,
+                Some(ks) => ks[mi].len(),
+            })
+            .collect();
+        let key_at = |mi: usize, i: usize| match self.sel_keys {
+            None => i,
+            Some(ks) => ks[mi][i],
+        };
+        let idx_range = |mi: usize, t0: usize, t1: usize| -> (usize, usize) {
+            match self.sel_keys {
+                None => (t0, t1.min(self.rows[self.members[mi]].len)),
+                Some(ks) => {
+                    let keys = &ks[mi];
+                    (
+                        keys.partition_point(|&t| t < t0),
+                        keys.partition_point(|&t| t < t1),
+                    )
+                }
+            }
+        };
+        let mut offs = vec![0usize; mcount];
+        let mut total_scores = 0usize;
+        for mi in 0..mcount {
+            offs[mi] = total_scores;
+            total_scores = total_scores.saturating_add(nkeys[mi].saturating_mul(h_n));
+        }
+        let mut saved: Option<Vec<f32>> =
+            if total_scores.saturating_mul(4) <= self.retain_budget_bytes {
+                Some(vec![0.0; total_scores])
+            } else {
+                None
+            };
+
+        // Pass 1: score max per (row, head) (+ retained scores when budgeted).
+        for t0 in (0..self.tk).step_by(DENSE_TILE_KEYS) {
+            let t1 = (t0 + DENSE_TILE_KEYS).min(self.tk);
+            let kvb = self.kv_block(t0, t1);
+            for (mi, &r) in self.members.iter().enumerate() {
+                let (i0, i1) = idx_range(mi, t0, t1);
+                for h in 0..h_n {
+                    let st = &mut state[mi * h_n + h];
+                    for i in i0..i1 {
+                        let s = self.score(&kvb, r, h, key_at(mi, i), t0);
+                        if let Some(sv) = saved.as_mut() {
+                            sv[offs[mi] + h * nkeys[mi] + i] = s;
+                        }
+                        st.max = st.max.max(s);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: exp-sum per (row, head), in ascending key order — the same
+        // sequential sum `softmax` computes. Skipped per head when the max is
+        // non-finite: `softmax` fills uniform there without summing.
+        for t0 in (0..self.tk).step_by(DENSE_TILE_KEYS) {
+            let t1 = (t0 + DENSE_TILE_KEYS).min(self.tk);
+            let kvb = if saved.is_none() {
+                Some(self.kv_block(t0, t1))
+            } else {
+                None
+            };
+            for (mi, &r) in self.members.iter().enumerate() {
+                let (i0, i1) = idx_range(mi, t0, t1);
+                for h in 0..h_n {
+                    let st = &mut state[mi * h_n + h];
+                    if !st.max.is_finite() {
+                        continue;
+                    }
+                    for i in i0..i1 {
+                        let s = match saved.as_ref() {
+                            Some(sv) => sv[offs[mi] + h * nkeys[mi] + i],
+                            // `kvb` is `Some` exactly when `saved` is `None`
+                            // (both are decided together above).
+                            None => {
+                                self.score(kvb.as_deref().unwrap_or(&[]), r, h, key_at(mi, i), t0)
+                            }
+                        };
+                        st.sum += (s - st.max).exp();
+                    }
+                }
+            }
+        }
+
+        // Pass 3: weighted values, ascending key order — the materialized
+        // loop's accumulation order, so every partial sum agrees bit-for-bit.
+        for t0 in (0..self.tk).step_by(DENSE_TILE_KEYS) {
+            let t1 = (t0 + DENSE_TILE_KEYS).min(self.tk);
+            let kvb = self.kv_block(t0, t1);
+            let kvb_head = c.qk_nope as usize + vh;
+            for (mi, &r) in self.members.iter().enumerate() {
+                let (i0, i1) = idx_range(mi, t0, t1);
+                for h in 0..h_n {
+                    let HeadScoreState { max, sum } = state[mi * h_n + h];
+                    let uniform = !max.is_finite() || !sum.is_finite() || sum <= 0.0;
+                    let cx = &mut ctx[(r * h_n + h) * vh..(r * h_n + h) * vh + vh];
+                    for i in i0..i1 {
+                        let t = key_at(mi, i);
+                        let s = match saved.as_ref() {
+                            Some(sv) => sv[offs[mi] + h * nkeys[mi] + i],
+                            None => self.score(&kvb, r, h, t, t0),
+                        };
+                        let a = if uniform {
+                            1.0 / nkeys[mi] as f32
+                        } else {
+                            (s - max).exp() / sum
+                        };
+                        let base = (t - t0) * h_n * kvb_head + h * kvb_head + c.qk_nope as usize;
+                        let vv = &kvb[base..base + vh];
+                        for d in 0..vh {
+                            cx[d] += a * vv[d];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Single-sequence dense core: `s_n` new queries from `pos_base`, each attending
@@ -2085,6 +2435,155 @@ mod tests {
         Ok(())
     }
 
+    /// The tiled dense path (long-context block reconstruction) must agree
+    /// bit-for-bit with the materialized path it replaces above the byte
+    /// budget — same block rows, same score order, same softmax, same
+    /// accumulation order. Both retention variants (scores saved vs
+    /// recomputed) are checked, at lengths straddling the tile boundary.
+    #[test]
+    fn tiled_dense_matches_materialized_bit_for_bit() -> Result<(), peregrine_core::Error> {
+        let c = cfg()?;
+        let w = make_weights(&c, 11);
+        let (hidden, h_n, qh, vh, kvl) = (
+            c.hidden as usize,
+            c.n_heads as usize,
+            c.qk_head as usize,
+            c.v_head as usize,
+            c.kv_lora as usize,
+        );
+        let mut r = Lcg(4242);
+        // Fill a 200-position cache through the public dense entry, then
+        // attend from synthetic queries (attend_dense_rows takes q directly).
+        let tk = 200;
+        let x: Vec<f32> = (0..tk * hidden).map(|_| r.f()).collect();
+        let mut cache = new_cache(&c);
+        mla_attention(&w.view(), &x, tk, 0, &mut cache, &c)?;
+        let rows: Vec<RowAttn<'_>> = [200usize, 129, 65, 64, 1]
+            .iter()
+            .map(|&n| cache.view_prefix(n))
+            .collect();
+        let s_n = rows.len();
+        let q: Vec<f32> = (0..s_n * h_n * qh).map(|_| r.f()).collect();
+        let owner = vec![0usize; s_n];
+
+        let want = attend_dense_rows(&w.view(), &q, &rows, &owner, &c, None);
+
+        // The fixture cache may be paged; gather exactly as the production
+        // path does for a non-contiguous span.
+        let mut lc_scratch: Vec<f32> = Vec::new();
+        let lc_all: &[f32] = match rows[0].lc.as_contiguous_f32(tk, kvl) {
+            Some(v) => v,
+            None => {
+                rows[0].lc.extend_f32(tk, kvl, &mut lc_scratch);
+                &lc_scratch
+            }
+        };
+        for retain_budget_bytes in [usize::MAX, 0] {
+            let mut got = vec![0f32; s_n * h_n * vh];
+            TiledDense {
+                w: &w.view(),
+                q: &q,
+                rows: &rows,
+                members: &[0, 1, 2, 3, 4],
+                lc_all,
+                tk,
+                cfg: &c,
+                retain_budget_bytes,
+                sel_keys: None,
+            }
+            .run(&mut got);
+            assert_eq!(got.len(), want.len());
+            for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "index {i} (retain={retain_budget_bytes})"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The tiled path over DSA-style sparse selections must also match the
+    /// materialized path bit for bit: same keys (sorted subsets), same
+    /// scores, same accumulation order. Rows mix a sparse selection, a
+    /// dense row (sel `None`), and a single-key selection across block
+    /// boundaries.
+    #[test]
+    fn tiled_sparse_matches_materialized_bit_for_bit() -> Result<(), peregrine_core::Error> {
+        let c = cfg()?;
+        let w = make_weights(&c, 13);
+        let (hidden, h_n, qh, vh, kvl) = (
+            c.hidden as usize,
+            c.n_heads as usize,
+            c.qk_head as usize,
+            c.v_head as usize,
+            c.kv_lora as usize,
+        );
+        let mut r = Lcg(777);
+        let tk = 200;
+        let x: Vec<f32> = (0..tk * hidden).map(|_| r.f()).collect();
+        let mut cache = new_cache(&c);
+        mla_attention(&w.view(), &x, tk, 0, &mut cache, &c)?;
+        let rows: Vec<RowAttn<'_>> = [200usize, 150, 70, 65]
+            .iter()
+            .map(|&n| cache.view_prefix(n))
+            .collect();
+        let s_n = rows.len();
+        let q: Vec<f32> = (0..s_n * h_n * qh).map(|_| r.f()).collect();
+        let owner = vec![0usize; s_n];
+        let sparse: Vec<usize> = (0..200).step_by(3).collect();
+        let sel: Vec<Option<Vec<usize>>> = vec![
+            Some(sparse.clone()),
+            None,
+            Some(vec![63, 64, 65]),
+            Some(vec![0]),
+        ];
+        let want = attend_dense_rows(&w.view(), &q, &rows, &owner, &c, Some(&sel));
+
+        let mut lc_scratch: Vec<f32> = Vec::new();
+        let lc_all: &[f32] = match rows[0].lc.as_contiguous_f32(tk, kvl) {
+            Some(v) => v,
+            None => {
+                rows[0].lc.extend_f32(tk, kvl, &mut lc_scratch);
+                &lc_scratch
+            }
+        };
+        // Resolved keys exactly as the materialized loop computes them.
+        let keys: Vec<Vec<usize>> = sel
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                Some(set) => set.iter().copied().filter(|&t| t < rows[i].len).collect(),
+                None => (0..rows[i].len).collect(),
+            })
+            .collect();
+        for retain_budget_bytes in [usize::MAX, 0] {
+            let mut got = vec![0f32; s_n * h_n * vh];
+            TiledDense {
+                w: &w.view(),
+                q: &q,
+                rows: &rows,
+                members: &[0, 1, 2, 3],
+                lc_all,
+                tk,
+                cfg: &c,
+                retain_budget_bytes,
+                sel_keys: Some(&keys),
+            }
+            .run(&mut got);
+            assert_eq!(got.len(), want.len());
+            for (i, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "index {i} (retain={retain_budget_bytes})"
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn absorb_approximates_dense() -> Result<(), peregrine_core::Error> {
         // absorb is an algebraic rearrangement of dense; they differ only by
@@ -2423,6 +2922,93 @@ mod tests {
     }
 
     #[test]
+    fn f8_kv_quarters_the_bytes_and_tracks_f32_closely() -> Result<(), peregrine_core::Error> {
+        // The f8 analogue of the f16 test above, with the cost stated as
+        // coarsely as it deserves: e4m3 has 3 mantissa bits against f16's
+        // 10, so per-element rounding is ~2^-4 — the assertions are a
+        // quarter of the bytes, outputs that actually differ, and cosine
+        // agreement with the f32 core (0.95 absorb / 0.85 dense; the dense
+        // core pays the int8-activation rescaling described in the f16
+        // test, on top of the coarser storage). If either cosine falls
+        // below its bar the element type is not a capacity lever, it is a
+        // quality cliff, and the knob should not survive review.
+        let c = cfg()?;
+        let w = make_weights(&c, 37);
+        let (hidden, kvl, qkr) = (c.hidden as usize, c.kv_lora as usize, c.qk_rope as usize);
+        let n = 6usize;
+        let mut r = Lcg(0xF16CA);
+        let x: Vec<f32> = (0..n * hidden).map(|_| r.f()).collect();
+
+        for dense in [true, false] {
+            let mut wide = LayerKv::new(kvl, qkr);
+            let want = attend_either(dense, &w.view(), &x, n, 0, &mut wide, &c)?;
+            let mut narrow = LayerKv::with_dtype(kvl, qkr, KvDtype::F8);
+            let got = attend_either(dense, &w.view(), &x, n, 0, &mut narrow, &c)?;
+
+            assert_eq!(narrow.dtype(), KvDtype::F8);
+            assert_eq!(
+                narrow.bytes() * 4,
+                wide.bytes(),
+                "f8 must be exactly a quarter of the f32 bytes"
+            );
+            assert_eq!(narrow.len(), wide.len());
+
+            let dot: f32 = want.iter().zip(&got).map(|(p, q)| p * q).sum();
+            let nw: f32 = want.iter().map(|p| p * p).sum::<f32>().sqrt();
+            let ng: f32 = got.iter().map(|q| q * q).sum::<f32>().sqrt();
+            let cos = dot / (nw * ng).max(1e-30);
+            let bar = if dense { 0.85 } else { 0.95 };
+            assert!(
+                cos > bar,
+                "dense={dense}: f8 cosine {cos} must clear {bar} (want/got norms {nw}/{ng})"
+            );
+            assert!(
+                want.iter()
+                    .zip(&got)
+                    .any(|(p, q)| p.to_bits() != q.to_bits()),
+                "dense={dense}: f8 storage must actually round, or this proves nothing"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_f8_prefix_is_shared_verbatim_not_re_rounded() -> Result<(), peregrine_core::Error> {
+        // Same property as the f16 sharing test, at the narrower type:
+        // freezing copies stored bytes, so an f8 prefix continuing on a
+        // shared cache is bit-identical to continuing on the original.
+        let c = cfg()?;
+        let w = make_weights(&c, 41);
+        let (hidden, kvl, qkr) = (c.hidden as usize, c.kv_lora as usize, c.qk_rope as usize);
+        let (n, m) = (5usize, 3usize);
+        let mut r = Lcg(0x5EED16);
+        let x: Vec<f32> = (0..(n + m) * hidden).map(|_| r.f()).collect();
+
+        let mut src = LayerKv::with_dtype(kvl, qkr, KvDtype::F8);
+        mla_attention_absorb(&w.view(), &x[..n * hidden], n, 0, &mut src, &c)?;
+        let entry = src.clone_prefix(n);
+        assert_eq!(entry.dtype(), KvDtype::F8);
+        assert_eq!(entry.bytes(), src.bytes());
+        assert_eq!(
+            span_rows(entry.lc_span(n), n, kvl),
+            span_rows(src.lc_span(n), n, kvl),
+            "lc copied verbatim"
+        );
+
+        let mut shared = entry.clone_prefix(n);
+        let via_shared = mla_attention_absorb(&w.view(), &x[n * hidden..], m, n, &mut shared, &c)?;
+        let via_own = mla_attention_absorb(&w.view(), &x[n * hidden..], m, n, &mut src, &c)?;
+        for (k, (a, b)) in via_own.iter().zip(&via_shared).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "output {k}: sharing an f8 prefix moved a bit"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_narrowed_prefix_is_shared_verbatim_not_re_rounded() -> Result<(), peregrine_core::Error> {
         // Freezing a prefix copies the *stored* elements. Decoding and
         // re-encoding would be idempotent for f16 today, but it would make the
@@ -2563,7 +3149,7 @@ mod tests {
                     "reads back exactly what was written"
                 )
             }
-            KvBuf::F16(_) => return Err("dtype must round-trip"),
+            KvBuf::F16(_) | KvBuf::F8(_) => return Err("dtype must round-trip"),
         }
         Ok(())
     }
@@ -2623,6 +3209,7 @@ mod tests {
         let large_cap = match &large {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
+            KvBuf::F8(v) => v.capacity(),
         };
         pool.give(small);
         pool.give(large);
@@ -2632,6 +3219,7 @@ mod tests {
         let got_cap = match &got {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
+            KvBuf::F8(v) => v.capacity(),
         };
         assert_eq!(
             got_cap, large_cap,

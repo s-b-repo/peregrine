@@ -288,10 +288,59 @@ impl QtView<'_> {
         }
     }
 
+    /// Fallible [`Self::dequant_row_into`]: every index the dequantizer would
+    /// otherwise default to zero (missing scale, packed byte past the buffer,
+    /// short output, unsupported format) is an `Err` naming the row, because
+    /// a zeroed row in an offline measurement reads as a real weight and
+    /// silently corrupts the number being measured. Offline tools that read
+    /// untrusted containers must use this; the infallible form remains for
+    /// callers whose ranges are established by construction.
+    pub fn try_dequant_row_into(&self, row: usize, out: &mut [f32]) -> Result<(), crate::Error> {
+        if out.len() < self.i {
+            return Err(crate::Error::Format(format!(
+                "dequant row {row}: output buffer holds {} floats, row needs {}",
+                out.len(),
+                self.i
+            )));
+        }
+        let Some(rb) = Self::row_bytes(self.fmt, self.i) else {
+            return Err(crate::Error::Format(format!(
+                "dequant row {row}: format {:?} has no packed row layout",
+                self.fmt
+            )));
+        };
+        let need_q = rb.checked_mul(row + 1).ok_or_else(|| {
+            crate::Error::Format(format!("dequant row {row}: packed size overflow"))
+        })?;
+        if need_q > self.q.len() {
+            return Err(crate::Error::Format(format!(
+                "dequant row {row}: packed data ends at {} bytes, row needs {need_q}",
+                self.q.len()
+            )));
+        }
+        let ng = |group: usize| self.i.div_ceil(group.max(1));
+        let need_scales = match self.fmt {
+            QtFmt::Int8 | QtFmt::Int4 | QtFmt::Int2 => row + 1,
+            QtFmt::Int4Grouped => (row + 1) * ng(self.gs),
+            QtFmt::Int2G64 => (row + 1) * ng(I2G_GROUP) * 2,
+            QtFmt::Int3G64 => (row + 1) * ng(I3_GROUP),
+            QtFmt::F32 | QtFmt::Unknown => 0,
+        };
+        if need_scales > self.scale.len() {
+            return Err(crate::Error::Format(format!(
+                "dequant row {row}: scales end at {}, row needs {need_scales}",
+                self.scale.len()
+            )));
+        }
+        self.dequant_row_into(row, out);
+        Ok(())
+    }
+
     /// Dequantize row `row` into `out` (which must hold at least `i` floats; a
     /// shorter buffer is left untouched, matching `QtWeight::dequant_row_into`).
     /// Out-of-range indices produce zeros rather than a panic — an offline tool
-    /// reading a malformed container should report, not abort.
+    /// reading a malformed container should report, not abort. Prefer
+    /// [`Self::try_dequant_row_into`] anywhere the container is untrusted.
     pub fn dequant_row_into(&self, row: usize, out: &mut [f32]) {
         if out.len() < self.i {
             return;

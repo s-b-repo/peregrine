@@ -167,6 +167,12 @@ struct Slot {
     /// the same reason `ever_hit` is: the payload is a fresh fetch and its
     /// predecessor's popularity is not evidence about it.
     heat: u32,
+    /// Segmented-cache membership (`COLI_CACHE_GHOST`): a first-touch slot sits
+    /// in the probationary segment until a hit promotes it, so an unproven
+    /// newcomer cannot flush a proven hot slot on its own admission. Always
+    /// `false` when the ghost gate is off — the historical single-segment
+    /// behaviour, unchanged bit for bit.
+    probation: bool,
 }
 
 /// Lock-free residency hint over currently-resident `(layer, expert)` keys: a
@@ -403,6 +409,36 @@ pub struct WarmCache {
     /// Bounded by cache churn, and entries leave on their re-read, so this
     /// cannot grow without the corresponding reads happening.
     evicted_since_load: std::collections::HashSet<(u32, u32)>,
+    /// Whether the segmented probationary segment + ghost admission is on
+    /// (`COLI_CACHE_GHOST=1`). Off = the historical policy, unchanged bit for
+    /// bit: no slot is ever probationary and no ghost is ever recorded.
+    /// Fixed at construction unless overridden by [`Self::with_ghost`].
+    ghost_on: bool,
+    /// Ghost entries: metadata-only records of evicted keys (key -> insertion
+    /// clock), bounded by `ghost_max` in FIFO order. A re-touch of a ghosted
+    /// key admits straight to the hot segment instead of probation — the
+    /// eviction already proved the key was resident once, and a second
+    /// probation would just re-litigate that. Empty whenever `ghost_on` is
+    /// off, and disjoint from the resident map by construction (a key leaves
+    /// the ghost set on readmission and enters it only on eviction).
+    ghosts: std::collections::HashMap<(u32, u32), u64>,
+    /// Ghost keys in insertion order, oldest first — the FIFO the bound trims
+    /// from. Kept 1:1 with `ghosts` so the oldest ghost is O(1) to name.
+    ghost_order: std::collections::VecDeque<(u32, u32)>,
+    /// Cap on retained ghosts (`GHOST_MAX_DEFAULT` unless overridden).
+    ghost_max: usize,
+    /// Resident bytes currently held by probationary slots. Maintained
+    /// incrementally on every admission, refresh, promotion, recompression
+    /// and removal, so it always equals the sum of `bytes` over probationary
+    /// slots — the invariant the segment's soft budget story rests on.
+    probation_bytes: usize,
+    /// Admissions that re-touched a ghost and so entered hot directly.
+    pub ghost_admissions: u64,
+    /// Probationary slots evicted under budget pressure — first touches that
+    /// never earned a hit, shed before any promoted (hot) slot.
+    pub probation_evictions: u64,
+    /// Ghosts dropped to keep the ghost set within `ghost_max`.
+    pub ghost_evictions: u64,
 }
 
 /// Hits between `tier::decay` sweeps under `COLI_CACHE_LFRU`. A constant rather
@@ -422,6 +458,13 @@ const JOINT_PAIR_MIN_COUNT: u32 = 8;
 /// quantum (`heat << 8`), so the bonus reorders within a recency/heat class
 /// but never outranks genuine heat.
 const JOINT_BONUS_CAP: u32 = 255;
+
+/// Default cap on retained ghost entries under `COLI_CACHE_GHOST`. A ghost is
+/// a key and a clock — a few dozen bytes, no slab — so 8192 of them cost well
+/// under a megabyte of metadata while covering several full cache turnovers
+/// of a few-thousand-slot working set. Larger would only remember evictions
+/// the resident set has long since churned past.
+pub const GHOST_MAX_DEFAULT: usize = 8192;
 
 /// The reserved top of the eviction-protection scale: a slot at this priority is
 /// chosen as a victim only when nothing else is resident.
@@ -458,6 +501,10 @@ impl WarmCache {
             std::env::var("COLI_JOINT_EVICTION").as_deref(),
             Ok("1") | Ok("true")
         );
+        let ghost = matches!(
+            std::env::var("COLI_CACHE_GHOST").as_deref(),
+            Ok("1") | Ok("true")
+        );
         WarmCache {
             lfru,
             sweep,
@@ -489,6 +536,14 @@ impl WarmCache {
             compressed_bytes_seen: 0,
             rereads_after_eviction: 0,
             evicted_since_load: std::collections::HashSet::new(),
+            ghost_on: ghost,
+            ghosts: HashMap::new(),
+            ghost_order: std::collections::VecDeque::new(),
+            ghost_max: GHOST_MAX_DEFAULT,
+            probation_bytes: 0,
+            ghost_admissions: 0,
+            probation_evictions: 0,
+            ghost_evictions: 0,
         }
     }
 
@@ -513,6 +568,34 @@ impl WarmCache {
     /// [`Self::with_lfru`]: the env is process-global.
     pub fn with_joint(mut self, on: bool) -> WarmCache {
         self.joint_eviction = on;
+        self
+    }
+
+    /// Override the `COLI_CACHE_GHOST` gate, for the same reason as
+    /// [`Self::with_lfru`]: the env is process-global and the test binary is
+    /// threaded. Turning it off restores the historical invariant directly —
+    /// probationary flags cleared and the ghost set dropped — rather than
+    /// leaving resident slots half-segmented under a gate that no longer
+    /// ranks them.
+    pub fn with_ghost(mut self, on: bool) -> WarmCache {
+        self.ghost_on = on;
+        if !on {
+            self.probation_bytes = 0;
+            self.ghosts.clear();
+            self.ghost_order.clear();
+            for slot in self.map.values_mut() {
+                slot.probation = false;
+            }
+        }
+        self
+    }
+
+    /// Override the ghost cap (default [`GHOST_MAX_DEFAULT`]). If the new cap
+    /// is below the already-retained ghost count, the oldest ghosts are
+    /// trimmed now (counted in `ghost_evictions`, like any other trim).
+    pub fn with_ghost_max(mut self, n: usize) -> WarmCache {
+        self.ghost_max = n;
+        self.trim_ghosts();
         self
     }
 
@@ -590,6 +673,12 @@ impl WarmCache {
         }
         let saved = slot.bytes - new_bytes;
         self.used = self.used.saturating_sub(saved);
+        // The probationary charge tracks the resident footprint like `used`
+        // does, or a recompressed probationary slot would overstate the
+        // segment until it happened to be promoted or evicted.
+        if slot.probation {
+            self.probation_bytes = self.probation_bytes.saturating_sub(saved);
+        }
         slot.bytes = new_bytes;
         slot.data = SlotBytes::Compressed(Arc::new(compressed));
         saved
@@ -690,9 +779,21 @@ impl WarmCache {
             return None;
         }
         let now = self.clock;
-        let (hit, first_prefetch_hit) = match self.map.get_mut(&key) {
+        let (hit, first_prefetch_hit, promoted_bytes) = match self.map.get_mut(&key) {
             Some(slot) => {
                 slot.used = now;
+                // Promotion out of the probationary segment: the first hit is
+                // the evidence a first-touch slot was missing, so it joins the
+                // hot segment here — under the gate the flag is only ever set
+                // on a probationary slot, and with the gate off it is always
+                // false, so this costs one branch on the historical path. The
+                // byte charge is handed back after the borrow ends below.
+                let promoted_bytes = if slot.probation {
+                    slot.probation = false;
+                    slot.bytes
+                } else {
+                    0
+                };
                 // Frequency half of LFRU. Bumped unconditionally, not under the
                 // `lfru` gate: the counter costs one add on a path that is about
                 // to hand out an expert slab, and gating it would make the
@@ -706,13 +807,16 @@ impl WarmCache {
                     SlotBytes::Raw(s) => CacheHit::Raw(s.clone()),
                     SlotBytes::Compressed(c) => CacheHit::Compressed(Arc::clone(c)),
                 };
-                (hit, first)
+                (hit, first, promoted_bytes)
             }
             None => {
                 self.misses += 1;
                 return None;
             }
         };
+        if promoted_bytes > 0 {
+            self.probation_bytes = self.probation_bytes.saturating_sub(promoted_bytes);
+        }
         self.hits += 1;
         self.maybe_decay_heat();
         if first_prefetch_hit {
@@ -736,6 +840,13 @@ impl WarmCache {
         self.misses += 1;
         if let Some(s) = self.map.remove(&key) {
             self.used = self.used.saturating_sub(s.bytes);
+            // Corruption is not an eviction (mirroring `evicted_since_load`):
+            // the probationary charge is handed back, but no ghost is recorded
+            // and no probation eviction is counted — the key was not shed
+            // under pressure, its payload was bad.
+            if s.probation {
+                self.probation_bytes = self.probation_bytes.saturating_sub(s.bytes);
+            }
             self.hint.remove(key);
         }
     }
@@ -883,6 +994,15 @@ impl WarmCache {
         // attribution window closes here rather than counting every resident
         // key as "evicted".
         self.evicted_since_load.clear();
+        // Same for the segmented cache: residents leave without becoming
+        // ghosts, the probationary charge drops with the map it summed, and
+        // the segment counters zero with the rest above.
+        self.probation_bytes = 0;
+        self.ghosts.clear();
+        self.ghost_order.clear();
+        self.ghost_admissions = 0;
+        self.probation_evictions = 0;
+        self.ghost_evictions = 0;
     }
 
     /// Insert (or refresh) an expert slab streamed on the **critical path**,
@@ -1003,6 +1123,16 @@ impl WarmCache {
                     .used
                     .saturating_sub(slot.bytes)
                     .saturating_add(incoming);
+                // A refresh keeps the slot's segment: re-fetching a probationary
+                // slab does not promote it (no hit has served it yet), and
+                // re-fetching a hot one does not demote it. Only the byte
+                // charge follows the new footprint, while still probationary.
+                if slot.probation {
+                    self.probation_bytes = self
+                        .probation_bytes
+                        .saturating_sub(slot.bytes)
+                        .saturating_add(incoming);
+                }
                 slot.bytes = incoming;
                 slot.data = slot_data;
                 slot.used = now;
@@ -1014,6 +1144,23 @@ impl WarmCache {
                 false
             }
             None => {
+                // Segment assignment for a genuinely new key. With the gate
+                // off this is the historical `false`. With it on, a first
+                // touch enters probation — unless the key is a known ghost,
+                // in which case the earlier residency is the evidence and the
+                // slot admits straight to hot, consuming the ghost (`take_ghost`
+                // keeps the resident/ghost sets disjoint).
+                let probation = if !self.ghost_on {
+                    false
+                } else if self.take_ghost(key) {
+                    self.ghost_admissions += 1;
+                    false
+                } else {
+                    true
+                };
+                if probation {
+                    self.probation_bytes = self.probation_bytes.saturating_add(incoming);
+                }
                 self.used = self.used.saturating_add(incoming);
                 self.map.insert(
                     key,
@@ -1025,6 +1172,7 @@ impl WarmCache {
                         ever_hit: false,
                         prio: 0,
                         heat: 0,
+                        probation,
                     },
                 );
                 true
@@ -1159,6 +1307,49 @@ impl WarmCache {
         self.map.get(&key).map(|s| s.prio).unwrap_or(0)
     }
 
+    /// Trim the ghost set to `ghost_max`, dropping the oldest insertions
+    /// first. Each drop is a `ghost_evictions` count — a ghost that aged out
+    /// before its key was re-touched is an eviction of metadata, and counting
+    /// it keeps the set's churn observable rather than silent.
+    fn trim_ghosts(&mut self) {
+        while self.ghosts.len() > self.ghost_max {
+            let Some(oldest) = self.ghost_order.pop_front() else {
+                break;
+            };
+            if self.ghosts.remove(&oldest).is_some() {
+                self.ghost_evictions += 1;
+            }
+        }
+    }
+
+    /// Record a just-evicted key as a ghost (metadata only, no slab). No-op
+    /// with the gate off, so the historical path records nothing. A key
+    /// already ghosted — unreachable while the resident/ghost disjointness
+    /// invariant holds, but cheap to defend — is refreshed to the back of the
+    /// FIFO rather than duplicated in `ghost_order`.
+    fn record_ghost(&mut self, key: (u32, u32)) {
+        if !self.ghost_on {
+            return;
+        }
+        if self.ghosts.contains_key(&key) {
+            self.ghost_order.retain(|k| *k != key);
+        }
+        let now = self.clock;
+        self.ghosts.insert(key, now);
+        self.ghost_order.push_back(key);
+        self.trim_ghosts();
+    }
+
+    /// Drop `key`'s ghost entry — on ghost readmission the slab is resident
+    /// again, and a key must never be both. Returns whether a ghost existed.
+    fn take_ghost(&mut self, key: (u32, u32)) -> bool {
+        if self.ghosts.remove(&key).is_none() {
+            return false;
+        }
+        self.ghost_order.retain(|k| *k != key);
+        true
+    }
+
     /// Halve every slot's hit frequency once per [`LFRU_DECAY_HITS`] hits, so the
     /// LFRU score reflects recent popularity rather than a lifetime total. Without
     /// it a slab that was hot during one phase outranks everything forever and the
@@ -1216,10 +1407,16 @@ impl WarmCache {
                 }
                 if let Some(s) = self.map.remove(&k) {
                     self.used = self.used.saturating_sub(s.bytes);
+                    if s.probation {
+                        self.probation_bytes = self.probation_bytes.saturating_sub(s.bytes);
+                        self.probation_evictions += 1;
+                    }
                     self.hint.remove(k);
                     // The negative-TTL pass is an eviction too: a re-read of this
-                    // key counts against the ledger's re-read column.
+                    // key counts against the ledger's re-read column — and, by
+                    // the same token, the key leaves a ghost behind.
                     self.evicted_since_load.insert(k);
+                    self.record_ghost(k);
                     if s.from_prefetch && !s.ever_hit {
                         self.prefetch_wasted += 1;
                     }
@@ -1257,10 +1454,25 @@ impl WarmCache {
             // otherwise pick a hash-order-dependent victim. `used` breaks it
             // deterministically, and the historical arms pass 0 so their tuple is
             // ordered exactly as before.
+            //
+            // Under `COLI_CACHE_GHOST` a probationary segment rank sits
+            // between priority and `rank`: within one priority class an
+            // unproven first-touch slot is always a victim before a promoted
+            // one, whatever recency/LFRU/sweep would otherwise say. Priority
+            // stays primary, so a pin (`PIN_PRIORITY`) is still last even if
+            // the pinned slot somehow sits in probation, and the negative-TTL
+            // pass above keeps its existing precedence untouched. With the
+            // gate off the rank is a constant (no slot is probationary), so
+            // the tuple orders exactly as before. There is deliberately no
+            // separate probation-budget admission refusal (no budget/4-style
+            // cap enforced at insert): when the cache is full this rank is
+            // the mechanism that sheds probation first, and a second gate
+            // would only drift out of sync with it.
             let lfru = self.lfru;
             let sweep = self.sweep;
             let clock = self.clock as u32;
             let joint = self.joint_eviction;
+            let ghost_on = self.ghost_on;
             let victim = self
                 .map
                 .iter()
@@ -1295,16 +1507,26 @@ impl WarmCache {
                     } else {
                         (s.used, 0)
                     };
-                    (s.prio, rank, tie)
+                    // Probationary slots sort as victims first within their
+                    // priority class (0 < 1); see the ordering note above.
+                    let probation_rank = if ghost_on && s.probation { 0 } else { 1 };
+                    (s.prio, probation_rank, rank, tie)
                 })
                 .map(|(k, _)| *k);
             let Some(vk) = victim else { break };
             if let Some(s) = self.map.remove(&vk) {
                 self.used = self.used.saturating_sub(s.bytes);
+                if s.probation {
+                    self.probation_bytes = self.probation_bytes.saturating_sub(s.bytes);
+                    self.probation_evictions += 1;
+                }
                 self.hint.remove(vk);
                 // The ledger's re-read column keys off this set: a later disk
                 // read of `vk` is then counted as a re-read after eviction.
+                // The ghost set keys off the same event for the same reason:
+                // only a real eviction earns a ghost admission later.
                 self.evicted_since_load.insert(vk);
+                self.record_ghost(vk);
                 if s.from_prefetch && !s.ever_hit {
                     self.prefetch_wasted += 1;
                 }
@@ -2209,5 +2431,218 @@ mod tests {
             !on.contains((7, 0)),
             "an unpartnered LRU slot gets no survival bonus"
         );
+    }
+
+    /// Segmented cache (`COLI_CACHE_GHOST`): first-touch slabs sit in
+    /// probation and are shed before a promoted (hit-proven) slab, even when
+    /// the promoted slab is the older of the two — the exact inversion of
+    /// plain recency, and the point of the segment.
+    #[test]
+    fn probation_first() {
+        // Budget fits four 36-byte slabs. A and B enter in probation; the
+        // hit on A promotes it, and C and D then enter in probation too.
+        let mut c = WarmCache::new(4 * 36).with_ghost(true);
+        c.insert((0, 0), slab(10, 2));
+        c.insert((0, 1), slab(10, 2));
+        assert!(c.get((0, 0)).is_some());
+        c.insert((0, 2), slab(10, 2));
+        c.insert((0, 3), slab(10, 2));
+        // Force three evictions. A is now *older* than C and D (its hit
+        // predates both inserts), so every recency-only policy takes A
+        // first; the segment must take the probationary B, C, D instead.
+        c.insert((0, 4), slab(10, 2)); // E — evicts probationary B
+        c.insert((0, 5), slab(10, 2)); // F — evicts probationary C
+        c.insert((0, 6), slab(10, 2)); // G — evicts probationary D
+        assert!(c.contains((0, 0)), "promoted A survives behind C and D");
+        assert!(!c.contains((0, 2)), "probationary C is evicted before A");
+        assert!(!c.contains((0, 3)), "probationary D is evicted before A");
+        assert!(!c.contains((0, 1)), "probationary B is evicted before A");
+        assert_eq!(
+            c.probation_evictions, 3,
+            "each probationary shed is counted"
+        );
+        assert_eq!(
+            c.probation_bytes,
+            3 * 36,
+            "only the three surviving probation slabs (E, F, G) are charged"
+        );
+    }
+
+    /// A re-touch of a ghosted key admits straight to hot: it survives the
+    /// eviction round that sheds its probationary peer, which a plain
+    /// first-touch admission would not.
+    #[test]
+    fn ghost_readmission() {
+        // Budget fits two 36-byte slabs.
+        let mut c = WarmCache::new(2 * 36).with_ghost(true);
+        c.insert((0, 0), slab(10, 2)); // A — probation
+        assert!(c.get((0, 0)).is_some()); // promote A
+        c.insert((0, 1), slab(10, 2)); // B — probation
+        c.insert((0, 2), slab(10, 2)); // C — probation; sheds B, ghosts it
+        assert!(!c.contains((0, 1)), "B was the probationary victim");
+        assert!(c.contains((0, 0)) && c.contains((0, 2)));
+        assert!(
+            c.ghosts.contains_key(&(0, 1)),
+            "the evicted B leaves a metadata-only ghost"
+        );
+
+        // Re-touch B: ghost admission (hot, not probation). The victim this
+        // insert needs is probationary C — not promoted A, not ghost-born B.
+        c.insert((0, 1), slab(10, 2));
+        assert_eq!(c.ghost_admissions, 1, "the re-touch consumed the ghost");
+        assert!(
+            !c.ghosts.contains_key(&(0, 1)),
+            "a resident key is never also a ghost"
+        );
+        assert!(c.contains((0, 1)));
+        assert!(
+            !c.contains((0, 2)),
+            "probationary C is shed before promoted A and ghost-readmitted B"
+        );
+
+        // Behavioural proof B entered hot: the next insert must take the
+        // oldest *non-probationary* slot (A, by recency). Had B re-entered
+        // in probation it would have been the victim here instead.
+        c.insert((0, 3), slab(10, 2)); // D — probation, kept
+        assert!(
+            c.contains((0, 1)),
+            "ghost-readmitted B survives a round that sheds a probation peer"
+        );
+        assert!(!c.contains((0, 0)), "…at the expense of the older hot A");
+        assert!(c.contains((0, 3)));
+        assert_eq!(
+            c.map.get(&(0, 1)).map(|s| s.probation),
+            Some(false),
+            "and the flag agrees with the behaviour"
+        );
+    }
+
+    /// The ghost set is bounded: cycling more evictions than the cap keeps
+    /// `ghosts.len() <= ghost_max`, trims oldest-first, and counts the trim.
+    #[test]
+    fn ghost_bounded() {
+        // Budget fits exactly one slab, so every insert after the first
+        // evicts its predecessor — ten inserts, nine ghost recordings.
+        let mut c = WarmCache::new(36).with_ghost(true).with_ghost_max(4);
+        for e in 0..10u32 {
+            c.insert((0, e), slab(10, 2));
+        }
+        assert!(c.ghosts.len() <= 4, "ghost set must stay within its cap");
+        assert_eq!(c.ghosts.len(), 4, "the cap is met, not undershot");
+        assert_eq!(
+            c.ghost_order.len(),
+            c.ghosts.len(),
+            "the FIFO stays 1:1 with the ghost map"
+        );
+        assert!(c.ghost_evictions > 0, "trimmed ghosts are counted");
+        assert_eq!(
+            c.ghost_evictions, 5,
+            "nine recordings minus four retained is five trims"
+        );
+        assert!(c.contains((0, 9)), "the last admission is resident");
+        assert!(
+            !c.ghosts.contains_key(&(0, 0)),
+            "the oldest ghost is the one trimmed first"
+        );
+    }
+
+    /// With the gate off the cache is the historical one: nothing is
+    /// probationary, no ghost is recorded on eviction, and no segment
+    /// counter moves — the cycle below would ghost (0,0) if it were on.
+    #[test]
+    fn off_by_default() {
+        let mut c = WarmCache::new(2 * 36).with_ghost(false);
+        c.insert((0, 0), slab(10, 2));
+        c.insert((0, 1), slab(10, 2));
+        c.insert((0, 2), slab(10, 2)); // evicts LRU (0,0), as always
+        assert!(!c.contains((0, 0)));
+        assert!(c.ghosts.is_empty() && c.ghost_order.is_empty());
+        assert_eq!(c.ghost_admissions, 0);
+        assert_eq!(c.probation_evictions, 0);
+        assert_eq!(c.ghost_evictions, 0);
+        assert_eq!(c.probation_bytes, 0);
+        assert!(
+            c.map.values().all(|s| !s.probation),
+            "no slot is ever probationary with the gate off"
+        );
+    }
+
+    /// The segment byte accounting must track the resident set exactly
+    /// through every transition — admission, refresh at a new size,
+    /// promotion, eviction, recompression and `clear()` — and the headline
+    /// `used <= budget` invariant must survive segmentation untouched.
+    #[test]
+    fn budget_invariant() {
+        fn check(c: &WarmCache) {
+            let probation_sum: usize = c
+                .map
+                .values()
+                .filter(|s| s.probation)
+                .map(|s| s.bytes)
+                .sum();
+            assert_eq!(
+                c.probation_bytes, probation_sum,
+                "probation charge must equal the probationary residents"
+            );
+            assert!(
+                c.probation_bytes <= c.used(),
+                "the segment cannot outweigh the cache holding it"
+            );
+            assert!(
+                c.used() <= c.budget(),
+                "used {} must stay within budget {}",
+                c.used(),
+                c.budget()
+            );
+            assert_eq!(
+                c.ghost_order.len(),
+                c.ghosts.len(),
+                "ghost FIFO and map stay 1:1"
+            );
+        }
+
+        // Budget fits four 36-byte slabs.
+        let mut c = WarmCache::new(4 * 36).with_ghost(true);
+        c.insert((0, 0), slab(10, 2)); // A probation — charged 36
+        check(&c);
+        c.insert((0, 1), slab(10, 2)); // B probation — charged 72 total
+        check(&c);
+        c.insert((0, 1), slab(20, 2)); // refresh B at 66 bytes, still probation
+        check(&c);
+        assert!(c.get((0, 0)).is_some()); // promote A — charge drops by 36
+        check(&c);
+        c.insert((0, 2), slab(10, 2)); // C probation
+        check(&c);
+        c.insert((0, 3), slab(10, 2)); // D probation; sheds B (probation, 66)
+        check(&c);
+        c.insert((0, 4), slab(10, 2)); // E probation; exactly full, no eviction
+        check(&c);
+        c.insert((0, 5), slab(10, 2)); // F probation; sheds C (probation, 36)
+        check(&c);
+
+        // Recompression of a probationary slot hands the saved bytes back
+        // out of the segment charge, like it does out of `used`.
+        let mut rc = WarmCache::new(1 << 20).with_ghost(true);
+        rc.insert((0, 0), patterned_slab(4096, 128));
+        check(&rc);
+        assert_eq!(rc.probation_bytes, rc.used());
+        let saved = rc.recompress_one_cold();
+        assert!(saved > 0, "the patterned slab must compress");
+        check(&rc);
+        assert!(
+            rc.map.get(&(0, 0)).is_some_and(|s| s.probation),
+            "recompression shrinks a probationary slot without promoting it"
+        );
+
+        // `clear()` drops the segment charge, the ghosts and the counters
+        // with everything else — and records no ghosts for the residents
+        // it drops, exactly as it records no re-reads for them.
+        c.clear();
+        check(&c);
+        assert_eq!(c.probation_bytes, 0);
+        assert!(c.ghosts.is_empty() && c.ghost_order.is_empty());
+        assert_eq!(c.ghost_admissions, 0);
+        assert_eq!(c.probation_evictions, 0);
+        assert_eq!(c.ghost_evictions, 0);
     }
 }

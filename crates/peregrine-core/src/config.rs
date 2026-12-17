@@ -314,11 +314,20 @@ impl Cfg {
             None => {}
             Some(other) => {
                 return Err(Error::Format(format!(
-                    "config: model_type \"{other}\" is not supported (glm/deepseek MLA-MoE, glm5_next KDA+MLA-MoE, qwen3 dense-GQA, or qwen3_5 hybrid)"
+                    "config: model_type \"{other}\" is not supported (glm/deepseek MLA-MoE, glm5_next KDA+MLA-MoE, qwen3 dense-GQA, qwen3_5 hybrid, qwen4_exp, or step5)"
                 )))
             }
         }
         let n_layers = gi(root, "num_hidden_layers");
+        // Range-check BEFORE the `idx_type` allocation below: `vec![false; n]`
+        // with a hostile `n_layers` (e.g. i64::MAX) aborts on allocation failure
+        // instead of returning the `Err` `validate()` would produce — the same
+        // [1,128] bounds `validate()` enforces, applied at the first use.
+        if !(1..=128).contains(&n_layers) {
+            return Err(Error::Format(format!(
+                "config: num_hidden_layers={n_layers} is outside [1,128]"
+            )));
+        }
 
         // stop tokens: eos_token_id is a scalar or an array. Every listed id is
         // kept — truncating the list would let generation run past a stop token
@@ -762,6 +771,13 @@ impl Cfg {
     /// with zeros that would trip bounds checks or divide-by-zero downstream.
     fn from_json_gqa(root: &Value) -> Result<Cfg, Error> {
         let n_layers = gi(root, "num_hidden_layers");
+        // Same pre-allocation range check as the GLM parse: the `idx_type`
+        // vector is sized by this before `validate_gqa()` runs.
+        if !(1..=128).contains(&n_layers) {
+            return Err(Error::Format(format!(
+                "config: num_hidden_layers={n_layers} is outside [1,128]"
+            )));
+        }
         let hidden = gi(root, "hidden_size");
         let n_heads = gi(root, "num_attention_heads");
         let n_kv_heads = match gi(root, "num_key_value_heads") {
@@ -1241,6 +1257,13 @@ impl Cfg {
 
     fn from_json_glm5next(root: &Value) -> Result<Cfg, Error> {
         let n_layers = gi(root, "num_hidden_layers");
+        // Same pre-allocation range check as the GLM parse: `n` sizes the
+        // per-layer schedule vectors built below, before any validation runs.
+        if !(1..=128).contains(&n_layers) {
+            return Err(Error::Format(format!(
+                "config: num_hidden_layers={n_layers} is outside [1,128]"
+            )));
+        }
         let n = n_layers.max(0) as usize;
 
         let mut stop_ids = Vec::new();
@@ -1899,6 +1922,41 @@ mod tests {
         j["model_type"] = serde_json::json!("qwen4_exp_unknown");
         assert!(Cfg::from_json(&j).is_err());
         Ok(())
+    }
+
+    /// A hostile `num_hidden_layers` must be an `Err`, not an allocation abort:
+    /// the GLM/GQA/GLM-5-Next parsers size a Vec by it before `validate()` runs,
+    /// so the range check has to precede that allocation (i64::MAX used to
+    /// SIGABRT the process instead of erroring).
+    #[test]
+    fn hostile_num_hidden_layers_is_an_error_not_an_abort() {
+        for value in [
+            serde_json::json!(i64::MAX),
+            serde_json::json!(0),
+            serde_json::json!(-3),
+        ] {
+            let mut j = tiny_json();
+            j["num_hidden_layers"] = value.clone();
+            assert!(
+                Cfg::from_json(&j).is_err(),
+                "GLM parse accepted num_hidden_layers={value}"
+            );
+            let mut g = tiny_json();
+            g["model_type"] = serde_json::json!("qwen3");
+            g["num_hidden_layers"] = value.clone();
+            g["rope_theta"] = serde_json::json!(10000.0);
+            assert!(
+                Cfg::from_json(&g).is_err(),
+                "GQA parse accepted num_hidden_layers={value}"
+            );
+            let mut n = tiny_json();
+            n["model_type"] = serde_json::json!("glm5_next");
+            n["num_hidden_layers"] = value.clone();
+            assert!(
+                Cfg::from_json(&n).is_err(),
+                "glm5_next parse accepted num_hidden_layers={value}"
+            );
+        }
     }
 
     #[test]

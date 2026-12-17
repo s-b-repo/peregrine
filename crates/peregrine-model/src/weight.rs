@@ -83,6 +83,13 @@ fn landing(nb: usize, aligned: bool) -> Bytes {
 }
 
 /// One quantized weight matrix `[O, I]`.
+///
+/// `fmt`/`o`/`i` are public because loaders and test-support build weights
+/// field-by-field across modules, but they are part of the invariant with
+/// the private `q`/`scale` buffers (`q` holds exactly `o` rows of the
+/// format's packed pitch, `scale` exactly the per-row/grouped counts the
+/// format implies). Mutating them after construction desyncs the weight;
+/// `dequant_row_into` asserts the invariant rather than indexing on faith.
 pub struct QtWeight {
     pub fmt: QuantFmt,
     pub o: usize,
@@ -103,6 +110,38 @@ pub struct QtWeight {
     /// on time and keeps f32 throughout; batched shapes stay on the CPU path,
     /// which is already parallel over output rows.
     dev: Option<DevMatrix>,
+}
+
+thread_local! {
+    /// Per-thread activation-quantization scratch, reused across every
+    /// `apply_vec` chunk this thread runs. The buffers only grow (to the
+    /// largest shape seen); contents are fully rewritten by `qrow_i8`
+    /// before every read, so reuse cannot change a value — it removes two
+    /// allocations per chunk per matmul (the decode path alone issued
+    /// ~10⁴ per token at resident shapes).
+    static QUANT_SCRATCH: std::cell::RefCell<(Vec<i8>, Vec<f32>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Run `f` with thread-local activation scratch sized `i_len`/`s_len`.
+/// Not reentrant: `f` must not itself call `apply_vec` (the borrow would
+/// panic) — the matmul kernels never do.
+fn with_quant_scratch<R>(
+    i_len: usize,
+    s_len: usize,
+    f: impl FnOnce(&mut [i8], &mut [f32]) -> R,
+) -> R {
+    QUANT_SCRATCH.with(|c| {
+        let mut g = c.borrow_mut();
+        if g.0.len() < i_len {
+            g.0.resize(i_len, 0);
+        }
+        if g.1.len() < s_len {
+            g.1.resize(s_len, 0.0);
+        }
+        let (xq, sx) = &mut *g;
+        f(&mut xq[..i_len], &mut sx[..s_len])
+    })
 }
 
 /// `COLI_ACT_F32=1`: compute quantized matmuls against **f32** activations
@@ -135,7 +174,9 @@ impl QtWeight {
         q: impl Into<Bytes>,
         scale: Vec<f32>,
     ) -> QtWeight {
-        debug_assert!(
+        // A real `assert!`: a grouped-int4 reaching `new` (gs=0) would
+        // silently run the wrong layout in release, where `debug_assert!` is off.
+        assert!(
             matches!(
                 fmt,
                 QuantFmt::Int8
@@ -167,7 +208,10 @@ impl QtWeight {
         scale: Vec<f32>,
         gs: usize,
     ) -> QtWeight {
-        debug_assert!(
+        // A real `assert!`: `gs=0` panics downstream in release (`div_ceil(0)`)
+        // and a non-multiple-of-16 gs quietly breaks nibble alignment (wrong
+        // numbers) — neither should depend on the caller having built debug.
+        assert!(
             gs > 0 && gs.is_multiple_of(16),
             "grouped-int4 gs must be a positive multiple of 16"
         );
@@ -512,7 +556,23 @@ impl QtWeight {
         }
     }
 
+    /// [`Self::apply_vec`] into a caller-owned `[s_n * o]` buffer — the
+    /// allocation-free form for hot loops that reuse an output workspace
+    /// across layers/calls. Bit-identical to `apply_vec` (same kernels, same
+    /// dispatch); `out` shorter than `s_n * o` is a contract violation.
     pub fn apply_vec(&self, x: &[f32], s_n: usize) -> Vec<f32> {
+        let mut y = vec![0f32; s_n * self.o];
+        self.apply_vec_into(x, s_n, &mut y);
+        y
+    }
+
+    pub fn apply_vec_into(&self, x: &[f32], s_n: usize, out: &mut [f32]) {
+        assert!(
+            out.len() >= s_n * self.o,
+            "apply_vec_into: output holds {} floats, shape needs {}",
+            out.len(),
+            s_n * self.o
+        );
         // Decode against a VRAM-resident weight: the device GEMV is both faster
         // (measured 6.7x on a real layer shape) and more accurate (f32
         // throughout, rms 1.1e-7 vs the CPU path's 3.0e-3 — this path never
@@ -523,7 +583,10 @@ impl QtWeight {
         if s_n == 1 {
             if let Some(d) = &self.dev {
                 match d.matvec(x) {
-                    Ok(y) => return y,
+                    Ok(y) => {
+                        out[..y.len()].copy_from_slice(&y);
+                        return;
+                    }
                     Err(e) => peregrine_io::note_advisory_err("device matvec (CPU fallback)", &e),
                 }
             }
@@ -532,9 +595,10 @@ impl QtWeight {
         // Never a serving path — it dequantizes a weight row per output and dots
         // in f32, which is correct and slow. See [`Self::apply_vec_f32_act`].
         if act_f32() {
-            return self.apply_vec_f32_act(x, s_n);
+            self.apply_vec_f32_act(x, s_n, out);
+            return;
         }
-        let mut y = vec![0f32; s_n * self.o];
+        let y = &mut out[..s_n * self.o];
         // DECODE (`s_n == 1`) splits the OUTPUT rows, not the batch rows.
         //
         // The batch split below is `par_chunks_mut(.., n = s_n, ..)`, which goes
@@ -550,30 +614,24 @@ impl QtWeight {
         // to pay for pool dispatch stays serial either way.
         if s_n == 1 && self.i * self.o >= 1 << 20 && self.row_pitch().is_some() {
             peregrine_par::par_chunks_mut(
-                &mut y,
+                y,
                 1,
                 self.o,
                 peregrine_par::PAR_MATMUL_MIN,
                 |o0, o1, y_chunk| {
-                    // Per-worker activation scratch. The quantization of `x` is
-                    // repeated per chunk rather than hoisted: it is O(I) against the
-                    // chunk's O(I·(o1-o0)) of matmul (≈0.1% at Qwen's shapes), and
-                    // keeping it inside means the window path shares one code path
-                    // with `apply` instead of needing a pre-quantized variant.
-                    let mut xq = vec![0i8; self.i];
-                    let mut sx = vec![0f32; 1];
-                    self.apply_window(
-                        o0..o1,
-                        x,
-                        ActScratch {
-                            xq: &mut xq,
-                            sx: &mut sx,
-                        },
-                        y_chunk,
-                    );
+                    // Per-worker activation scratch (thread-local, reused across
+                    // chunks and matmuls — see `with_quant_scratch`). The
+                    // quantization of `x` is repeated per chunk rather than
+                    // hoisted: it is O(I) against the chunk's O(I·(o1-o0)) of
+                    // matmul (≈0.1% at Qwen's shapes), and keeping it inside
+                    // means the window path shares one code path with `apply`
+                    // instead of needing a pre-quantized variant.
+                    with_quant_scratch(self.i, 1, |xq, sx| {
+                        self.apply_window(o0..o1, x, ActScratch { xq, sx }, y_chunk);
+                    });
                 },
             );
-            return y;
+            return;
         }
         // Only parallelize when the per-row matmul work (`i·o` MACs) is large enough
         // that the pool dispatch pays off; tiny matrices (e.g. the test model) stay
@@ -591,17 +649,11 @@ impl QtWeight {
         // codegen; bit-identical either way (both paths already are).
         let probing = shape_dispatch_pre(self.fmt, self.o, self.i, s_n, &mut gate);
         let t0 = probing.map(|_| std::time::Instant::now());
-        peregrine_par::par_chunks_mut(&mut y, self.o, s_n, gate, |start, end, y_chunk| {
+        peregrine_par::par_chunks_mut(y, self.o, s_n, gate, |start, end, y_chunk| {
             let n = end - start;
-            let mut xq = vec![0i8; n * self.i];
-            let mut sx = vec![0f32; n];
-            self.apply(
-                &x[start * self.i..end * self.i],
-                n,
-                &mut xq,
-                &mut sx,
-                y_chunk,
-            );
+            with_quant_scratch(n * self.i, n, |xq, sx| {
+                self.apply(&x[start * self.i..end * self.i], n, xq, sx, y_chunk);
+            });
         });
         if let (Some(used_par), Some(t0)) = (probing, t0) {
             shape_dispatch_post(
@@ -612,7 +664,6 @@ impl QtWeight {
                 t0.elapsed().as_nanos() as u64,
             );
         }
-        y
     }
 
     /// The same matmul with **no activation quantization**: weights dequantized
@@ -638,8 +689,7 @@ impl QtWeight {
     /// widths expect it to be far slower than [`Self::apply_vec`]. That is the
     /// correct trade for a measurement instrument: a fast one would have to
     /// reintroduce the very approximations it exists to remove.
-    fn apply_vec_f32_act(&self, x: &[f32], s_n: usize) -> Vec<f32> {
-        let mut y = vec![0f32; s_n * self.o];
+    fn apply_vec_f32_act(&self, x: &[f32], s_n: usize, y: &mut [f32]) {
         let mut row = vec![0f32; self.i];
         for o in 0..self.o {
             self.dequant_row_into(o, &mut row);
@@ -651,7 +701,6 @@ impl QtWeight {
                 y[s * self.o + o] = row.iter().zip(xr).map(|(w, v)| w * v).sum();
             }
         }
-        y
     }
 
     /// Dequantize a single output row `o` to f32 `[I]` — used by the MLA
@@ -675,6 +724,45 @@ impl QtWeight {
         if out.len() < self.i {
             return;
         }
+        // Contract check: `o` in range and the private buffers sized for the
+        // (public, mutable) shape fields. A desynced weight — fields mutated
+        // after construction — fails here with the invariant named, instead
+        // of an index panic deep in a format arm. Internal callers derive
+        // `o` from `self.o` loops, so this never fires on a sound weight.
+        assert!(o < self.o, "dequant row {o} outside [0,{})", self.o);
+        let (rb, need_scales) = match self.fmt {
+            QuantFmt::Int8 => (self.i, o + 1),
+            QuantFmt::Int4 => (self.i.div_ceil(2), o + 1),
+            QuantFmt::Int4Grouped => {
+                assert!(
+                    self.gs > 0,
+                    "grouped-int4 weight with gs=0 (desynced QtWeight)"
+                );
+                let ng = self.i.div_ceil(self.gs);
+                (self.i.div_ceil(2), (o + 1) * ng)
+            }
+            QuantFmt::Int2 => (self.i.div_ceil(4), o + 1),
+            QuantFmt::Int3G64 => {
+                use peregrine_core::pack::{I3_GROUP, I3_GROUP_BYTES};
+                let ng = self.i.div_ceil(I3_GROUP);
+                (ng * I3_GROUP_BYTES, (o + 1) * ng)
+            }
+            QuantFmt::Int2G64 => {
+                use peregrine_core::pack::{I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP};
+                let ng = self.i.div_ceil(I2G_GROUP);
+                (ng * I2G_GROUP_BYTES, (o + 1) * ng * I2G_SCALES_PER_GROUP)
+            }
+        };
+        assert!(
+            self.scale.len() >= need_scales,
+            "dequant row {o}: {} scales, format needs {need_scales} (desynced QtWeight?)",
+            self.scale.len()
+        );
+        assert!(
+            self.q.len() >= rb.saturating_mul(o + 1),
+            "dequant row {o}: {} packed bytes, format needs row pitch {rb} (desynced QtWeight?)",
+            self.q.len()
+        );
         let out = &mut out[..self.i];
         match self.fmt {
             QuantFmt::Int8 => {
@@ -1105,7 +1193,8 @@ mod tests {
                     .sum();
             }
         }
-        let got = qt.apply_vec_f32_act(&x, s_n);
+        let mut got = vec![0f32; s_n * o];
+        qt.apply_vec_f32_act(&x, s_n, &mut got);
         assert!(
             got.iter()
                 .zip(&want)

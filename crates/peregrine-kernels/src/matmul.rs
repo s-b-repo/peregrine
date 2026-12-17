@@ -9,7 +9,7 @@
 //! Single-threaded and deterministic here — the CPU-lane threading arrives with
 //! the M4 scheduler; correctness and reproducibility come first.
 
-use crate::idot::{dot_i4i8, dot_i4i8_grouped, dot_i8i8};
+use crate::idot::{dot_i4i8_grouped, resolve_dot_i4, resolve_dot_i8};
 use crate::quant::qrow_i8;
 
 /// Plain f32 matmul `y[S,O] = x[S,D] · wᵀ` where weights `w` are row-major
@@ -58,29 +58,48 @@ pub struct ActScratch<'a> {
 }
 
 /// int8 weights `q[O*I]`, int8 activations `xq[S*I]` → `y[S*O]`.
-pub fn matmul_q_idot(y: &mut [f32], xq: &[i8], sx: &[f32], q: &[i8], scale: &[f32], shape: MatShape) {
+pub fn matmul_q_idot(
+    y: &mut [f32],
+    xq: &[i8],
+    sx: &[f32],
+    q: &[i8],
+    scale: &[f32],
+    shape: MatShape,
+) {
     let MatShape { s_n, i_n, o_n } = shape;
+    // One dispatch per matmul, not per dot (see `idot::resolve_dot_i8`).
+    let dot = resolve_dot_i8();
     for o in 0..o_n {
         let w = &q[o * i_n..o * i_n + i_n];
         let sc = scale[o];
         for s in 0..s_n {
             let xs = &xq[s * i_n..s * i_n + i_n];
-            let d = dot_i8i8(w, xs, i_n) as f32;
+            // SAFETY: resolved kernel, features detected at resolve time.
+            let d = unsafe { dot(w, xs, i_n) } as f32;
             y[s * o_n + o] = d * sc * sx[s];
         }
     }
 }
 
 /// packed-int4 weights `q4[O*ceil(I/2)]`, int8 activations `xq[S*I]` → `y[S*O]`.
-pub fn matmul_i4_idot(y: &mut [f32], xq: &[i8], sx: &[f32], q4: &[u8], scale: &[f32], shape: MatShape) {
+pub fn matmul_i4_idot(
+    y: &mut [f32],
+    xq: &[i8],
+    sx: &[f32],
+    q4: &[u8],
+    scale: &[f32],
+    shape: MatShape,
+) {
     let MatShape { s_n, i_n, o_n } = shape;
     let rb = i_n.div_ceil(2);
+    let dot = resolve_dot_i4();
     for o in 0..o_n {
         let w = &q4[o * rb..o * rb + rb];
         let sc = scale[o];
         for s in 0..s_n {
             let xs = &xq[s * i_n..s * i_n + i_n];
-            let d = dot_i4i8(w, xs, i_n) as f32;
+            // SAFETY: resolved kernel, features detected at resolve time.
+            let d = unsafe { dot(w, xs, i_n) } as f32;
             y[s * o_n + o] = d * sc * sx[s];
         }
     }
@@ -90,7 +109,15 @@ pub fn matmul_i4_idot(y: &mut [f32], xq: &[i8], sx: &[f32], q4: &[u8], scale: &[
 /// `scale[O*ng]` (`ng = ceil(I/gs)`, row `o` group `g` at `scale[o*ng + g]`),
 /// int8 activations `xq[S*I]` → `y[S*O]`. The weight group scales are folded in
 /// by [`dot_i4i8_grouped`]; only the per-row activation scale `sx[s]` remains.
-pub fn matmul_i4g_idot(y: &mut [f32], xq: &[i8], sx: &[f32], q4: &[u8], scale: &[f32], shape: MatShape, gs: usize) {
+pub fn matmul_i4g_idot(
+    y: &mut [f32],
+    xq: &[i8],
+    sx: &[f32],
+    q4: &[u8],
+    scale: &[f32],
+    shape: MatShape,
+    gs: usize,
+) {
     let MatShape { s_n, i_n, o_n } = shape;
     let rb = i_n.div_ceil(2);
     let ng = i_n.div_ceil(gs);
@@ -125,7 +152,14 @@ pub fn matmul_i4g_from_f32(
 
 /// Convenience: quantize f32 activations row-wise (`qrow_i8`) into `xq`/`sx`
 /// scratch, then run [`matmul_q_idot`]. `xq` is `S*I`, `sx` is `S`.
-pub fn matmul_i8_from_f32(y: &mut [f32], x: &[f32], q: &[i8], scale: &[f32], shape: MatShape, act: ActScratch<'_>) {
+pub fn matmul_i8_from_f32(
+    y: &mut [f32],
+    x: &[f32],
+    q: &[i8],
+    scale: &[f32],
+    shape: MatShape,
+    act: ActScratch<'_>,
+) {
     let (i_n, s_n) = (shape.i_n, shape.s_n);
     let ActScratch { xq, sx } = act;
     for s in 0..s_n {
@@ -135,7 +169,14 @@ pub fn matmul_i8_from_f32(y: &mut [f32], x: &[f32], q: &[i8], scale: &[f32], sha
 }
 
 /// Convenience: same as [`matmul_i8_from_f32`] for packed-int4 weights.
-pub fn matmul_i4_from_f32(y: &mut [f32], x: &[f32], q4: &[u8], scale: &[f32], shape: MatShape, act: ActScratch<'_>) {
+pub fn matmul_i4_from_f32(
+    y: &mut [f32],
+    x: &[f32],
+    q4: &[u8],
+    scale: &[f32],
+    shape: MatShape,
+    act: ActScratch<'_>,
+) {
     let (i_n, s_n) = (shape.i_n, shape.s_n);
     let ActScratch { xq, sx } = act;
     for s in 0..s_n {
@@ -152,7 +193,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0
         }
         fn f(&mut self) -> f32 {
@@ -211,11 +255,25 @@ mod tests {
         let mut xq = vec![0i8; s_n * i_n];
         let mut sx = vec![0f32; s_n];
         let mut y = vec![0f32; s_n * o_n];
-        matmul_i8_from_f32(&mut y, &xf, &q8, &sc8, MatShape::new(s_n, i_n, o_n), ActScratch { xq: &mut xq, sx: &mut sx });
+        matmul_i8_from_f32(
+            &mut y,
+            &xf,
+            &q8,
+            &sc8,
+            MatShape::new(s_n, i_n, o_n),
+            ActScratch {
+                xq: &mut xq,
+                sx: &mut sx,
+            },
+        );
 
         for s in 0..s_n {
             for o in 0..o_n {
-                let d = dot_i8i8_scalar(&q8[o * i_n..o * i_n + i_n], &xq[s * i_n..s * i_n + i_n], i_n) as f32;
+                let d = dot_i8i8_scalar(
+                    &q8[o * i_n..o * i_n + i_n],
+                    &xq[s * i_n..s * i_n + i_n],
+                    i_n,
+                ) as f32;
                 let expect = d * sc8[o] * sx[s];
                 assert_eq!(y[s * o_n + o], expect, "int8 s={s} o={o}");
             }
@@ -234,11 +292,22 @@ mod tests {
         let mut xq = vec![0i8; s_n * i_n];
         let mut sx = vec![0f32; s_n];
         let mut y = vec![0f32; s_n * o_n];
-        matmul_i4_from_f32(&mut y, &xf, &q4, &sc4, MatShape::new(s_n, i_n, o_n), ActScratch { xq: &mut xq, sx: &mut sx });
+        matmul_i4_from_f32(
+            &mut y,
+            &xf,
+            &q4,
+            &sc4,
+            MatShape::new(s_n, i_n, o_n),
+            ActScratch {
+                xq: &mut xq,
+                sx: &mut sx,
+            },
+        );
 
         for s in 0..s_n {
             for o in 0..o_n {
-                let d = dot_i4i8_scalar(&q4[o * rb..o * rb + rb], &xq[s * i_n..s * i_n + i_n], i_n) as f32;
+                let d = dot_i4i8_scalar(&q4[o * rb..o * rb + rb], &xq[s * i_n..s * i_n + i_n], i_n)
+                    as f32;
                 let expect = d * sc4[o] * sx[s];
                 assert_eq!(y[s * o_n + o], expect, "int4 s={s} o={o}");
             }
@@ -286,7 +355,18 @@ mod tests {
         let mut xq = vec![0i8; s_n * i_n];
         let mut sx = vec![0f32; s_n];
         let mut y = vec![0f32; s_n * o_n];
-        matmul_i4g_from_f32(&mut y, &xf, &q4, &sc4, MatShape::new(s_n, i_n, o_n), gs, ActScratch { xq: &mut xq, sx: &mut sx });
+        matmul_i4g_from_f32(
+            &mut y,
+            &xf,
+            &q4,
+            &sc4,
+            MatShape::new(s_n, i_n, o_n),
+            gs,
+            ActScratch {
+                xq: &mut xq,
+                sx: &mut sx,
+            },
+        );
 
         // exact vs by-definition grouped scalar dot
         for s in 0..s_n {
@@ -307,7 +387,17 @@ mod tests {
         let (q4r, sc4r) = quant_i4_rows(&wf, o_n, i_n);
         let mut yr = vec![0f32; s_n * o_n];
         let (mut xqr, mut sxr) = (vec![0i8; s_n * i_n], vec![0f32; s_n]);
-        matmul_i4_from_f32(&mut yr, &xf, &q4r, &sc4r, MatShape::new(s_n, i_n, o_n), ActScratch { xq: &mut xqr, sx: &mut sxr });
+        matmul_i4_from_f32(
+            &mut yr,
+            &xf,
+            &q4r,
+            &sc4r,
+            MatShape::new(s_n, i_n, o_n),
+            ActScratch {
+                xq: &mut xqr,
+                sx: &mut sxr,
+            },
+        );
         let (mut eg, mut er) = (0f32, 0f32);
         for s in 0..s_n {
             for o in 0..o_n {
@@ -332,7 +422,17 @@ mod tests {
         let mut xq = vec![0i8; s_n * i_n];
         let mut sx = vec![0f32; s_n];
         let mut y = vec![0f32; s_n * o_n];
-        matmul_i8_from_f32(&mut y, &xf, &q8, &sc8, MatShape::new(s_n, i_n, o_n), ActScratch { xq: &mut xq, sx: &mut sx });
+        matmul_i8_from_f32(
+            &mut y,
+            &xf,
+            &q8,
+            &sc8,
+            MatShape::new(s_n, i_n, o_n),
+            ActScratch {
+                xq: &mut xq,
+                sx: &mut sx,
+            },
+        );
 
         for s in 0..s_n {
             for o in 0..o_n {

@@ -52,7 +52,9 @@ is the audited per-item roadmap.
 
 ## Status
 
-**482 tests passing, 0 warnings, `cargo clippy` clean** (debug + release). Every
+**The full workspace test suite passing** (1,000+ tests — the count lives in
+[docs/testing-and-quality.md](docs/testing-and-quality.md), the one place it is
+kept current). CI gates on the panic/UB audit and `cargo test`. Every
 numeric kernel is ported from colibrì's `c/glm.c` and validated; the scalar
 integer-dot kernels are the token-exactness reference and the SIMD variants are
 checked bit-for-bit against them. The 2026-07-30 "adaptive-runtime wave" added
@@ -97,8 +99,9 @@ describes the host from inside a container; and a **bounded exact response memo*
 the serve layer. The borrowed *negative* results are recorded too, in
 [prefetch & caching](docs/prefetch-and-caching.md#borrowed-negative-results).
 
-See [`todo.md`](docs/todo.md) for the audited roadmap (**~86% strict / ~89% weighted of
-136 tracked items**).
+See [`todo.md`](docs/todo.md) for the audited roadmap — its dashboard is the
+single source of truth for item counts and completion (this README does not
+restate them, so they cannot drift apart).
 
 | Area | Crate(s) | Status | Validated by |
 |---|---|---|---|
@@ -109,7 +112,7 @@ See [`todo.md`](docs/todo.md) for the audited roadmap (**~86% strict / ~89% weig
 | Concurrent scheduler | `peregrine-model` (`concurrent.rs`) | ✅ core | `moe_streamed` overlaps io_uring streaming ∥ CPU expert compute; `concurrent.rs` runs N rings with lock-free work-stealing ∥ CPU pool ∥ GPU lane, fixed-order reduce; output == sequential |
 | Data-parallel compute | `peregrine-par` | ✅ | persistent scoped pool for rmsnorm / resident MoE / per-row attention / every matmul; **bit-identical to serial** (`f32::to_bits`-exact), work-gated, nesting-safe |
 | Prefetch & prediction | `peregrine-model` (`predict.rs`) | ✅ | K-deep `RouteHistory` + momentum / offline transition automaton, per-layer look-ahead emission, EWMA distance tuner, predictive eviction — all correctness-neutral (a wrong guess just re-streams identical bytes) |
-| Continuous batching | `peregrine-serve` (`batch.rs`) | ✅ | one engine thread batches all in-flight requests; chunked prefill (64-token chunks) interleaved with decode, bit-identical to whole-prompt prefill (`engine_chunked_prefill_matches_reference`) |
+| Continuous batching | `peregrine-serve` (`batch.rs`) | ✅ | one engine thread batches all in-flight requests; chunked prefill (geometric chunks, `COLI_PREFILL_CHUNK_DIV`) interleaved with decode, bit-identical to whole-prompt prefill (`engine_chunked_prefill_matches_reference`) |
 | MLA absorption / MTP / DSA | `peregrine-model` | 🟡 all three opt-in, none measured on a real checkpoint | `mla_attention_absorb` behind `COLI_MLA_ABSORB` (≈ dense within 10% on one call, unmeasured end to end). MTP speculative decode is wired behind `--draft N` / `COLI_DRAFT`, greedy-identical, and refuses loudly without an MTP head. DSA sparse attention behind `COLI_DSA`: bit-identical below `index_topk` and with no indexer in the checkpoint, and — since the batched cores got the `sel` selection — on the served batch path too, not just single-sequence |
 | Serve (stdio drop-in) | `peregrine-engine` | ✅ | `READY`/`END` handshake — a drop-in for colibrì's `c/glm` behind `openai_server.py` |
 | Serve (native HTTP) | `peregrine-serve` | ✅ | OpenAI-compatible `POST /v1/chat/completions` (SSE + non-streaming), `/v1/models`, `/health`; bearer auth, token caps, graceful shutdown, `#![forbid(unsafe_code)]`, two-tier priority queue via `X-Peregrine-Priority` |
@@ -120,18 +123,19 @@ See [`todo.md`](docs/todo.md) for the audited roadmap (**~86% strict / ~89% weig
 | Tokenizer fast path | `peregrine-token`, `peregrine-serve` (`tok.rs`) | ✅ | Gigatoken ByteLevel BPE with a cross-request encode cache and lock-free decode. Hugging Face Tokenizers supports additional formats. |
 
 ### Not yet done
-**Ten of the nineteen open items need hardware this workspace lacks**: CUDA Graphs
+**Several open items need hardware this workspace lacks**: CUDA Graphs
 wired into the decode loop, persistent CUDA kernels, GPU-side fused reduce and a
 `cudaMallocAsync` pool (`nvcc` + GPU); idle-cycle GPU compute (GPU); GPUDirect
 Storage (vendor stack); multi-GPU expert ownership / NVLink placement / VRAM
 replication (≥ 2 GPUs); distributed inference (multiple hosts).
 
-**Eight need no hardware at all** — fusing prefill into the decode batch, KV
-quantization, paged KV, int2 checkpoint conversion, and heat-tiered on-disk
-precision. Each is a substantial change to a core invariant rather than a blocked
-one, and that is where the remaining throughput is: caching and prefetch plateau
-on this workload, so the wins left are in moving *fewer* bytes per token, not in
-moving 11.3 GB faster. (The 0.6 % figure often cited for this is a **warm-cache
+**The rest need no hardware at all** — KV quantization, paged KV, int2
+checkpoint conversion, and heat-tiered on-disk precision (prefill fused into
+the decode batch has since landed and is the server default; see
+[docs/serving.md](docs/serving.md)). Each remaining item is a substantial
+change to a core invariant rather than a blocked one, and that is where the
+remaining throughput is: caching and prefetch plateau on this workload, so the
+wins left are in moving *fewer* bytes per token, not in moving 11.3 GB faster. (The 0.6 % figure often cited for this is a **warm-cache
 hit rate**, not a routing statistic — see the correction in
 [the study](docs/peregrine-vs-colibri.md#52-cache--locality-analysis-peregrine-measured)
 and measure the routing quantity with `peregrine route-stats`.)
@@ -186,13 +190,14 @@ server) are mapped in [`DESIGN.md`](docs/DESIGN.md#concurrency--parallelism-map-
 ## Build & test
 
 ```bash
-cargo test --workspace          # 482 tests, CPU-only, no GPU needed
+cargo test --workspace          # full suite, CPU-only, no GPU needed
 cargo build --release           # optimized (fat LTO)
 cargo clippy --workspace --all-targets    # clean
 scripts/audit-bad-patterns.sh --strict   # quality gate: no panic-vectors/UB (see docs/BAD_PATTERNS.md)
 
-# GPU lane (on an NVIDIA host with CUDA installed):
-cargo build -p peregrine-cuda --features cuda
+# GPU lane (on an NVIDIA host with CUDA installed) — build a binary, not just
+# the FFI lib, or there is nothing to run:
+cargo build --release -p peregrine-engine --features cuda
 cargo test -p peregrine-cuda --features cuda    # GPU-gated tests, incl. graph capture
 ```
 
@@ -260,9 +265,12 @@ Flags, limits and the `nina_modules` provenance object are documented in
 
 ### Tuning knobs (env)
 
-All default to sensible values; every one of them affects performance only — the
-token stream is unchanged. (Annotated reference with deep-dive links:
-[docs/configuration.md](docs/configuration.md).)
+All default to sensible values. **Most** affect performance only — the token
+stream is unchanged — but a minority change token values (each says so in its
+row below, and they are collected in
+[Configuration → Knobs that change token values](docs/configuration.md#knobs-that-change-token-values)).
+Gate any of those with `peregrine flip-rate` before relying on them. (Annotated
+reference with deep-dive links: [docs/configuration.md](docs/configuration.md).)
 
 #### I/O & streaming
 | Var | Default | Effect |
@@ -296,14 +304,14 @@ token stream is unchanged. (Annotated reference with deep-dive links:
 | `COLI_KV_BUDGET_MB` | 0 (off) | Resident-KV byte ceiling for admission, alongside the `--max-batch` count |
 | `COLI_KV_DTYPE` | `f32` | KV latent element type; `f16` halves resident KV (**changes token values** — pair with `COLI_MLA_ABSORB`) |
 | `COLI_GPU_DENSE` | off | Place a **dense** model's MLP weights in VRAM and compute them there (refused on a checkpoint with routed experts). **Changes token values** — the device path is *more* accurate (rms 1.1e-7 vs the CPU path's 3.0e-3), so which layers are resident changes the output. Gated on the value: `=0` means off |
-| `COLI_GPU_DENSE_LAYERS` | fit to VRAM | Pin the resident layer count. **Required for any measurement arm** — fitting to free VRAM makes placement depend on whatever else holds the card, so two boots can differ |
+| `COLI_GPU_DENSE_LAYERS` | fit to free VRAM | Pin the resident layer count. **Required for any measurement arm** — fitting to free VRAM makes placement depend on whatever else holds the card, so two boots can differ |
 | `COLI_GPU_DENSE_HEADROOM_MB` | 1024 | VRAM the dense tier leaves for activations and the context |
 | `COLI_KV_STORE_DIR` / `_MB` / `_TRIM` | unset | Disk-persisted KV sessions: completed prefixes ≥256 tokens checkpoint here and a restarted server restores them instead of re-prefilling. The prefix cache's disk extension |
-| `COLI_IO_DEVICE_SCHED` | off | Device-aware ring scheduling — device-pure claim groups with cross-device work stealing, instead of one device-blind cursor. Needs streaming, >1 ring, and shards on >1 device |
+| `COLI_IO_DEVICE_SCHED` | on | Device-aware ring scheduling — device-pure claim groups with cross-device work stealing, instead of one device-blind cursor. Needs streaming, >1 ring, and shards on >1 device (`=0` disables) |
 | `COLI_SSD_AWARE_SCHED` | off | Learned SSD clock — per-device bandwidth EWMA pricing claim windows in predicted time; shortest-job-first order inside each device group and ring homes weighted by seconds (slow device earns more rings). Reorder only: output bit-identical. Neutral until the clock has measured a spread |
 | `COLI_ROUTER_LOOKAHEAD_K` | 1 | Multi-layer router look-ahead — reach k layers ahead, each deeper horizon spending half the window (`6→3→1→0`). Advisory prefetch only: cannot change a token. Horizon 1 is the historical behaviour |
 | `COLI_TOPIC_ROUTING` / `_HALFLIFE` | off / 512 | Per-`TokenClass` residency steering: cache tiebreaks prefer experts this topic has routed before, with profiles decayed at a rate scaled by routing entropy. Streaming only — routing is recorded on the streaming path alone |
-| `COLI_PREFETCH_STALE_DROP` / `_SLACK` | off / 1 | Drop a queued speculative warm before its disk read once the sweep has moved past it. At B=16, 98.6 % of speculative reads arrived too late to use. Advisory lane only, so output is untouched |
+| `COLI_PREFETCH_STALE_DROP` / `_SLACK` | on / 1 | Drop a queued speculative warm before its disk read once the sweep has moved past it. At B=16, 98.6 % of speculative reads arrived too late to use. Advisory lane only, so output is untouched (`=0` disables) |
 | `COLI_QWEN_THINK` | off | Keep Qwen's `<think>` block in the response. Off pre-closes it — with it open, a run whose budget expired before the closing tag rendered as an **empty completion** |
 | `COLI_ACT_F32` | off | Quantized matmuls against f32 activations instead of int8 (**changes token values** — more accurate, still different) |
 | `COLI_DSA` | off | DSA lightning-indexer sparse attention, where the checkpoint carries an indexer (**changes token values**) |
@@ -456,4 +464,6 @@ three-lane scheduler, milestones) is in [`DESIGN.md`](docs/DESIGN.md).
 
 ## License
 
-MIT, inherited from colibrì.
+[MIT](LICENSE), inherited from colibrì. See also the
+[disclaimer](DISCLAIMER.md) (no warranty; use only on systems and models you
+are authorised to run).

@@ -96,7 +96,13 @@ pub struct ForwardCtx<'a> {
     /// Stream expert reads via O_DIRECT (bypass the page cache) when the shards
     /// opened O_DIRECT fds. Bytes are identical to the buffered path; only the
     /// cache behavior differs. `false` disables (buffered reads).
+    ///
     pub direct: bool,
+    /// Total on-disk routed-expert bytes (`Model::routed_expert_bytes`,
+    /// the load-time `.mlp.experts.` tensor sum) — the residency ratio's
+    /// numerator for `COLI_DIRECT_AUTO` ([`effective_direct`]). Zero on
+    /// testhelper contexts, where automation is inert by construction.
+    pub model_bytes: u64,
     /// Routing-frequency accumulator for heat-ranked VRAM residency: bumped once
     /// per routed expert per layer so [`crate::gpu::GpuTier::reheat`] can migrate
     /// hot experts into VRAM. `None` disables accumulation (no GPU tier / drafts).
@@ -195,6 +201,100 @@ fn hyper_sched_enabled() -> bool {
             Ok("1") | Ok("true")
         )
     })
+}
+
+/// Whether residency-gated O_DIRECT automation is on (`COLI_DIRECT_AUTO=1`).
+/// Default **off**: with the knob unset, [`effective_direct`] returns its
+/// `explicit` argument unchanged, so the lane choice is exactly the historical
+/// `COLI_DIRECT`-only behaviour. The gate exists because O_DIRECT only wins
+/// when the streamed working set exceeds RAM (llama.cpp #33698 measured ~5x
+/// there) and loses when the page cache holds the set; the crossover is
+/// rig-dependent, hence opt-in rather than a new default.
+fn direct_auto_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_DIRECT_AUTO").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
+}
+
+/// Residency ratio at/above which automation engages the O_DIRECT lane
+/// (`COLI_DIRECT_AUTO_RATIO`, default 1.2: engage when the streamed working
+/// set exceeds available RAM by 20%). Invalid, non-finite, or negative values
+/// fall back to the default — a NaN threshold would silently never engage
+/// (every comparison false) and a negative one would engage unconditionally.
+fn direct_auto_ratio() -> f64 {
+    use std::sync::OnceLock;
+    static RATIO: OnceLock<f64> = OnceLock::new();
+    *RATIO.get_or_init(|| {
+        std::env::var("COLI_DIRECT_AUTO_RATIO")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.2)
+    })
+}
+
+/// Available RAM measured once per process (see
+/// [`crate::iotune::measured_available_bytes`]): the residency decision is a
+/// load-time regime choice, not a per-forward probe, so the `/proc` + cgroup
+/// reads happen on first use only. The cache holds *available bytes*, not the
+/// ratio, because the ratio's numerator is per-model.
+fn cached_available_bytes() -> u64 {
+    use std::sync::OnceLock;
+    static AVAILABLE: OnceLock<u64> = OnceLock::new();
+    *AVAILABLE.get_or_init(crate::iotune::measured_available_bytes)
+}
+
+/// [`crate::iotune::residency_ratio`] of `model_bytes` against the
+/// process-cached available bytes.
+fn residency_ratio_cached(model_bytes: u64) -> f64 {
+    crate::iotune::residency_ratio(model_bytes, cached_available_bytes())
+}
+
+/// One-time advisory when automation first engages the O_DIRECT lane, in the
+/// boot-line `eprintln!` idiom (`COLI_DEBUG`-gated `note_advisory_err` is for
+/// failures, and engaging a lane is not one).
+fn note_direct_auto_engaged(model_bytes: u64, available: u64, ratio: f64, threshold: f64) {
+    use std::sync::atomic::AtomicBool;
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "peregrine: [io] COLI_DIRECT_AUTO engaging O_DIRECT lane: residency ratio \
+             {ratio:.2} (model/streamed {model_bytes} B / available {available} B) >= \
+             threshold {threshold} (COLI_DIRECT_AUTO=1, COLI_DIRECT unset)"
+        );
+    }
+}
+
+/// Whether streamed expert reads should use the O_DIRECT lane: the explicit
+/// `COLI_DIRECT` request, or — with `COLI_DIRECT_AUTO=1` — a residency ratio
+/// (`model_bytes` / measured available RAM) at/above
+/// `COLI_DIRECT_AUTO_RATIO`. Bytes are identical on both lanes; only page-cache
+/// behaviour differs, so this is a performance-regime choice, never a
+/// correctness one.
+///
+/// `explicit` short-circuits before any environment or measurement read: an
+/// operator who asked for O_DIRECT gets it regardless of what the (cached,
+/// possibly stale) residency figure says. With automation unset this returns
+/// `explicit` unchanged.
+pub fn effective_direct(explicit: bool, model_bytes: u64) -> bool {
+    if explicit {
+        return true;
+    }
+    if !direct_auto_enabled() {
+        return false;
+    }
+    let ratio = residency_ratio_cached(model_bytes);
+    let threshold = direct_auto_ratio();
+    let engage = crate::iotune::auto_direct(ratio, threshold);
+    if engage {
+        note_direct_auto_engaged(model_bytes, cached_available_bytes(), ratio, threshold);
+    }
+    engage
 }
 
 /// Apply the affinity ordering to a layer's streamed plans: hyperedge grouping
@@ -1724,7 +1824,12 @@ pub fn moe_forward_concurrent(
                              // on the cache mutex behind every other ring's probe and insert.
     let cache_hint = ecache.map(|c| c.lock().hint());
     let cache_hint = &cache_hint;
-    let use_direct = ctx.direct; // O_DIRECT streaming (page-cache-bypassing); Copy bool
+    // O_DIRECT streaming (page-cache-bypassing), residency-gated when
+    // COLI_DIRECT_AUTO=1. `ForwardCtx` carries no model/streamed-bytes field
+    // yet, so the numerator is 0 (ratio 0.0, automation inert) until the
+    // integrator threads it through from `model.rs` — see the field TODO on
+    // `ForwardCtx::direct`. Default-off keeps this bit-identical to `ctx.direct`.
+    let use_direct = effective_direct(ctx.direct, ctx.model_bytes);
     let reactors = ctx.reactors;
     // No rings is a legitimate configuration, not a broken one: the `pread`
     // engine reads through plain positioned reads and `load_streaming` therefore
@@ -1800,13 +1905,29 @@ pub fn moe_forward_concurrent(
         // `batch_union` only yields ids the router selected, and the router
         // never emits a negative id — a conversion failure would mean corrupt
         // routing, so skip the entry rather than indexing with a wrapped value.
-        let Ok(e) = usize::try_from(e) else { continue };
+        let e = match usize::try_from(e) {
+            Ok(e) => e,
+            Err(err) => {
+                peregrine_core::note_advisory_err(
+                    "routing entry skipped (corrupt expert id)",
+                    &err,
+                );
+                continue;
+            }
+        };
         slot_of.entry(e).or_insert(i);
     }
     for s in 0..s_n {
         for kk in 0..(r.keff[s].max(0) as usize).min(r.k) {
-            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else {
-                continue;
+            let e = match usize::try_from(r.idx[s * r.k + kk]) {
+                Ok(e) => e,
+                Err(err) => {
+                    peregrine_core::note_advisory_err(
+                        "routing entry skipped (corrupt expert id)",
+                        &err,
+                    );
+                    continue;
+                }
             };
             let Some(&i) = slot_of.get(&e) else { continue };
             if rows_of[i].0.last() == Some(&s) {
@@ -1817,7 +1938,16 @@ pub fn moe_forward_concurrent(
         }
     }
     for (&e, (rows, rw)) in uniq.iter().zip(rows_of) {
-        let Ok(e) = usize::try_from(e) else { continue };
+        let e = match usize::try_from(e) {
+            Ok(e) => e,
+            Err(err) => {
+                peregrine_core::note_advisory_err(
+                    "routing entry skipped (corrupt expert id)",
+                    &err,
+                );
+                continue;
+            }
+        };
         if rows.is_empty() {
             continue;
         }
@@ -2857,6 +2987,22 @@ mod tests {
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
 
+    #[test]
+    fn effective_direct_explicit_true_short_circuits() {
+        // Explicit COLI_DIRECT wins regardless of automation state, env, or
+        // model size — including the not-yet-wired 0 numerator.
+        assert!(effective_direct(true, 0));
+        assert!(effective_direct(true, 1));
+        assert!(effective_direct(true, u64::MAX));
+    }
+
+    #[test]
+    fn residency_ratio_cached_is_zero_for_an_empty_working_set() {
+        // Independent of the host's measured availability: no model bytes,
+        // no pressure (and automation therefore never engages on it).
+        assert!((residency_ratio_cached(0) - 0.0).abs() < 1e-9);
+    }
+
     /// Device-pure partition: every plan index lands in exactly one group, groups
     /// come out in ascending-ordinal order preserving in-group plan order, and an
     /// fd the table has never seen is quarantined in the trailing `u8::MAX` group
@@ -2954,6 +3100,7 @@ mod tests {
             calib: None,
             route_log_multi: None,
             direct: false,
+            model_bytes: 0,
             heat: None,
             pins: None,
             spill: None,
@@ -3055,6 +3202,7 @@ mod tests {
             calib: None,
             route_log_multi: None,
             direct: false,
+            model_bytes: 0,
             heat: None,
             pins: None,
             spill: None,

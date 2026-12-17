@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-tools"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "peregrine offline preprocessing tools: routing-aware expert re-layout and schedule emission"
@@ -21,6 +22,10 @@ path = "src/requant_main.rs"
 [[bin]]
 name = "peregrine-import-hf"
 path = "src/import_main.rs"
+
+[[bin]]
+name = "peregrine-import-step5"
+path = "src/step5_import_main.rs"
 
 [[bin]]
 name = "peregrine-reshard"
@@ -52,6 +57,13 @@ path = "src/gen_main.rs"
 [[bin]]
 name = "peregrine-coactivation-experiment"
 path = "src/coactivation_main.rs"
+
+# Offline replay: graded-fetch threshold curves + warm-cache policy simulation
+# over a weighted routing trace (or a deterministic synthetic one). Library in
+# src/graded.rs; this binary is a thin CLI over it.
+[[bin]]
+name = "peregrine-replay"
+path = "src/replay_main.rs"
 
 [dependencies]
 serde_json.workspace = true

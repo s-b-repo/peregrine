@@ -11,10 +11,15 @@ use std::path::PathBuf;
 pub(crate) fn cached_hub_file(repo_id: &str, filename: &str) -> Option<PathBuf> {
     let hub_root = std::env::var_os("HF_HOME")
         .map(|h| PathBuf::from(h).join("hub"))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub")))?;
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+        })?;
     let repo_dir = hub_root.join(format!("models--{}", repo_id.replace('/', "--")));
     let commit = std::fs::read_to_string(repo_dir.join("refs/main")).ok()?;
-    let path = repo_dir.join("snapshots").join(commit.trim()).join(filename);
+    let path = repo_dir
+        .join("snapshots")
+        .join(commit.trim())
+        .join(filename);
     path.exists().then_some(path)
 }
 

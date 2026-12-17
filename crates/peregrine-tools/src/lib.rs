@@ -11,11 +11,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod basis;
+pub mod graded;
 pub mod import;
 pub mod prune;
 pub mod requant;
 pub mod reshard;
 pub mod skipbound;
+pub mod step5_import;
 pub mod stwrite;
 
 use peregrine_core::{Context, Error};
@@ -1172,7 +1174,23 @@ pub fn apply_layout_with(
     let mut blobs: Vec<pack::Blob> = Vec::with_capacity(st.len());
     for &(_, _, _, i) in &keys {
         let t = &st.tensors()[i];
-        let mut raw = vec![0u8; t.uncompressed_nbytes as usize];
+        // Defense in depth on top of the open-time expansion cap in core:
+        // never size an allocation straight from a header field unchecked.
+        let want = usize::try_from(t.uncompressed_nbytes).map_err(|e| {
+            Error::Format(format!(
+                "tensor '{}': uncompressed size {} is not allocatable: {e}",
+                t.name, t.uncompressed_nbytes
+            ))
+        })?;
+        if t.compression != peregrine_core::Compression::None
+            && want > (t.nbytes.max(0) as usize).saturating_mul(1024) + (16 << 20)
+        {
+            return Err(Error::Format(format!(
+                "tensor '{}': declared uncompressed size {want} exceeds the expansion cap for {} on-disk bytes",
+                t.name, t.nbytes
+            )));
+        }
+        let mut raw = vec![0u8; want];
         st.read_raw_by_index(i, &mut raw)
             .ctx(|| format!("read '{}'", t.name))?;
         let dtype_str = match t.dtype {

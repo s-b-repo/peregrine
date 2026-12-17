@@ -33,7 +33,7 @@ The full design rationale, milestones, and C-source cross-references live in
 crates/
   peregrine-core     formats: Cfg, safetensors index (zstd-aware), QT quant detect,
                      dtype, pack, compress
-  peregrine-kernels  std::arch int8/int4 dots + matmuls (scalar reference + AVX2/AVX-VNNI)
+  peregrine-kernels  std::arch int8/int4/int2/int3 dots + matmuls (scalar reference + AVX2/AVX-VNNI)
   peregrine-model    MLA attention, router, MoE, sampler, MTP, prefetch prediction,
                      lane telemetry + bubble tuner + lane balancer, IoTuner, PhaseTracker,
                      WmmaTuner, PlanOptimizer, the N-ring concurrent lane (concurrent.rs),
@@ -47,8 +47,12 @@ crates/
   peregrine-par      persistent scoped worker pool, bit-identical to serial (std-only)
   peregrine-engine   binary `peregrine`: stdio serve protocol, demo, bench, offline artifacts
   peregrine-serve    binary `peregrine-serve`: OpenAI-compatible HTTP server + continuous batching
-  peregrine-tools    lib + binary `peregrine-layout-reorg`: offline expert re-layout
+  peregrine-tools    lib + 9 offline binaries (`peregrine-layout-reorg`,
+                     `peregrine-requantize`, `peregrine-import-hf`, `peregrine-reshard`,
+                     `peregrine-prune`, `peregrine-skipbound`, `peregrine-basisfit`,
+                     `peregrine-gen`, `peregrine-coactivation-experiment`)
   peregrine-token    vendored gigatoken BPE subset (MIT): the runtime tokenizer
+                     for ByteLevel BPE (serve falls back to HF `tokenizers` otherwise)
 cuda/                vendored CUDA kernels from colibrì (backend_cuda.cu / .h)
 ```
 
@@ -145,8 +149,8 @@ completion order.
 4. **The GPU backend is async** — pinned staging + persistent non-blocking
    stream, with CUDA graph capture/replay available (`peregrine-cuda`).
 5. **The serving engine interleaves prefill with decode** — chunked prefill
-   (64-token chunks) advances round-robin *between* batched decode steps, so a
-   long prompt never stalls the in-flight batch
+   (geometric chunks, `max(64, pos/4)` by default) advances round-robin
+   *between* batched decode steps, so a long prompt never stalls the in-flight batch
    (`peregrine-serve/src/batch.rs`).
 
 Expert reads are **zero-copy into the weight**: a landing region is a

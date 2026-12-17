@@ -12,7 +12,7 @@
 use peregrine_core::safetensors::TensorReader;
 use peregrine_core::{Cfg, Error, SafeTensors};
 
-use crate::math::rope_interleave;
+use crate::math::{rope_interleave_with, RopeTable};
 use crate::weight::QtWeight;
 
 /// Score cached keys for one query: `s[t] = (1/√nh) · Σ_h w[h]·ReLU((q_h·k_t)/√hd)`.
@@ -224,7 +224,7 @@ impl IndexerWeights {
     pub fn key_row(&self, x_row: &[f32], pos: usize, cfg: &Cfg) -> Vec<f32> {
         let mut k = self.wk.apply_vec(x_row, 1); // [hd]
         layernorm_affine(&mut k, &self.k_norm_w, &self.k_norm_b, 1e-6);
-        rope_interleave(&mut k, pos, cfg); // no-op under NoPE (qk_rope = 0)
+        rope_interleave_with(&mut k, pos, &RopeTable::from_cfg(cfg)); // no-op under NoPE (qk_rope = 0)
         if let Some(kp) = &self.kpool {
             k.extend(kp.gate.apply_vec(x_row, 1)); // [hd] gate logits
         }
@@ -245,8 +245,11 @@ impl IndexerWeights {
     ) -> Vec<usize> {
         let (nh, hd) = (self.nh, self.hd);
         let mut qi = self.wq.apply_vec(qr, 1); // [nh*hd]
+                                               // One table for all heads (config-only input): rebuilding it per head
+                                               // via `rope_interleave` was a Vec alloc + `powf` per pair per head.
+        let table = RopeTable::from_cfg(cfg);
         for h in 0..nh {
-            rope_interleave(&mut qi[h * hd..h * hd + hd], pos, cfg);
+            rope_interleave_with(&mut qi[h * hd..h * hd + hd], pos, &table);
         }
         let w = self.wp.apply_vec(x_row, 1); // [nh]
         let rw = self.row_width();

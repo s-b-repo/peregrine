@@ -266,7 +266,10 @@ impl Pool {
     pub fn new(workers: usize) -> Pool {
         let workers = workers.max(1);
         if workers == 1 {
-            return Pool { job_txs: Vec::new(), handles: Vec::new() };
+            return Pool {
+                job_txs: Vec::new(),
+                handles: Vec::new(),
+            };
         }
         let mut job_txs = Vec::with_capacity(workers);
         let mut handles = Vec::with_capacity(workers);
@@ -317,20 +320,27 @@ impl Pool {
         // frame. Letting a panic there unwind past the barrier would free the
         // frame under them — so catch it, reach the barrier, and re-raise after.
         let mut inline_panic: Option<Box<dyn std::any::Any + Send>> = None;
-        let run_inline = |start: usize, end: usize, slot: &mut Option<Box<dyn std::any::Any + Send>>| {
-            if slot.is_some() {
-                return; // already unwinding; the remaining ranges are moot
-            }
-            if let Err(p) = catch_unwind(AssertUnwindSafe(|| {
-                for i in start..end {
-                    f(i);
+        let run_inline =
+            |start: usize, end: usize, slot: &mut Option<Box<dyn std::any::Any + Send>>| {
+                if slot.is_some() {
+                    return; // already unwinding; the remaining ranges are moot
                 }
-            })) {
-                *slot = Some(p);
-            }
-        };
+                if let Err(p) = catch_unwind(AssertUnwindSafe(|| {
+                    for i in start..end {
+                        f(i);
+                    }
+                })) {
+                    *slot = Some(p);
+                }
+            };
         for &(worker, start, end) in &assignments {
-            let job = Job { task, start, end, done: done_tx.clone(), panicked: Arc::clone(&panicked) };
+            let job = Job {
+                task,
+                start,
+                end,
+                done: done_tx.clone(),
+                panicked: Arc::clone(&panicked),
+            };
             if self.job_txs[worker].send(job).is_err() {
                 // a worker is gone (shutdown race): finish this range inline and
                 // remember to run every not-yet-sent range inline too.
@@ -374,7 +384,14 @@ impl Pool {
     /// Apply `f(row_index, &mut row)` to each of `n` disjoint `stride`-element rows
     /// of `out`, in parallel (serial below `min_parallel`). Bit-identical to the
     /// serial loop: rows are disjoint, no cross-row reduction.
-    pub fn par_rows_mut(&self, out: &mut [f32], stride: usize, n: usize, min_parallel: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    pub fn par_rows_mut(
+        &self,
+        out: &mut [f32],
+        stride: usize,
+        n: usize,
+        min_parallel: usize,
+        f: impl Fn(usize, &mut [f32]) + Sync,
+    ) {
         // `n * stride` addresses raw memory, so a caller whose arithmetic
         // overshoots `out` would hand workers slices past the end. Clamp to
         // what `out` actually holds rather than trusting the count.
@@ -404,8 +421,14 @@ impl Pool {
         let (a, b, c) = bufs;
         let [sa, sb, sc] = strides;
         // clamp against every buffer — see `par_rows_mut`
-        let n = clamp_rows(n, sa, a.len()).min(clamp_rows(n, sb, b.len())).min(clamp_rows(n, sc, c.len()));
-        let (pa, pb, pc) = (SendPtr(a.as_mut_ptr()), SendPtr(b.as_mut_ptr()), SendPtr(c.as_mut_ptr()));
+        let n = clamp_rows(n, sa, a.len())
+            .min(clamp_rows(n, sb, b.len()))
+            .min(clamp_rows(n, sc, c.len()));
+        let (pa, pb, pc) = (
+            SendPtr(a.as_mut_ptr()),
+            SendPtr(b.as_mut_ptr()),
+            SendPtr(c.as_mut_ptr()),
+        );
         let g = move |i: usize| {
             // SAFETY: three disjoint row-strided buffers; each `i` dispatched once.
             let (ra, rb, rc) = unsafe {
@@ -423,7 +446,12 @@ impl Pool {
     /// `f(i)` for `i in 0..n`, collected into `Vec<R>` in **index order** (regardless
     /// of completion order). Parallel above `min_parallel`. No shared output during
     /// compute — each task writes only its own slot — so it is deterministic.
-    pub fn par_map<R: Send>(&self, n: usize, min_parallel: usize, f: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    pub fn par_map<R: Send>(
+        &self,
+        n: usize,
+        min_parallel: usize,
+        f: impl Fn(usize) -> R + Sync,
+    ) -> Vec<R> {
         let mut out: Vec<R> = Vec::with_capacity(n);
         let base: SendPtr<R> = SendPtr(out.as_mut_ptr());
         // Which slots hold a value. A panicking task leaves *gaps*, not a
@@ -439,11 +467,15 @@ impl Pool {
             unsafe { base.get().add(i).write(val) };
             filled_ref[i].store(true, Ordering::Release);
         };
-        let mut guard = PartialInit { ptr: SendPtr(out.as_mut_ptr()), filled: filled_ref, armed: true };
+        let mut guard = PartialInit {
+            ptr: SendPtr(out.as_mut_ptr()),
+            filled: filled_ref,
+            armed: true,
+        };
         self.run_ranges(n, min_parallel, &g);
         guard.armed = false; // completed: `out` takes ownership below
-        // SAFETY: the barrier in `run_ranges` initialized all `n` slots (it does
-        // not return until every dispatched chunk has signalled).
+                             // SAFETY: the barrier in `run_ranges` initialized all `n` slots (it does
+                             // not return until every dispatched chunk has signalled).
         unsafe { out.set_len(n) };
         out
     }
@@ -455,7 +487,14 @@ impl Pool {
     /// operation per chunk (e.g. a batched matmul with per-chunk scratch). Whatever
     /// `f` does per row must be independent → bit-identical to processing all rows
     /// in one serial call.
-    pub fn par_chunks_mut(&self, out: &mut [f32], stride: usize, n: usize, min_parallel: usize, f: impl Fn(usize, usize, &mut [f32]) + Sync) {
+    pub fn par_chunks_mut(
+        &self,
+        out: &mut [f32],
+        stride: usize,
+        n: usize,
+        min_parallel: usize,
+        f: impl Fn(usize, usize, &mut [f32]) + Sync,
+    ) {
         let n = clamp_rows(n, stride, out.len()); // see `par_rows_mut`
         if n == 0 {
             return;
@@ -470,7 +509,12 @@ impl Pool {
             let start = ci * chunk;
             let end = (start + chunk).min(n);
             // SAFETY: chunks are disjoint contiguous row ranges; each `ci` runs once.
-            let seg = unsafe { std::slice::from_raw_parts_mut(base.get().add(start * stride), (end - start) * stride) };
+            let seg = unsafe {
+                std::slice::from_raw_parts_mut(
+                    base.get().add(start * stride),
+                    (end - start) * stride,
+                )
+            };
             f(start, end, seg);
         };
         // dispatch over chunk indices; run_ranges is serial when nchunks == 1.
@@ -499,13 +543,23 @@ pub fn global() -> &'static Pool {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(16)).unwrap_or(4));
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().min(16))
+                    .unwrap_or(4)
+            });
         Pool::new(w)
     })
 }
 
 /// [`Pool::par_rows_mut`] on the global pool.
-pub fn par_rows_mut(out: &mut [f32], stride: usize, n: usize, min_parallel: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+pub fn par_rows_mut(
+    out: &mut [f32],
+    stride: usize,
+    n: usize,
+    min_parallel: usize,
+    f: impl Fn(usize, &mut [f32]) + Sync,
+) {
     global().par_rows_mut(out, stride, n, min_parallel, f);
 }
 
@@ -526,7 +580,13 @@ pub fn par_map<R: Send>(n: usize, min_parallel: usize, f: impl Fn(usize) -> R + 
 }
 
 /// [`Pool::par_chunks_mut`] on the global pool.
-pub fn par_chunks_mut(out: &mut [f32], stride: usize, n: usize, min_parallel: usize, f: impl Fn(usize, usize, &mut [f32]) + Sync) {
+pub fn par_chunks_mut(
+    out: &mut [f32],
+    stride: usize,
+    n: usize,
+    min_parallel: usize,
+    f: impl Fn(usize, usize, &mut [f32]) + Sync,
+) {
     global().par_chunks_mut(out, stride, n, min_parallel, f);
 }
 
@@ -553,7 +613,10 @@ mod tests {
                     *slot += 1;
                 }
             }
-            assert!(seen.iter().all(|&c| c == 1), "n={n} w={w} groups={groups:?}: each index exactly once");
+            assert!(
+                seen.iter().all(|&c| c == 1),
+                "n={n} w={w} groups={groups:?}: each index exactly once"
+            );
         }
     }
 
@@ -562,9 +625,22 @@ mod tests {
         // Two groups of two workers: group 0's ranges must all precede group 1's
         // (contiguous per-group blocks — the node-locality property).
         let plan = plan_assignments(100, 4, Some(&[0, 0, 1, 1]));
-        let g0_max = plan.iter().filter(|&&(w, _, _)| w < 2).map(|&(_, _, e)| e).max().unwrap_or(0);
-        let g1_min = plan.iter().filter(|&&(w, _, _)| w >= 2).map(|&(_, s, _)| s).min().unwrap_or(usize::MAX);
-        assert!(g0_max <= g1_min, "group 0's block ends before group 1's begins: {plan:?}");
+        let g0_max = plan
+            .iter()
+            .filter(|&&(w, _, _)| w < 2)
+            .map(|&(_, _, e)| e)
+            .max()
+            .unwrap_or(0);
+        let g1_min = plan
+            .iter()
+            .filter(|&&(w, _, _)| w >= 2)
+            .map(|&(_, s, _)| s)
+            .min()
+            .unwrap_or(usize::MAX);
+        assert!(
+            g0_max <= g1_min,
+            "group 0's block ends before group 1's begins: {plan:?}"
+        );
         // Proportional: equal worker counts → ~equal halves.
         assert_eq!(g0_max, 50);
     }
@@ -578,7 +654,12 @@ mod tests {
         let par = pool.par_map(n, 2, |i| (i as f32 * 1.5 - 3.0).sin());
         let serial: Vec<f32> = (0..n).map(|i| (i as f32 * 1.5 - 3.0).sin()).collect();
         assert_eq!(par.len(), n);
-        assert!(par.iter().zip(&serial).all(|(a, b)| a.to_bits() == b.to_bits()), "par_map must be bit-identical + ordered");
+        assert!(
+            par.iter()
+                .zip(&serial)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "par_map must be bit-identical + ordered"
+        );
     }
 
     #[test]
@@ -588,7 +669,10 @@ mod tests {
         let (n, stride) = (257usize, 40usize);
         let src: Vec<f32> = (0..n * stride).map(|k| (k as f32).cos()).collect();
         let write = |i: usize, row: &mut [f32]| {
-            let s: f64 = src[i * stride..i * stride + stride].iter().map(|&v| v as f64 * v as f64).sum();
+            let s: f64 = src[i * stride..i * stride + stride]
+                .iter()
+                .map(|&v| v as f64 * v as f64)
+                .sum();
             let inv = 1.0 / (s / stride as f64 + 1e-6).sqrt();
             for (d, out) in row.iter_mut().enumerate() {
                 *out = (src[i * stride + d] as f64 * inv) as f32;
@@ -601,7 +685,10 @@ mod tests {
         for i in 0..n {
             write(i, &mut serial[i * stride..i * stride + stride]);
         }
-        assert!(par.iter().zip(&serial).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(par
+            .iter()
+            .zip(&serial)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     #[test]
@@ -638,7 +725,12 @@ mod tests {
         pool.par_rows_mut3((&mut pa, &mut pb, &mut pc), [sa, sb, sc], n, 2, write);
         let (mut ra, mut rb, mut rc) = (vec![0f32; n * sa], vec![0f32; n * sb], vec![0f32; n * sc]);
         for i in 0..n {
-            write(i, &mut ra[i * sa..i * sa + sa], &mut rb[i * sb..i * sb + sb], &mut rc[i * sc..i * sc + sc]);
+            write(
+                i,
+                &mut ra[i * sa..i * sa + sa],
+                &mut rb[i * sb..i * sb + sb],
+                &mut rc[i * sc..i * sc + sc],
+            );
         }
         assert_eq!((pa, pb, pc), (ra, rb, rc));
     }
@@ -660,7 +752,10 @@ mod tests {
         pool.par_chunks_mut(&mut par, stride, n, 8, fill);
         let mut ser = vec![0f32; n * stride];
         fill(0, n, &mut ser); // one whole call = the serial oracle
-        assert!(par.iter().zip(&ser).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(par
+            .iter()
+            .zip(&ser)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
     }
 
     #[test]
@@ -690,7 +785,10 @@ mod tests {
                 i
             })
         }));
-        assert!(r.is_err(), "a panicking parallel task must surface, not deadlock");
+        assert!(
+            r.is_err(),
+            "a panicking parallel task must surface, not deadlock"
+        );
     }
 
     #[test]
@@ -725,7 +823,11 @@ mod tests {
             })
         }));
         assert!(r.is_err(), "the panic must surface");
-        assert_eq!(LIVE.load(Ordering::Relaxed), 0, "every written value must be dropped, not leaked");
+        assert_eq!(
+            LIVE.load(Ordering::Relaxed),
+            0,
+            "every written value must be dropped, not leaked"
+        );
     }
 
     #[test]
@@ -736,7 +838,10 @@ mod tests {
         let mut out = vec![0f32; 8 * 4]; // 8 rows of 4
         pool.par_rows_mut(&mut out, 4, 64, 2, |i, row| row.fill(i as f32)); // 64 >> 8
         assert_eq!(out.len(), 32);
-        assert!(out.chunks(4).enumerate().all(|(i, r)| r.iter().all(|&v| v == i as f32)));
+        assert!(out
+            .chunks(4)
+            .enumerate()
+            .all(|(i, r)| r.iter().all(|&v| v == i as f32)));
         // stride 0 would divide by zero — it degenerates to "no rows".
         pool.par_rows_mut(&mut out, 0, 4, 2, |_, _| {});
     }

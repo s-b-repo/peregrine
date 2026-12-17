@@ -101,6 +101,21 @@ Building with the feature does not enable the GPU — runtime is opt-in:
   both now synchronize before returning. When adding a `pipe_*` op, launching it
   anywhere but `ctx->stream` is a correctness bug, not a style choice — and a
   silent one, since capture omits foreign-stream ops without an error.
+- **Device-resident decode seam** (2026-12-14): `coli_cuda_pipe_w4_gemv` is the
+  per-projection GEMV with activations already on the device — same
+  `w4_gemv_rows` kernel as the host-staging `coli_cuda_w4_matvec`, minus both
+  transfers and the per-call synchronize that made chaining pointless. Its
+  staging half is `PipeBuffer` (RAII device buffer, async stream-ordered
+  upload/download, sync-before-free `Drop`) plus the `_async` pipe staging
+  entries, which unlike the syncing forms are legal inside a graph capture.
+  On the Rust side the async expert upload is now staged-ownership:
+  `GpuExpert::upload_int4_async_staged` moves the host buffers into a
+  `StagedUpload` guard that discharges the sync-before-free obligation by
+  construction, so the `#![forbid(unsafe_code)]` model crate needs no
+  `unsafe` block (it could not write one — that is what forced this shape).
+  What remains unwired is the full-layer version: capturing a whole decode
+  step's projection chain still needs the activations resident end-to-end
+  through attention, which is the remaining GPU-lane work above.
 - **Dynamic residency**: `reheat()` re-selects the hottest experts every 256
   steps from the routing heat table. `COLI_GPU_TIER_SWAP=lfru|freq` replaces the
   whole-set re-plan with an incremental one-swap-per-layer policy
@@ -204,11 +219,12 @@ here is a *second* GPU, a second host, and a GDS driver stack.
 [Designs for the work this box cannot run](scale-out-design.md) — multi-GPU
 expert ownership and migration, GPUDirect Storage, NVLink-aware placement, VRAM
 replication, and distributed sharding across hosts, each naming the `file:line`
-seam that would change. The short version for the GPU lane: the tier's
-single-device assumption is exactly two lines (`gpu.rs:1444` `init(&[0])` and
-`:1447` `let device = 0`), because everything downstream already threads
-`device` as a parameter and the `.cu` side already builds up to
-`COLI_CUDA_MAX_DEVICES` contexts.
+seam that would change. The short version for the GPU lane: device
+selection has since landed — `COLI_GPU_DEVICES=0,1` selects devices
+(`peregrine-model/src/devices.rs`) and the tier partitions residency across
+every selected device (`gpu.rs`, `selected_devices()`). What remains unbuilt
+is the placement layer above that: NVLink-aware placement, VRAM replication,
+and expert migration between devices.
 
 Of the items that are *not* hardware-blocked, persistent CUDA kernels are
 declined above; the `cudaMallocAsync` pool is **closed on measurement

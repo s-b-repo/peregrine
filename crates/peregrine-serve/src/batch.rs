@@ -19,6 +19,8 @@ use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
 use peregrine_core::Error;
+
+use crate::jsonmask::JsonObjectMask;
 use peregrine_model::{Model, RouteHistory, Sampler, SeqKv};
 use tokio::sync::mpsc;
 
@@ -131,9 +133,18 @@ struct PrefixEntry {
 ///
 /// Entries are matched by comparing **tokens**, not a hash. A hash-only key would
 /// let a collision serve another prompt's KV, which is silent, unbounded
-/// corruption of the output — the one failure mode this must not have.
+/// corruption of the output — the one failure mode this must not have. The
+/// lookup is therefore a token *trie* (below): walking it compares the actual
+/// tokens along the shared path, so a match is exact by construction, at
+/// O(match length) instead of the old O(entries × common-prefix) scan whose
+/// long-shared-system-prompt case re-walked the same tokens per entry.
 struct PrefixCache {
     entries: Vec<PrefixEntry>,
+    /// Token trie over `entries[i].tokens`; `terminals` hold entry indices.
+    /// Rebuilt wholesale after every mutation in [`Self::insert`] (inserts
+    /// are per-completed-prefill, not per-token — lookups are the hot side
+    /// and stay index-only). Node 0 is the root (empty prefix, no terminal).
+    trie: Vec<PrefixTrieNode>,
     budget: usize,
     used: usize,
     clock: u64,
@@ -141,15 +152,70 @@ struct PrefixCache {
     tokens_saved: u64,
 }
 
+/// One trie node: children keyed by the next token, and the entry whose
+/// token list ends exactly here, if any.
+struct PrefixTrieNode {
+    children: std::collections::HashMap<i32, usize>,
+    terminal: Option<usize>,
+}
+
+/// Smallest entry index terminating in `node`'s subtree (`None` if the
+/// subtree holds no complete entry). Iterative: trie depth is prompt-length
+/// scale, far beyond a safe recursion depth.
+fn subtree_min_terminal(trie: &[PrefixTrieNode], node: usize) -> Option<usize> {
+    let mut best = trie[node].terminal;
+    let mut stack: Vec<usize> = trie[node].children.values().copied().collect();
+    while let Some(n) = stack.pop() {
+        if let Some(t) = trie[n].terminal {
+            best = Some(best.map_or(t, |b| b.min(t)));
+        }
+        stack.extend(trie[n].children.values().copied());
+    }
+    best
+}
+
 impl PrefixCache {
     fn new(budget: usize) -> PrefixCache {
         PrefixCache {
             entries: Vec::new(),
+            trie: vec![PrefixTrieNode {
+                children: std::collections::HashMap::new(),
+                terminal: None,
+            }],
             budget,
             used: 0,
             clock: 0,
             hits: 0,
             tokens_saved: 0,
+        }
+    }
+
+    /// Rebuild the token trie from the current entries. Called after every
+    /// mutation (push, covered-retain, evict-swap) because those reorder or
+    /// remove entries and would stale the terminal indices.
+    fn rebuild_trie(&mut self) {
+        self.trie = vec![PrefixTrieNode {
+            children: std::collections::HashMap::new(),
+            terminal: None,
+        }];
+        for (idx, e) in self.entries.iter().enumerate() {
+            let mut node = 0usize;
+            for &tok in &e.tokens {
+                let next = match self.trie[node].children.get(&tok) {
+                    Some(&n) => n,
+                    None => {
+                        let n = self.trie.len();
+                        self.trie[node].children.insert(tok, n);
+                        self.trie.push(PrefixTrieNode {
+                            children: std::collections::HashMap::new(),
+                            terminal: None,
+                        });
+                        n
+                    }
+                };
+                node = next;
+            }
+            self.trie[node].terminal = Some(idx);
         }
     }
 
@@ -165,21 +231,35 @@ impl PrefixCache {
             return None;
         }
         let cap = prompt.len() - 1;
-        let mut best: Option<(usize, usize)> = None; // (entry index, prefix len)
-        for (i, e) in self.entries.iter().enumerate() {
-            let n = e
-                .tokens
-                .iter()
-                .zip(prompt)
-                .take_while(|(a, b)| a == b)
-                .count()
-                .min(cap)
-                .min(e.kv.len());
-            if n > 0 && best.is_none_or(|(_, b)| n > b) {
-                best = Some((i, n));
-            }
+        // Walk the token trie along `prompt` itself: every step compares the
+        // actual next token, so reaching depth `d` proves some entry shares
+        // the prompt's first `d` tokens exactly — the same guarantee as the
+        // former linear scan, whose best LCP length is precisely the deepest
+        // reachable depth. The entry to seed from is any terminal in that
+        // node's subtree (its tokens share the walked prefix by
+        // construction, and insert maintains `kv.len() >= tokens.len()`, so
+        // its KV covers the walked depth); the smallest such index keeps
+        // the choice deterministic. The `kv.len()` min preserves the old
+        // cap semantics if that invariant ever breaks.
+        let mut node = 0usize;
+        let mut depth = 0usize;
+        for &tok in &prompt[..cap] {
+            let Some(&next) = self.trie[node].children.get(&tok) else {
+                break;
+            };
+            node = next;
+            depth += 1;
         }
-        best
+        if depth == 0 {
+            return None;
+        }
+        let i = subtree_min_terminal(&self.trie, node)?;
+        let n = depth.min(self.entries[i].kv.len());
+        if n > 0 {
+            Some((i, n))
+        } else {
+            None
+        }
     }
 
     /// Longest cached prefix of `prompt`, as a seeded cache and its length.
@@ -217,16 +297,21 @@ impl PrefixCache {
         // here keeps a conversation's turn-by-turn retires from accumulating
         // one entry per turn (each a prefix of the next).
         let used = &mut self.used;
+        let mut trie_dirty = false;
         self.entries.retain(|e| {
             let covered = e.tokens.len() < prompt.len() && prompt.starts_with(&e.tokens);
             if covered {
                 *used = used.saturating_sub(e.bytes);
+                trie_dirty = true;
             }
             !covered
         });
         let snapshot = kv.clone_prefix(prompt.len());
         let bytes = snapshot.bytes();
         if bytes > self.budget {
+            if trie_dirty {
+                self.rebuild_trie();
+            }
             return; // a single sequence larger than the whole budget
         }
         self.clock += 1;
@@ -249,6 +334,9 @@ impl PrefixCache {
             };
             self.used -= self.entries.swap_remove(victim).bytes;
         }
+        // Push + possible evictions (and any covered-retain above) all
+        // reorder/remove entries: the trie rebuilds wholesale here.
+        self.rebuild_trie();
     }
 }
 
@@ -335,6 +423,9 @@ struct Prefilling {
     /// another request's class produces a map that is confidently wrong — see
     /// `Model::accumulate_topic_for`.
     class: peregrine_model::TokenClass,
+    /// Constrain this completion to a JSON object document; carried from
+    /// the request into the `SeqState`, where the automaton lives.
+    json_object: bool,
 }
 
 /// Request priority. Higher priority requests are admitted and drained before
@@ -372,6 +463,11 @@ pub struct EngineRequest {
     /// covered. `None` — the default for every historical caller — costs
     /// nothing and changes nothing.
     pub attribution: Option<std::sync::Arc<RequestAttribution>>,
+    /// Constrain this completion to a JSON object document
+    /// (`response_format: {"type": "json_object"}`); the HTTP layer refuses
+    /// `json_schema` rather than silently ignoring it. False — the default
+    /// for every historical caller — changes nothing.
+    pub json_object: bool,
 }
 
 /// Which tier answered a prefix lookup.
@@ -557,6 +653,22 @@ pub struct EngineTelemetry {
     /// Together they say which of the two terms in
     /// `(1 + accepted) / union_growth` is actually limiting a run.
     pub spec_union_stops: u64,
+    /// Times `COLI_SPEC_BYTEPRICE` cut a draft below the depth the union
+    /// ceiling (and row/token budgets) would otherwise have allowed, because
+    /// this sequence's measured acceptance made the survival probability of
+    /// the deeper positions too low to pay for their verify rows. Zero when
+    /// the gate is off (the default) or never binds.
+    ///
+    /// The per-sequence counterpart of `spec_union_stops`: that one prices a
+    /// tick in *entries*, uniformly for every sequence in it; this one prices
+    /// a sequence by its own recent yield, so a stream that keeps rejecting
+    /// drafts stops spending expert bytes on deep positions while a stream
+    /// that accepts nearly everything keeps the full depth.
+    pub spec_byteprice_stops: u64,
+    /// Masked sequences whose drafts were suppressed this tick.
+    pub json_spec_suppressed: u64,
+    /// Tokens emitted under an active JSON mask (the mask's denominator).
+    pub json_masked_tokens: u64,
     /// Ticks on which a sequence's two draft sources disagreed enough to be
     /// worth verifying as a **tree** (`COLI_DRAFT_TREE`), and — of those — how
     /// often the accepted path left the first branch.
@@ -592,7 +704,7 @@ pub struct EngineTelemetry {
     pub rlm: (u64, u64),
     /// Disk-persisted KV sessions `(saved, loaded, tokens_restored)`,
     /// cumulative — `None` unless `COLI_KV_STORE_DIR` is set.
-    pub kvstore: Option<(u64, u64, u64)>,
+    pub kvstore: Option<crate::kvstore::KvStoreStats>,
     /// O_DIRECT slab buffers currently checked out across the streaming rings
     /// (`None` when experts are resident). Stuck at the pool cap = reads are
     /// serializing on buffer availability.
@@ -688,6 +800,12 @@ struct Queued {
 struct EngineShared {
     telemetry: std::sync::Arc<parking_lot::Mutex<EngineTelemetry>>,
     queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Per-token text lookup for JSON-mask advancement (`response_format`).
+    /// The engine is tokenizer-free; the spawner (which owns the tokenizer)
+    /// supplies this. `None` means no masked request can be served — the HTTP
+    /// layer refuses `response_format` in that case instead of emitting
+    /// unconstrained text and calling it constrained.
+    tok_text: Option<TokText>,
 }
 
 /// Every engine-loop knob, resolved from the environment **once at spawn** and
@@ -722,6 +840,8 @@ pub(crate) struct EngineKnobs {
     draft_ngram: usize,
     /// `COLI_SPEC_UNION_MAX` — see [`spec_union_max`].
     spec_union_max: u64,
+    /// `COLI_SPEC_BYTEPRICE` — see [`spec_byteprice`].
+    spec_byteprice: f32,
     /// `COLI_DRAFT_TREE` — see [`draft_tree`].
     draft_tree: bool,
     /// `COLI_MAX_BATCH_ROWS` — see [`max_batch_rows`].
@@ -750,6 +870,7 @@ impl EngineKnobs {
             "spec_conf": self.spec_conf,
             "spec_gdn": self.spec_gdn,
             "spec_union_max": self.spec_union_max,
+            "spec_byteprice": self.spec_byteprice,
             "max_batch_rows": self.max_batch_rows,
             "queue_depth": self.queue_depth_cap,
             "adaptive_window": self.adaptive_window_ratio,
@@ -783,6 +904,7 @@ impl EngineKnobs {
             spec_gdn_max_b: spec_gdn_max_b(),
             draft_ngram: draft_ngram(),
             spec_union_max: spec_union_max(),
+            spec_byteprice: spec_byteprice(),
             draft_tree: draft_tree(),
             max_batch_rows: max_batch_rows(),
             queue_depth_cap: queue_depth_cap(),
@@ -796,17 +918,25 @@ impl EngineKnobs {
 /// `max_batch` sequences per step. Returns a submit handle and the thread's join
 /// handle (the thread exits once every [`EngineHandle`] is dropped and all active
 /// sequences finish).
-pub fn spawn(model: Model, max_batch: usize) -> Result<(EngineHandle, JoinHandle<()>), Error> {
-    spawn_with_knobs(model, max_batch, EngineKnobs::from_env())
-}
-
-/// [`spawn`] with the knobs supplied by the caller — production hands it
+/// Spawn with the knobs supplied by the caller — production hands it
 /// [`EngineKnobs::from_env`]; tests hand it a struct with the fields under test
 /// overridden, so no test ever mutates the process environment.
 pub(crate) fn spawn_with_knobs(
     model: Model,
     max_batch: usize,
     knobs: EngineKnobs,
+) -> Result<(EngineHandle, JoinHandle<()>), Error> {
+    spawn_full(model, max_batch, knobs, None)
+}
+
+/// [`spawn_with_knobs`] plus the per-token text lookup
+/// `response_format: json_object` needs. `tok_text` is called on the engine
+/// thread at token rate for masked sequences only.
+pub(crate) fn spawn_full(
+    model: Model,
+    max_batch: usize,
+    knobs: EngineKnobs,
+    tok_text: Option<TokText>,
 ) -> Result<(EngineHandle, JoinHandle<()>), Error> {
     let (tx_normal, rx_normal) = mpsc::unbounded_channel::<Queued>();
     let (tx_high, rx_high) = mpsc::unbounded_channel::<Queued>();
@@ -816,6 +946,7 @@ pub(crate) fn spawn_with_knobs(
     let shared = EngineShared {
         telemetry: telemetry.clone(),
         queued: queued.clone(),
+        tok_text,
     };
     let join = std::thread::Builder::new()
         .name("peregrine-batch".to_string())
@@ -862,6 +993,8 @@ struct SpecOverride {
     ngram: Option<usize>,
     /// `COLI_SPEC_UNION_MAX`.
     union_max: Option<u64>,
+    /// `COLI_SPEC_BYTEPRICE`.
+    byteprice: Option<f32>,
     /// `COLI_DRAFT_TREE`.
     tree: Option<bool>,
 }
@@ -912,6 +1045,9 @@ fn spawn_spec(
     }
     if let Some(u) = spec.union_max {
         knobs.spec_union_max = u;
+    }
+    if let Some(b) = spec.byteprice {
+        knobs.spec_byteprice = b;
     }
     if let Some(t) = spec.tree {
         knobs.draft_tree = t;
@@ -1117,6 +1253,43 @@ fn spec_conf() -> f32 {
         .unwrap_or(0.0)
 }
 
+/// Minimum survival probability for a speculative draft position to earn its
+/// verify row (`COLI_SPEC_BYTEPRICE`, clamped to `[0, 1)`). `0`/unset/
+/// invalid/non-finite is **off** — the historical behaviour, bit-identical.
+///
+/// The pricing the other two speculation gates do not do. `COLI_SPEC_CONF`
+/// prunes a draft by the head's *own* confidence in the tokens it is
+/// proposing right now, and [`spec_union_max`] prunes by a tick-wide byte
+/// ceiling at a *uniform* per-row price. Neither asks the question a
+/// streaming-context engine actually pays for: what has *this sequence*
+/// been accepting lately? Draft yield is bimodal per stream (predictable
+/// continuations accept nearly everything, exploratory ones nearly
+/// nothing), so a global depth spends the same verify-row expert bytes on a
+/// stream that rejected its last four drafts outright as on one that
+/// accepted all four. [`bytepriced_depth`] prices position `g` of a draft by
+/// `ema^g` — the probability, at this sequence's measured per-position
+/// acceptance `ema`, that the first `g` drafts all survive — and admits it
+/// only while that probability clears this floor.
+///
+/// Depth-only, exactly like the floor and the ceiling: it changes how many
+/// rows are proposed and never which token is emitted (`accept_run` still
+/// pins the greedy stream), and a priced depth of 0 is plain decode, not a
+/// refused request.
+///
+/// **Unset by default and deliberately untuned**, for the same reason
+/// [`spec_union_max`] is: the floor that should set it is measured
+/// accepted-tokens-per-expert-byte on the real container, and picking one
+/// before that exists would be tuning against a quantity nobody has
+/// measured.
+fn spec_byteprice() -> f32 {
+    std::env::var("COLI_SPEC_BYTEPRICE")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 0.999_999))
+        .unwrap_or(0.0)
+}
+
 /// Extend speculation to temperature > 0 requests via rejection sampling
 /// (`COLI_DRAFT_SAMPLED`). Default **off**, and it is not a performance knob.
 ///
@@ -1264,6 +1437,58 @@ fn union_depth_cap(cap: u64, per_row: f64, n_active: usize) -> usize {
         rows_afforded as usize
     };
     rows.max(1) - 1
+}
+
+/// Draft depth priced by this sequence's measured acceptance: the deepest
+/// `g <= want` whose survival probability `ema^g` still clears
+/// `min_survival`, where `ema` is the sequence's EMA of per-draft acceptance
+/// (see `SeqState::accept_ema`) and `seen` how many drafted ticks that EMA
+/// has absorbed. `0` is a legal answer — it means "do not draft this tick",
+/// and plain decode still progresses.
+///
+/// Survival is the product form because acceptance is a *prefix* property:
+/// draft position `g` is only ever emitted if every draft before it was
+/// accepted, so its probability of paying is `ema^g` — decaying
+/// geometrically in depth even at a healthy acceptance rate, which is
+/// exactly why a flat depth is the wrong shape for a low-yield stream. At
+/// `ema = 0.5` and a 0.1 floor only three positions clear it
+/// (0.5³ = 0.125 ≥ 0.1 > 0.5⁴); at `ema = 0.9` the same floor admits seven.
+///
+/// An unseen sequence (`seen == 0`) prices at the 0.5 prior rather than at
+/// its stored initial value, so the first drafted tick is priced on a guess
+/// that is at least stated in one place. The prior is deliberately the
+/// middle of the range: pricing a new stream at 0 would refuse it the very
+/// drafts that would measure it, and at 1 would spend unmeasured bytes.
+///
+/// Off cases return `want` untouched, bit-identical to the historical
+/// engine: a non-positive or non-finite floor, or a non-finite measured
+/// acceptance (which after the clamp can only mean a NaN EMA — an infinite
+/// one clamps to 1.0, "accepts everything", and correctly keeps full
+/// depth). Depth-only by construction, like [`union_depth_cap`] beside it:
+/// this function decides how many rows to propose and can never decide
+/// which token is emitted.
+///
+/// Pure so the policy is testable without a model, for the same reason
+/// [`draft_depth_for`] and [`union_depth_cap`] are.
+fn bytepriced_depth(want: usize, ema: f32, seen: u32, min_survival: f32) -> usize {
+    if min_survival <= 0.0 || !min_survival.is_finite() {
+        return want;
+    }
+    let ema_eff = if seen == 0 { 0.5 } else { ema.clamp(0.0, 1.0) };
+    if !ema_eff.is_finite() {
+        return want;
+    }
+    let mut survival = 1.0f32;
+    let mut depth = 0;
+    for g in 1..=want {
+        survival *= ema_eff;
+        if survival >= min_survival {
+            depth = g;
+        } else {
+            break;
+        }
+    }
+    depth
 }
 
 /// Fuse a prefill chunk into the same forward as the decode batch
@@ -1475,6 +1700,26 @@ struct SeqState {
     /// Whether this tick's `draft` came from prompt-lookup rather than the MTP
     /// head. Only for accounting — the accept rule is the same either way.
     draft_from_ngram: bool,
+    /// This sequence's measured draft acceptance, as an EMA of each drafted
+    /// tick's accepted fraction (`accepted / drafted`, α = 0.3 after the
+    /// first sample). What [`bytepriced_depth`] prices this sequence's next
+    /// draft by under `COLI_SPEC_BYTEPRICE`.
+    ///
+    /// Per sequence rather than per engine because draft yield is a property
+    /// of the stream, not the batch: two concurrent requests routinely sit
+    /// at opposite ends of it (one reciting a list it can quote, one
+    /// reasoning through a branch), and a pooled EMA would price both at the
+    /// average of a bimodal distribution — a number that describes neither.
+    /// Starts at the 0.5 prior [`bytepriced_depth`] also assumes for an
+    /// unseen sequence, so the stored value is never read before the first
+    /// sample replaces it.
+    accept_ema: f32,
+    /// Drafted ticks [`Self::accept_ema`] has absorbed. `0` means "no
+    /// measurement yet" — [`bytepriced_depth`] prices that case at the 0.5
+    /// prior instead of trusting the stored initial value, which is what
+    /// keeps a freshly admitted sequence from being priced by a number
+    /// nobody measured.
+    accept_seen: u32,
     /// The candidate **tree** this tick's rows form, when `COLI_DRAFT_TREE` is
     /// on and both draft sources produced something.
     ///
@@ -1484,6 +1729,14 @@ struct SeqState {
     /// row's parent is, which decides the row's RoPE depth, its key set, and
     /// which subset of slots survives acceptance.
     tree: Option<peregrine_model::CandidateTree>,
+    /// Incremental JSON-object prefix automaton, alive only for
+    /// `response_format: json_object` requests. `None` — every historical
+    /// path — costs one `Option` test per commit and changes nothing.
+    /// When `Some`, speculation is suppressed for this sequence (the accept
+    /// rules decide by the *unmasked* model argmax) and the mask restricts
+    /// both greedy argmax and sampled picks to continuations that keep the
+    /// completion a prefix of some valid JSON object.
+    json_mask: Option<JsonObjectMask>,
     /// The fed-token log, row-aligned with `seq`: `toks[i]` is the token whose
     /// feed produced KV row `i` (the prompt, then each committed decode/draft
     /// token). Kept so a retiring sequence can hand `prompt + output` to the
@@ -1497,6 +1750,163 @@ struct SeqState {
 /// The engine loop: admit + prefill new requests, then decode all active
 /// sequences one batched step at a time until each hits a stop id, its token
 /// budget, or a dropped client.
+/// Per-token text lookup for JSON-mask advancement. The engine holds no
+/// tokenizer, so the spawner hands in the one closure it can cheaply make:
+/// token id → that token's text piece (`TokenBackend::piece`). Called only
+/// for masked sequences, only at token rate.
+pub(crate) type TokText = std::sync::Arc<dyn Fn(i32) -> String + Send + Sync>;
+
+/// Memo of per-automaton-state allowed-token bitmaps.
+///
+/// The mask's future behavior is a pure function of its state, and states
+/// repeat heavily (every position inside a number, every position between
+/// two array elements), so the O(vocab) probe is paid once per distinct
+/// state rather than once per token. Bounded at [`JSON_VOCAB_MEMO_MAX`]
+/// entries — a wholesale clear rather than an LRU, because a state that has
+/// not recurred within 32 distinct states is not going to.
+struct JsonVocab {
+    per_state: std::collections::HashMap<u64, std::sync::Arc<Vec<bool>>>,
+}
+
+/// Memo cap. Each entry is `vocab` bytes (154 880 at GLM-5.2 shapes — one
+/// bitmap per state), so 32 states is at most ~4.8 MB, spent only while a
+/// masked request is in flight.
+const JSON_VOCAB_MEMO_MAX: usize = 32;
+
+impl JsonVocab {
+    fn new() -> JsonVocab {
+        JsonVocab {
+            per_state: std::collections::HashMap::new(),
+        }
+    }
+
+    /// The allowed-token bitmap for this mask state, probing `tok_text`
+    /// once per token on a miss. `vocab` must be the row width the caller
+    /// will index with.
+    fn bitmap(
+        &mut self,
+        mask: &JsonObjectMask,
+        tok_text: &TokText,
+        vocab: usize,
+    ) -> std::sync::Arc<Vec<bool>> {
+        let fp = json_state_fp(mask);
+        if let Some(v) = self.per_state.get(&fp) {
+            return std::sync::Arc::clone(v);
+        }
+        let mut allowed = vec![false; vocab];
+        for (t, slot) in allowed.iter_mut().enumerate() {
+            *slot = mask.allows(&tok_text(t as i32));
+        }
+        if self.per_state.len() >= JSON_VOCAB_MEMO_MAX {
+            self.per_state.clear();
+        }
+        let arc = std::sync::Arc::new(allowed);
+        self.per_state.insert(fp, std::sync::Arc::clone(&arc));
+        arc
+    }
+}
+
+/// State fingerprint: the automaton's `Debug` form is a complete
+/// description of its transition function, so hashing it is exact by
+/// construction (and cheap — the state is a handful of enum variants).
+fn json_state_fp(mask: &JsonObjectMask) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{mask:?}").hash(&mut h);
+    h.finish()
+}
+
+/// Pick from a logit row under an active JSON mask: `None` when **no** token
+/// can continue the document. No mask — every historical path — is the
+/// unchanged `sampler.pick` call, reported as `Some`.
+///
+/// `None` is a real outcome, not an error: once the document is complete the
+/// automaton allows nothing but whitespace, so a tokenizer with no
+/// whitespace piece leaves the sequence with no legal continuation — and the
+/// caller must stop the run then, not fall back to an unconstrained token
+/// (an earlier revision did exactly that, and a "masked" completion emitted
+/// `{"a":1}xxxxx`).
+///
+/// Greedy takes the **highest-logit allowed token**, the same comparison the
+/// unconstrained argmax makes restricted to survivors; sampled requests zero
+/// (not remove) the forbidden logits so the distribution renormalizes over
+/// survivors only.
+fn json_pick(
+    row: &[f32],
+    mask: &mut Option<JsonObjectMask>,
+    cache: &mut JsonVocab,
+    tok_text: &Option<TokText>,
+    vocab: usize,
+    sampler: &mut Sampler,
+) -> Option<i32> {
+    let Some(m) = mask.as_ref() else {
+        return Some(sampler.pick(row, -1) as i32);
+    };
+    // A dead automaton or a missing tokenizer means the constraint cannot
+    // observe its own output — a mask that can only reject, never guide.
+    // Drop it (the text emitted so far is already valid JSON-prefix) rather
+    // than serving a constraint that will refuse every token from here.
+    if m.is_dead() || tok_text.is_none() {
+        *mask = None;
+        return Some(sampler.pick(row, -1) as i32);
+    }
+    let Some(tt) = tok_text.as_ref() else {
+        return Some(sampler.pick(row, -1) as i32);
+    };
+    let allowed = cache.bitmap(m, tt, vocab);
+    if sampler.temp <= 0.0 {
+        row.iter()
+            .zip(allowed.iter())
+            .enumerate()
+            .filter(|(_, (_, &ok))| ok)
+            .max_by(|(ca, (a, _)), (cb, (b, _))| {
+                a.partial_cmp(b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(cb.cmp(ca))
+            })
+            .map(|(t, _)| Some(t as i32))
+            .unwrap_or(None)
+    } else {
+        let mut masked: Vec<f32> = row.to_vec();
+        for (slot, &ok) in masked.iter_mut().zip(allowed.iter()) {
+            if !ok {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        // Sampled with nothing allowed: `pick` on an all `-inf` row is
+        // defined (it degenerates to the uniform fallback), but serving that
+        // would be an unconstrained token wearing a constrained mask's name.
+        let any = masked.iter().any(|v| v.is_finite());
+        any.then(|| sampler.pick(&masked, -1) as i32)
+    }
+}
+
+/// The best allowed continuation of a row — the EOS-replacement token when
+/// a masked completion is still incomplete. `None` when no token is
+/// allowed, which the caller treats as "leave the stop token alone".
+fn json_best_allowed(
+    row: &[f32],
+    mask: Option<&JsonObjectMask>,
+    cache: &mut JsonVocab,
+    tok_text: &Option<TokText>,
+    vocab: usize,
+) -> Option<i32> {
+    let (Some(m), Some(tt)) = (mask, tok_text.as_ref()) else {
+        return None;
+    };
+    let allowed = cache.bitmap(m, tt, vocab);
+    row.iter()
+        .zip(allowed.iter())
+        .enumerate()
+        .filter(|(_, (_, &ok))| ok)
+        .max_by(|(ca, (a, _)), (cb, (b, _))| {
+            a.partial_cmp(b)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(cb.cmp(ca))
+        })
+        .map(|(t, _)| t as i32)
+}
+
 fn run(
     mut model: Model,
     mut rx_normal: mpsc::UnboundedReceiver<Queued>,
@@ -1505,7 +1915,11 @@ fn run(
     knobs: EngineKnobs,
     shared: EngineShared,
 ) {
-    let EngineShared { telemetry, queued } = shared;
+    let EngineShared {
+        telemetry,
+        queued,
+        tok_text,
+    } = shared;
     let fuse = knobs.fuse_prefill;
     let vocab = model.cfg.vocab as usize;
     let stop_ids = model.cfg.stop_ids.clone();
@@ -1546,6 +1960,20 @@ fn run(
     let mut union_entries_last: u64 = 0;
     let mut union_per_row_ewma: f64 = 0.0;
     let mut spec_union_stops: u64 = 0;
+    // Byte-priced admission accounting for `COLI_SPEC_BYTEPRICE`, declared
+    // beside the union counter because the two are the two byte-side gates on
+    // the same depth decision and are read against each other: which of them
+    // is actually cutting, the tick-wide ceiling or the per-sequence price.
+    let mut spec_byteprice_stops: u64 = 0;
+    // Structured-output (response_format) accounting: how many masked
+    // sequences had a draft suppressed this tick, and how many tokens the
+    // mask actually governed. A mask that suppresses nothing cost nothing;
+    // one that governs nothing was never exercised.
+    let mut json_spec_suppressed: u64 = 0;
+    let mut json_masked_tokens: u64 = 0;
+    // Per-state allowed-token memo, shared by every masked sequence (the
+    // automaton is per-sequence but the state space is not).
+    let mut json_vocab = JsonVocab::new();
     let mut spec_trees: u64 = 0;
     let mut spec_tree_branch_wins: u64 = 0;
     let note_wait = |w: u64, total: &mut u64, n: &mut u64, max: &mut u64| {
@@ -1754,9 +2182,12 @@ fn run(
                         &model,
                         &mut pending,
                         &mut active,
-                        vocab,
-                        &stop_ids,
-                        chunk_div,
+                        OutputCfg {
+                            vocab,
+                            stop_ids: &stop_ids,
+                            chunk_div,
+                            tok_text: &tok_text,
+                        },
                         &mut prefix,
                     ) as u64;
                 }
@@ -2072,6 +2503,36 @@ fn run(
                     spec_proposed += g as u64;
                     spec_accepted += k.min(g) as u64;
                 }
+                // This sequence's acceptance EMA, for `COLI_SPEC_BYTEPRICE`
+                // to price its next draft by (see [`bytepriced_depth`]).
+                // Updated here, at the one site that knows both halves of
+                // the sample — how many drafts this tick proposed (`g`) and
+                // how many the verify kept (`k`) — and for every draft
+                // source, because both become verify rows costing the same
+                // expert bytes; the split ledgers above are for *attribution*
+                // of the proposals, but the price of the next block of rows
+                // is a property of this stream's yield, whichever source
+                // proposed the last one. Depth-only: nothing here feeds
+                // `k`, `accept_run`, or what is emitted, so the greedy
+                // stream is bit-identical with the gate on or off.
+                let sample = (k.min(g) as f32 / g as f32).clamp(0.0, 1.0);
+                if sample.is_finite() {
+                    // α = 0.3, the same smoothing the union EWMA above uses.
+                    // The first sample replaces the prior outright rather
+                    // than blending toward a number nobody measured; a
+                    // non-finite stored EMA (which the guard below should
+                    // make unreachable) likewise resets to the sample
+                    // instead of poisoning every later blend.
+                    let blended = if s.accept_seen == 0 || !s.accept_ema.is_finite() {
+                        sample
+                    } else {
+                        s.accept_ema * 0.7 + sample * 0.3
+                    };
+                    if blended.is_finite() {
+                        s.accept_ema = blended;
+                    }
+                    s.accept_seen = s.accept_seen.saturating_add(1);
+                }
             }
             // **`s.next_tok` was already emitted** — by the prefill that
             // promoted this sequence, or by the previous round. It is the token
@@ -2130,12 +2591,71 @@ fn run(
                             vocab,
                             d_hidden,
                         };
-                        match rlm_refine_row(&model, &s.seq, s.pos, &rows, base, s.sampler.temp) {
+                        let picked = match rlm_refine_row(
+                            &model,
+                            &s.seq,
+                            s.pos,
+                            &rows,
+                            base,
+                            s.sampler.temp,
+                        ) {
                             Some((lg, h)) => {
                                 refined_hidden = Some(h);
-                                s.sampler.pick(&lg, -1) as i32
+                                json_pick(
+                                    &lg,
+                                    &mut s.json_mask,
+                                    &mut json_vocab,
+                                    &tok_text,
+                                    vocab,
+                                    &mut s.sampler,
+                                )
                             }
-                            None => s.sampler.pick(r, -1) as i32,
+                            None => json_pick(
+                                r,
+                                &mut s.json_mask,
+                                &mut json_vocab,
+                                &tok_text,
+                                vocab,
+                                &mut s.sampler,
+                            ),
+                        };
+                        // No legal continuation. A complete document ends the
+                        // run as a normal stop (the model was told, per token,
+                        // that nothing but whitespace could follow); an
+                        // incomplete one is a genuine dead end — the tokenizer
+                        // lacks a piece this state requires — and retires with
+                        // the reason rather than emitting a token the mask
+                        // forbade.
+                        match picked {
+                            Some(t) => t,
+                            // The document is closed: end the run here, with
+                            // the reason a completed stop would have carried.
+                            // Structurally, not by handing back a stop token —
+                            // that assumed `stop_ids` is non-empty, and a
+                            // checkpoint with none turned the sentinel into a
+                            // real emission (it decoded to `x`, and the mask
+                            // then died on it). The idiom matches the
+                            // tree-commit error path: finish, retire, next.
+                            None if s.json_mask.as_ref().is_some_and(|m| m.is_complete()) => {
+                                finish(&s.out, FinishReason::Stop);
+                                keep.push(false);
+                                continue;
+                            }
+                            // Incomplete with no legal continuation: the
+                            // tokenizer lacks a piece this state requires.
+                            // Retire with the reason rather than emit a token
+                            // the mask forbade — the same idiom the tree-commit
+                            // error path uses.
+                            None => {
+                                if let Err(e) = s.out.send(EngineOut::Error(
+                                    "response_format: no token can continue this JSON document"
+                                        .to_string(),
+                                )) {
+                                    peregrine_core::note_advisory_err("report json dead end", &e);
+                                }
+                                keep.push(false);
+                                continue;
+                            }
                         }
                     }
                     None => s.next_tok,
@@ -2157,6 +2677,32 @@ fn run(
             }
             run.push(final_next);
 
+            // A masked completion that is not yet a **complete** JSON object
+            // must not stop: EOS is allowed only from the automaton's
+            // accepting state. (A spec path can never be here under a mask —
+            // drafting is suppressed for masked sequences — so the run is a
+            // single token and its row is `base`.) Replacing the stop token
+            // with the best allowed continuation keeps the document
+            // closable; if the budget runs out first the sequence ends as
+            // `FinishReason::Length`, which is the honest reason.
+            if s.json_mask.as_ref().is_some_and(|m| !m.is_complete()) {
+                if let Some(slot) = run.last_mut() {
+                    if stop_ids.contains(slot) {
+                        let lo = base * vocab;
+                        if let Some(r) = logits.get(lo..lo + vocab) {
+                            if let Some(t) = json_best_allowed(
+                                r,
+                                s.json_mask.as_ref(),
+                                &mut json_vocab,
+                                &tok_text,
+                                vocab,
+                            ) {
+                                *slot = t;
+                            }
+                        }
+                    }
+                }
+            }
             let mut alive = true;
             let mut finished = None;
             let mut drafts_emitted = 0usize;
@@ -2169,6 +2715,24 @@ fn run(
                 if s.out.send(EngineOut::Token(tok as u32)).is_err() {
                     alive = false;
                     break;
+                }
+                if s.json_mask.is_some() {
+                    json_masked_tokens += 1;
+                    // Advance with this token's text; a token the mask
+                    // *allowed* must never kill it, so a dead result here
+                    // is a bug (probe and feed disagreeing), not a policy
+                    // outcome — drop the constraint loudly rather than
+                    // serve one that can only reject from now on.
+                    let advance = tok_text
+                        .as_ref()
+                        .map(|tt| s.json_mask.as_mut().is_some_and(|m| m.feed_str(&tt(tok))));
+                    if advance == Some(false) {
+                        peregrine_core::note_advisory_err(
+                            "json mask",
+                            &"prefix automaton died on a token it allowed; constraint dropped",
+                        );
+                        s.json_mask = None;
+                    }
                 }
                 s.produced += 1;
                 tokens_emitted += 1;
@@ -2429,7 +2993,7 @@ fn run(
                     sampled,
                 )
                 .min(depth_cap);
-                let g = want.min(union_cap);
+                let mut g = want.min(union_cap);
                 if g < want {
                     // The byte budget bit, not the row cap or the token budget —
                     // the number that says whether the ceiling is pruning waste
@@ -2437,10 +3001,44 @@ fn run(
                     // `spec_conf_stops` answers for the acceptance side.
                     spec_union_stops += 1;
                 }
+                // `COLI_SPEC_BYTEPRICE`: after the tick-wide union ceiling,
+                // price what is left by *this sequence's* measured yield.
+                // Position `g` only pays if every draft before it survives,
+                // so its survival probability is `accept_ema^g`; below the
+                // floor the verify row is expert bytes spent on a token
+                // that will almost certainly be truncated away. Priced from
+                // `want` but only *counted* when it cuts below the
+                // already-union-capped `g`, so each stop is attributed to
+                // the gate that actually bound — the union counter above
+                // keeps its exact historical semantics either way. A priced
+                // depth of 0 skips drafting this tick; the committed row
+                // still decodes, so the gate can stop speculation and is
+                // never allowed to stop progress.
+                if knobs.spec_byteprice > 0.0 {
+                    let bp =
+                        bytepriced_depth(want, s.accept_ema, s.accept_seen, knobs.spec_byteprice);
+                    if bp < g {
+                        spec_byteprice_stops += 1;
+                    }
+                    g = g.min(bp);
+                }
                 s.draft.clear();
                 s.draft_q.clear();
                 s.draft_from_ngram = false;
                 s.tree = None;
+                // Structured output forbids speculation for this sequence.
+                // `accept_run` decides by the model's own argmax over the
+                // *unmasked* logits, so masking only the commit would make
+                // the accepted stream differ from what greedy would emit —
+                // the exact identity `accept_run` exists to preserve — and
+                // a draft that violates the constraint is rejected anyway,
+                // wasting the very bytes speculation exists to save. So the
+                // mask and the draft head are mutually exclusive per
+                // sequence, counted rather than silent.
+                if s.json_mask.is_some() {
+                    json_spec_suppressed += 1;
+                    continue;
+                }
                 if g == 0 {
                     continue;
                 }
@@ -2580,7 +3178,11 @@ fn run(
             let out_cfg = OutputCfg {
                 vocab,
                 stop_ids: &stop_ids,
+                chunk_div,
+                tok_text: &tok_text,
             };
+            // `finish_prefill_chunk`, not `prefill_step`: this tick already
+            // ran the chunk forward, and re-forwarding would double-read it.
             tokens_emitted += finish_prefill_chunk(
                 p,
                 end,
@@ -2635,14 +3237,14 @@ fn run(
             queue_admits,
             queue_wait_max_us,
             spec_union_stops,
+            spec_byteprice_stops,
+            json_spec_suppressed,
+            json_masked_tokens,
             spec_trees,
             spec_tree_branch_wins,
             energy_uj,
             rlm: model.rlm_stats(),
-            kvstore: prefix
-                .disk
-                .as_ref()
-                .map(|d| (d.saved, d.loaded, d.tokens_restored)),
+            kvstore: prefix.disk.as_ref().map(|d| d.stats()),
             io_slab_in_use: model.io_slab_in_use(),
         };
     }
@@ -2685,7 +3287,7 @@ fn run(
     // rate is what says whether COLI_DRAFT's depth pays for its verify rows.
     if spec_proposed > 0 {
         eprintln!(
-            "[spec] proposed={spec_proposed} accepted={spec_accepted} conf_stops={spec_conf_stops} accept_rate={:.1}%",
+            "[spec] proposed={spec_proposed} accepted={spec_accepted} conf_stops={spec_conf_stops} accept_rate={:.1}% byteprice_stops={spec_byteprice_stops}",
             spec_accepted as f64 / spec_proposed as f64 * 100.0
         );
     }
@@ -2983,6 +3585,7 @@ fn admit_pending(
         sampler: req.sampler,
         out: req.out,
         max_new: req.max_new,
+        json_object: req.json_object,
         hist: Mutex::new(model.new_route_history()),
         seq_id: NEXT_SEQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     });
@@ -3007,15 +3610,13 @@ fn prefill_step(
     model: &Model,
     pending: &mut VecDeque<Prefilling>,
     active: &mut Vec<SeqState>,
-    vocab: usize,
-    stop_ids: &[i32],
-    chunk_div: usize,
+    out_cfg: OutputCfg<'_>,
     prefix: &mut PrefixStore,
 ) -> usize {
     let Some(mut p) = pending.pop_front() else {
         return 0;
     };
-    let end = chunk_end(p.pos, p.prompt.len(), chunk_div);
+    let end = chunk_end(p.pos, p.prompt.len(), out_cfg.chunk_div);
     // The chunk is a plain slice of the prompt; `seq` is a disjoint field, so no
     // per-step copy is needed to satisfy the borrow checker.
     let Prefilling {
@@ -3025,36 +3626,39 @@ fn prefill_step(
         out,
         ..
     } = &mut p;
-    let logits = match model.forward_prefill_seq(&prompt[*pos..end], seq, *pos) {
-        Ok(l) => l,
-        Err(e) => {
-            if out.send(EngineOut::Error(e.to_string())).is_err() {
-                peregrine_core::note_advisory_err(
-                    "prefill error forward",
-                    &"client already disconnected",
-                );
+    // Chunk API: only the final chunk needs logits (its last row, sampled in
+    // `finish_prefill_chunk`); intermediate chunks skip the LM head entirely
+    // instead of projecting `[chunk, vocab]` to discard it.
+    let logits =
+        match model.forward_prefill_seq_chunk(&prompt[*pos..end], seq, *pos, end == prompt.len()) {
+            Ok(l) => l,
+            Err(e) => {
+                if out.send(EngineOut::Error(e.to_string())).is_err() {
+                    peregrine_core::note_advisory_err(
+                        "prefill error forward",
+                        &"client already disconnected",
+                    );
+                }
+                return 0; // drop this sequence
             }
-            return 0; // drop this sequence
-        }
-    };
-    finish_prefill_chunk(
-        p,
-        end,
-        &logits,
-        pending,
-        active,
-        OutputCfg { vocab, stop_ids },
-        prefix,
-    )
+        };
+    finish_prefill_chunk(p, end, &logits, pending, active, out_cfg, prefix)
 }
 
 /// The two things sampling needs, together — they are read as a pair
 /// everywhere and bundling them keeps [`finish_prefill_chunk`] under the
 /// argument limit without an `#[allow]`, which the strict audit rejects.
 #[derive(Clone, Copy)]
+/// Everything the prefill path needs that is constant for the process: the
+/// output shape, the stop set, the chunk schedule, and the JSON mask's
+/// per-token text lookup. Bundled because a mask-aware prefill otherwise
+/// pushed the prefill entry points past clippy's argument ceiling — and
+/// because these four always travel together.
 struct OutputCfg<'a> {
     vocab: usize,
     stop_ids: &'a [i32],
+    chunk_div: usize,
+    tok_text: &'a Option<TokText>,
 }
 
 /// Where this sequence's next prefill chunk ends.
@@ -3123,19 +3727,24 @@ fn finish_prefill_chunk(
     out_cfg: OutputCfg,
     prefix: &mut PrefixStore,
 ) -> usize {
-    let OutputCfg { vocab, stop_ids } = out_cfg;
+    let OutputCfg {
+        vocab,
+        stop_ids,
+        tok_text,
+        ..
+    } = out_cfg;
     let Prefilling {
         seq,
         prompt,
-        pos,
         mut sampler,
         out,
         max_new,
         hist,
         seq_id,
         class,
+        json_object,
+        ..
     } = p;
-    let chunk_len = end - pos;
     if end < prompt.len() {
         // more chunks to go — round-robin with the others
         pending.push_back(Prefilling {
@@ -3148,6 +3757,7 @@ fn finish_prefill_chunk(
             hist,
             seq_id,
             class,
+            json_object,
         });
         return 0;
     }
@@ -3155,18 +3765,82 @@ fn finish_prefill_chunk(
     // the next request sharing this prompt's head starts from here. No-op when
     // the cache is disabled or the prompt is too short to be worth copying.
     prefix.insert(&prompt, &seq);
-    // Sample the first token from the last prompt position. An empty chunk would
-    // mean an empty prompt, which `admit_pending` rejects.
-    let Some(last) = chunk_len.checked_sub(1).map(|c| c * vocab) else {
+    // Sample the first token from the last prompt position. `logits` is either
+    // every chunk row (the fused tick) or the single last row (the unfused
+    // chunk API) — the last row sits at the end of the slice either way.
+    // Fewer than one row means an empty prompt, which `admit_pending` rejects.
+    if logits.len() < vocab {
         return 0;
+    }
+    // A structured completion's **first** token is masked here, exactly as
+    // the decode loop masks every later one: the constraint covers the whole
+    // generated text, and this sampler is the first thing that says what
+    // that text is. `tok_text` is threaded from the spawner for exactly
+    // this; without it the mask cannot observe its own output, so it is
+    // dropped rather than applied blind.
+    let row = &logits[logits.len() - vocab..];
+    let mut json_mask = if json_object && tok_text.is_some() {
+        Some(JsonObjectMask::new())
+    } else {
+        None
     };
-    let t0 = sampler.pick(&logits[last..last + vocab], -1) as i32;
+    let mut t0 = if json_mask.is_some() {
+        match json_pick(
+            row,
+            &mut json_mask,
+            &mut JsonVocab::new(),
+            tok_text,
+            vocab,
+            &mut sampler,
+        ) {
+            Some(t) => t,
+            // No legal first token. A complete document cannot arise here
+            // (the automaton starts empty), so this is the genuine dead end:
+            // the tokenizer has no piece that can open a JSON object. Say so
+            // and retire rather than emitting unconstrained text under a
+            // constrained request's name.
+            None => {
+                if let Err(e) = out.send(EngineOut::Error(
+                    "response_format: no token can open a JSON object".to_string(),
+                )) {
+                    peregrine_core::note_advisory_err("report json dead end", &e);
+                }
+                return 0;
+            }
+        }
+    } else {
+        sampler.pick(row, -1) as i32
+    };
     if stop_ids.contains(&t0) {
-        finish(&out, FinishReason::Stop);
-        return 0; // first token is a stop → emit nothing
+        // An incomplete masked document must not stop at its first token —
+        // the decode loop's rule, applied one level up. Replace the stop
+        // with the best allowed continuation when one exists; every
+        // unmasked request takes the historical stop path untouched.
+        let repl = json_mask
+            .as_ref()
+            .filter(|m| !m.is_complete())
+            .and_then(|m| json_best_allowed(row, Some(m), &mut JsonVocab::new(), tok_text, vocab));
+        match repl {
+            Some(t) => t0 = t,
+            None => {
+                finish(&out, FinishReason::Stop);
+                return 0; // first token is a stop → emit nothing
+            }
+        }
     }
     if out.send(EngineOut::Token(t0 as u32)).is_err() {
         return 0; // client already gone — the token reached nobody
+    }
+    // The mask advances on the text just emitted, so the `SeqState` inherits
+    // the state *after* its first token rather than starting over.
+    if let (Some(m), Some(tt)) = (json_mask.as_mut(), tok_text.as_ref()) {
+        if !m.feed_str(&tt(t0)) {
+            peregrine_core::note_advisory_err(
+                "json mask",
+                &"prefix automaton died on a token it allowed; constraint dropped",
+            );
+            json_mask = None;
+        }
     }
     // Sent, so it counts from here whatever becomes of the sequence.
     if max_new <= 1 {
@@ -3188,7 +3862,13 @@ fn finish_prefill_chunk(
         draft: Vec::new(),
         draft_q: Vec::new(),
         draft_from_ngram: false,
+        // No draft verified yet: the EMA holds only the 0.5 prior and
+        // `accept_seen == 0` says so, which is what `bytepriced_depth`
+        // prices a first draft by.
+        accept_ema: 0.5,
+        accept_seen: 0,
         tree: None,
+        json_mask,
         hlast: Vec::new(),
         // The fed-token log starts as the prompt (row-aligned with `seq`,
         // whose rows so far are exactly the prompt); `t0` joins it when fed.
@@ -3201,6 +3881,12 @@ fn finish_prefill_chunk(
 mod tests {
     use super::*;
     use peregrine_model::argmax;
+
+    /// Engine spawn for tests: default knobs, no per-token text lookup
+    /// (structured-output tests use [`spawn_full`] directly).
+    fn engine(model: Model, max_batch: usize) -> Result<(EngineHandle, JoinHandle<()>), Error> {
+        spawn_full(model, max_batch, EngineKnobs::from_env(), None)
+    }
 
     #[test]
     fn kv_budget_off_is_exactly_the_historical_admission() {
@@ -3346,6 +4032,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 },
                 rx,
             )
@@ -3471,6 +4158,7 @@ mod tests {
                         priority: Priority::Normal,
                         class: peregrine_model::TokenClass::Prose,
                         attribution: None,
+                        json_object: false,
                     },
                 },
                 &mut prefix,
@@ -3502,7 +4190,10 @@ mod tests {
                 draft: Vec::new(),
                 draft_q: Vec::new(),
                 draft_from_ngram: false,
+                accept_ema: 0.5,
+                accept_seen: 0,
                 tree: None,
+                json_mask: None,
                 hlast: Vec::new(),
                 toks: p.prompt,
             })
@@ -3558,7 +4249,7 @@ mod tests {
         };
         assert!(!want.is_empty(), "reference must produce tokens");
 
-        let (handle, join) = spawn(Model::load(&d)?, 8)?;
+        let (handle, join) = engine(Model::load(&d)?, 8)?;
         let mut rxs = Vec::new();
         for _ in 0..3 {
             let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
@@ -3570,6 +4261,7 @@ mod tests {
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
                 attribution: None,
+                json_object: false,
             })?;
             rxs.push(rx);
         }
@@ -3613,7 +4305,7 @@ mod tests {
         };
         assert!(!want.is_empty(), "reference must produce tokens");
 
-        let (handle, join) = spawn(Model::load(&dir)?, 8)?;
+        let (handle, join) = engine(Model::load(&dir)?, 8)?;
         let mut rxs = Vec::new();
         for _ in 0..3 {
             let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
@@ -3625,6 +4317,7 @@ mod tests {
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
                 attribution: None,
+                json_object: false,
             })?;
             rxs.push(rx);
         }
@@ -3933,6 +4626,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
         let mut rx = rx;
         let mut produced = 0usize;
@@ -4001,6 +4695,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 })?;
                 rxs.push(rx);
             }
@@ -4131,6 +4826,63 @@ mod tests {
     }
 
     #[test]
+    fn bytepriced_depth_prices_drafts_by_measured_acceptance() {
+        // Off is off, exactly: a zero, negative, or non-finite floor returns
+        // the requested depth untouched — the knob's promise that the
+        // historical engine is bit-identical when it is not pricing (the
+        // same "no opinion" shape `union_depth_cap` uses for its ceiling).
+        for thr in [0.0f32, -0.5, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                bytepriced_depth(6, 0.9, 5, thr),
+                6,
+                "floor {thr} must be a passthrough"
+            );
+        }
+        // Nothing to draft stays nothing, whatever the price.
+        assert_eq!(bytepriced_depth(0, 1.0, 3, 0.1), 0);
+
+        // An unseen sequence prices at the 0.5 prior, whatever its stored
+        // EMA says: 0.5^3 = 0.125 clears a 0.1 floor, 0.5^4 = 0.0625 does
+        // not. The two stored values either side of the prior are the point
+        // — `seen == 0` must ignore both, or a first draft would be priced
+        // by a number nobody measured.
+        assert_eq!(bytepriced_depth(6, 0.99, 0, 0.1), 3);
+        assert_eq!(bytepriced_depth(6, 0.01, 0, 0.1), 3);
+
+        // A stream that accepts everything keeps the full depth, and one
+        // that accepts nothing drafts nothing — depth 0, which is plain
+        // decode on the committed row, not a refused request.
+        assert_eq!(bytepriced_depth(6, 1.0, 9, 0.999), 6);
+        assert_eq!(bytepriced_depth(6, 0.0, 9, 0.1), 0);
+
+        // High measured acceptance keeps depth the prior would have cut:
+        // 0.99^4 ≈ 0.96 clears a 0.1 floor at every position requested.
+        assert_eq!(bytepriced_depth(4, 0.99, 9, 0.1), 4);
+
+        // Between those, the geometric cut: at 0.8 a 0.5 floor admits three
+        // positions (0.8^3 = 0.512 ≥ 0.5 > 0.8^4), at 0.5 exactly one
+        // (0.5 ≥ 0.5 > 0.25).
+        assert_eq!(bytepriced_depth(10, 0.8, 9, 0.5), 3);
+        assert_eq!(bytepriced_depth(10, 0.5, 9, 0.5), 1);
+
+        // Monotone in the measurement: a worse-accepting stream is never
+        // priced *deeper* than a better-accepting one at the same floor.
+        // Sweeping downward is what catches an inverted comparison or an
+        // off-by-one in the survival product that the spot checks above
+        // could each pass by luck.
+        let mut prev = usize::MAX;
+        for ema in [1.0f32, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.0] {
+            let d = bytepriced_depth(10, ema, 9, 0.25);
+            assert!(d <= prev, "depth rose as ema fell to {ema}: {d} > {prev}");
+            prev = d;
+        }
+
+        // A NaN measurement is "no opinion", like the union EWMA beside
+        // this function: full requested depth, never a panic or a zero.
+        assert_eq!(bytepriced_depth(5, f32::NAN, 2, 0.5), 5);
+    }
+
+    #[test]
     fn the_union_ceiling_is_depth_only_and_changes_no_token() -> Result<(), Error> {
         // `COLI_SPEC_UNION_MAX` is the cost-side twin of `COLI_SPEC_CONF`, and
         // it inherits the same hard promise: it may change how many rows are
@@ -4167,6 +4919,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 })?;
                 rxs.push(rx);
             }
@@ -4220,6 +4973,193 @@ mod tests {
     }
 
     #[test]
+    fn json_mask_constrains_the_completion_to_a_valid_json_object() -> Result<(), Error> {
+        // End-to-end `response_format: json_object`. The token→text mapping
+        // is designed so that **every allowed emission is a complete valid
+        // JSON document**: ids 4/5/6 are the only tokens with JSON-shaped
+        // text (`{`, `{"a":1`, `}`), everything else decodes to `x` (dead
+        // everywhere). The mask must therefore steer the stream onto those
+        // ids — whatever the model's own argmax was — and the emitted text
+        // must parse. Asserting on the *shape* rather than a fixed id
+        // sequence keeps the test independent of the tiny model's logits.
+        let dir = tiny_dir("json_mask")?;
+        let prompt: Vec<i32> = (0..8).map(|k| (k * 3 % 40) + 1).collect();
+        let json_text = |id: i32| -> String {
+            match id {
+                4 => "{".to_string(),
+                5 => "{\"a\":1".to_string(),
+                6 => "}".to_string(),
+                _ => "x".to_string(),
+            }
+        };
+        let mut config = super::EngineKnobs::from_env();
+        // Speculation would be suppressed under a mask anyway; state it so
+        // the counter assertion below has a known zero baseline.
+        config.draft_depth = 4;
+        config.spec_conf = 0.65;
+
+        let (masked, governed) = {
+            let (handle, join) = spawn_full(
+                Model::load(&dir)?,
+                8,
+                config,
+                Some(std::sync::Arc::new(json_text)),
+            )?;
+            let (tx, mut rx) = mpsc::unbounded_channel::<EngineOut>();
+            handle.submit(EngineRequest {
+                prompt: prompt.clone(),
+                max_new: 12,
+                sampler: Sampler::new(0.0, 0.9, 1),
+                out: tx,
+                priority: Priority::Normal,
+                class: peregrine_model::TokenClass::Prose,
+                attribution: None,
+                json_object: true,
+            })?;
+            let mut toks = Vec::new();
+            while let Some(msg) = rx.blocking_recv() {
+                match msg {
+                    EngineOut::Token(t) => toks.push(t),
+                    EngineOut::Finished(_) => {}
+                    EngineOut::Error(e) => return Err(Error::Format(e)),
+                }
+            }
+            let tel = handle.telemetry();
+            drop(handle);
+            if join.join().is_err() {
+                return Err(Error::Format("engine thread panicked".into()));
+            }
+            assert!(
+                tel.json_spec_suppressed >= 1,
+                "a draft depth was configured, so the mask must be what suppresses \
+                 speculation here — otherwise accept_run's unmasked argmax could commit a \
+                 token the constraint forbids"
+            );
+            (toks, tel.json_masked_tokens)
+        };
+        let text: String = masked.iter().map(|&t| json_text(t as i32)).collect();
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&text);
+        assert!(
+            parsed.is_ok(),
+            "masked completion must be valid JSON, got: {text:?}"
+        );
+        assert!(
+            !masked.is_empty(),
+            "the mask must not starve the stream: {text:?}"
+        );
+        // The automaton reached Done (the parse above proves it), and the
+        // telemetry saw the tokens it governed.
+        assert!(
+            governed > 0,
+            "the mask governed no tokens; the constraint was never applied"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_byteprice_gate_is_depth_only_and_changes_no_token() -> Result<(), Error> {
+        // `COLI_SPEC_BYTEPRICE` inherits the hard promise of the two gates
+        // beside it (`COLI_SPEC_CONF`, `COLI_SPEC_UNION_MAX`): it may change
+        // how many rows are *proposed* and never which token is *emitted*.
+        // It prices depth by this sequence's measured acceptance, and
+        // `accept_run` still decides every token — a gate that moved one
+        // would be a correctness bug wearing a performance knob's name.
+        //
+        // The sweep hits both ends of what pricing can do: 0.3 already cuts
+        // the unseen-prior depth (0.5^2 = 0.25 < 0.3, so one draft where
+        // four were requested), and 0.99 cuts it to zero — the "shallower
+        // draft" and "no draft this tick" paths, each against an
+        // independent reference decode rather than the knob-off engine.
+        let dir = tiny_dir("byteprice")?;
+        let prompts = [vec![1i32, 5, 9, 2], vec![3i32, 8, 4]];
+        let n = 10usize;
+
+        let run = |gate: f32| -> Result<(Vec<Vec<u32>>, EngineTelemetry), Error> {
+            let (handle, join) = spawn_spec(
+                Model::load(&dir)?,
+                8,
+                false,
+                SpecOverride {
+                    depth: Some(4),
+                    byteprice: Some(gate),
+                    ..SpecOverride::default()
+                },
+            )?;
+            let mut rxs = Vec::new();
+            for p in &prompts {
+                let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
+                handle.submit(EngineRequest {
+                    prompt: p.clone(),
+                    max_new: n,
+                    sampler: Sampler::new(0.0, 0.9, 1),
+                    out: tx,
+                    priority: Priority::Normal,
+                    class: peregrine_model::TokenClass::Prose,
+                    attribution: None,
+                    json_object: false,
+                })?;
+                rxs.push(rx);
+            }
+            let mut out = Vec::new();
+            for mut rx in rxs {
+                let mut toks = Vec::new();
+                while let Some(msg) = rx.blocking_recv() {
+                    match msg {
+                        EngineOut::Token(t) => toks.push(t),
+                        EngineOut::Finished(_) => {}
+                        EngineOut::Error(e) => return Err(Error::Format(e)),
+                    }
+                }
+                out.push(toks);
+            }
+            let t = handle.telemetry();
+            drop(handle);
+            if join.join().is_err() {
+                return Err(Error::Format("engine thread panicked".into()));
+            }
+            Ok((out, t))
+        };
+
+        // An independent decode, not the engine with the knob off.
+        let want: Vec<Vec<u32>> = {
+            let m = Model::load(&dir)?;
+            prompts
+                .iter()
+                .map(|p| ref_decode(&m, p, n))
+                .collect::<Result<_, Error>>()?
+        };
+        for gate in [0.0f32, 0.3, 0.99] {
+            let (got, t) = run(gate)?;
+            assert!(
+                got.iter().all(|s| !s.is_empty()),
+                "byteprice {gate}: nothing generated"
+            );
+            assert_eq!(
+                got, want,
+                "COLI_SPEC_BYTEPRICE={gate} changed the served token stream"
+            );
+            if gate == 0.0 {
+                assert_eq!(
+                    t.spec_byteprice_stops, 0,
+                    "the gate is off at 0 and must never bite"
+                );
+            }
+        }
+        // And the gate must actually have bitten on the priced run — a
+        // stream-identical pass where nothing was ever cut would prove
+        // only that an inert knob is inert. At the 0.5 prior a 0.3 floor
+        // admits one draft where four were requested on every sequence's
+        // first draft tick, so the counter cannot stay at zero here.
+        let (_, t_priced) = run(0.3)?;
+        assert!(
+            t_priced.spec_byteprice_stops > 0,
+            "COLI_SPEC_BYTEPRICE=0.3 must actually cut a draft; stops=0"
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn queue_wait_is_measured_and_only_counts_admitted_requests() -> Result<(), Error> {
         // The gap this closes: `bench-serve-lanes.py` times whole requests and
         // `bench-serve-gaps.py` times inter-token gaps, and both start counting
@@ -4243,6 +5183,7 @@ mod tests {
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
                 attribution: None,
+                json_object: false,
             })?;
             rxs.push(rx);
         }
@@ -4348,6 +5289,7 @@ mod tests {
                 priority: Priority::Normal,
                 class,
                 attribution: None,
+                json_object: false,
             })?;
             rxs.push(rx);
         }
@@ -4435,6 +5377,7 @@ mod tests {
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
                 attribution: None,
+                json_object: false,
             })?;
             rxs.push(rx);
         }
@@ -4520,6 +5463,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 })?;
                 rxs.push(rx);
             }
@@ -4630,6 +5574,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
         let mut got = Vec::new();
         while let Some(msg) = rx.blocking_recv() {
@@ -4687,6 +5632,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 })?;
                 rxs.push(rx);
             }
@@ -4793,6 +5739,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 })?;
                 rxs.push(rx);
             }
@@ -4871,6 +5818,7 @@ mod tests {
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
                 attribution: None,
+                json_object: false,
             })?;
             drop(handle);
             let mut toks = Vec::new();
@@ -4895,6 +5843,7 @@ mod tests {
             gdn: None,
             ngram: None,
             union_max: None,
+            byteprice: None,
             tree: None,
         };
         let got = run_engine(on)?;
@@ -4928,6 +5877,7 @@ mod tests {
             gdn: None,
             ngram: None,
             union_max: None,
+            byteprice: None,
             tree: None,
         })?;
         assert!(!off.is_empty(), "the unspeculated path generated nothing");
@@ -4963,6 +5913,7 @@ mod tests {
                 priority: Priority::Normal,
                 class: peregrine_model::TokenClass::Prose,
                 attribution: None,
+                json_object: false,
             })?;
             drop(handle);
             let mut toks = Vec::new();
@@ -4987,6 +5938,7 @@ mod tests {
             gdn: None,
             ngram: None,
             union_max: None,
+            byteprice: None,
             tree: None,
         })?;
         assert!(!base.is_empty(), "the baseline generated nothing");
@@ -4998,6 +5950,7 @@ mod tests {
                 gdn: None,
                 ngram: None,
                 union_max: None,
+                byteprice: None,
                 tree: None,
             })?;
             assert_eq!(
@@ -5101,6 +6054,7 @@ mod tests {
                     priority: Priority::Normal,
                     class: peregrine_model::TokenClass::Prose,
                     attribution: None,
+                    json_object: false,
                 })?;
                 rxs.push(rx);
             }
@@ -5150,7 +6104,7 @@ mod tests {
             ref_decode(&m, &prompt, n)?
         };
 
-        let (handle, join) = spawn(Model::load(&dir)?, 8)?;
+        let (handle, join) = engine(Model::load(&dir)?, 8)?;
         let (tx, mut rx) = mpsc::unbounded_channel::<EngineOut>();
         handle.submit(EngineRequest {
             prompt: prompt.clone(),
@@ -5160,6 +6114,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
         let mut got = Vec::new();
         while let Some(msg) = rx.blocking_recv() {
@@ -5189,7 +6144,7 @@ mod tests {
         // reader's queue filled, wedging the whole batch.
         let dir = tiny_dir("slowclient")?;
         let n = 64usize; // far more than the old 64-slot bound could hold unread
-        let (handle, join) = spawn(Model::load(&dir)?, 8)?;
+        let (handle, join) = engine(Model::load(&dir)?, 8)?;
 
         // Submitted first, never drained until the very end.
         let (slow_tx, mut slow_rx) = mpsc::unbounded_channel::<EngineOut>();
@@ -5201,6 +6156,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
 
         // A second stream submitted behind it must still run to completion.
@@ -5213,6 +6169,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
         let mut fast = Vec::new();
         while let Some(msg) = fast_rx.blocking_recv() {
@@ -5252,7 +6209,7 @@ mod tests {
         // max_new caps the stream length; an empty prompt yields zero tokens and a
         // cleanly closed channel (no hang).
         let dir = tiny_dir("caps")?;
-        let (handle, join) = spawn(Model::load(&dir)?, 4)?;
+        let (handle, join) = engine(Model::load(&dir)?, 4)?;
 
         let (tx1, mut rx1) = mpsc::unbounded_channel::<EngineOut>();
         handle.submit(EngineRequest {
@@ -5263,6 +6220,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
         let mut n1 = 0;
         let mut limited = false;
@@ -5285,6 +6243,7 @@ mod tests {
             priority: Priority::Normal,
             class: peregrine_model::TokenClass::Prose,
             attribution: None,
+            json_object: false,
         })?;
         let mut n2 = 0;
         while let Some(msg) = rx2.blocking_recv() {

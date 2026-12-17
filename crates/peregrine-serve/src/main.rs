@@ -19,6 +19,7 @@ mod batch;
 mod envelope;
 mod http;
 mod identity;
+mod jsonmask;
 mod kvstore;
 mod memo;
 mod nina_modules;
@@ -187,6 +188,12 @@ struct Inner {
     /// for GLM's `[gMASK]<sop>` markup. Captured at load from the model's arch
     /// before it moves into the engine thread; selects `build_prompt`'s dialect.
     chatml_prompt: bool,
+    /// The model's vocabulary size, captured at load like `chatml_prompt`.
+    /// The encode boundary validates token ids against it: an id outside the
+    /// vocabulary means tokenizer/model mismatch, and the model's embed
+    /// lookup would otherwise clamp it to the last row — silently serving a
+    /// different prompt than the client sent (see `encode_prompt`).
+    vocab: usize,
     /// Admission budgets and refusal accounting (`--max-concurrent`,
     /// `--memory-budget-mb`). Admits everything when neither is set.
     envelope: Arc<envelope::Envelope>,
@@ -270,6 +277,56 @@ struct ChatRequest {
     /// does not implement — claiming otherwise would be worse than ignoring it.
     #[serde(default)]
     tool_choice: Option<serde_json::Value>,
+    /// OpenAI `response_format: {"type": "..."}`. Only `"json_object"` is
+    /// honoured (a per-token mask constrains the completion to a valid JSON
+    /// object); `"text"` and an absent field are the historical default.
+    /// `"json_schema"` is **refused with a 400**, not ignored: schema
+    /// conformance is a decoding constraint this engine does not implement,
+    /// and silently accepting it would answer a different question than the
+    /// caller asked — the same rule `tool_choice` follows below.
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
+}
+
+/// The two `response_format` shapes this server distinguishes.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponseFormat {
+    /// Unconstrained text — the default, identical to an absent field.
+    Text,
+    /// Valid JSON object, enforced token-by-token (`jsonmask`).
+    JsonObject,
+}
+
+impl ResponseFormat {
+    /// bool form for the engine: true constrains to JSON, false is the
+    /// historical default.
+    fn parse_text(v: &serde_json::Value) -> Result<bool, ApiError> {
+        Ok(Self::parse(v)? == ResponseFormat::JsonObject)
+    }
+
+    /// Validate a raw `response_format` value into this type, or explain
+    /// why the request is refused. Unknown types and `json_schema` both
+    /// fail here rather than falling back to text: a caller that asked for
+    /// constrained JSON and got prose has no way to notice.
+    fn parse(v: &serde_json::Value) -> Result<ResponseFormat, ApiError> {
+        let kind = v
+            .get("type")
+            .and_then(|t| t.as_str())
+            .ok_or_else(|| ApiError::bad_request("response_format needs a string `type` field"))?;
+        match kind {
+            "text" => Ok(ResponseFormat::Text),
+            "json_object" => Ok(ResponseFormat::JsonObject),
+            "json_schema" => Err(ApiError::bad_request(
+                "response_format json_schema is not supported (schema conformance is a \
+                 decoding constraint this engine does not implement); use json_object \
+                 for a valid-JSON guarantee",
+            )),
+            other => Err(ApiError::bad_request(format!(
+                "unsupported response_format type {other:?} (supported: text, json_object)"
+            ))),
+        }
+    }
 }
 
 impl ChatRequest {
@@ -572,6 +629,19 @@ struct Sampling {
     top_k: usize,
 }
 
+/// Everything about a request that is not the prompt or the token budget,
+/// bundled so the submit path stays under the argument ceiling as fields
+/// accumulate (priority, class, attribution, and now `response_format`).
+#[derive(Clone)]
+struct GenReq {
+    sampling: Sampling,
+    priority: Priority,
+    class: peregrine_model::TokenClass,
+    attribution: Option<Arc<batch::RequestAttribution>>,
+    /// Constrain the completion to a JSON object (`response_format`).
+    json_object: bool,
+}
+
 /// Submit a request to the batch engine and return its token-id stream. The
 /// caller decodes ids to text — incrementally for streaming, in one shot
 /// otherwise — so the engine stays tokenizer-free and both paths share it.
@@ -579,10 +649,7 @@ fn submit_request(
     state: &AppState,
     ids: &[u32],
     max_new: usize,
-    sampling: Sampling,
-    priority: Priority,
-    class: peregrine_model::TokenClass,
-    attribution: Option<Arc<batch::RequestAttribution>>,
+    gen: GenReq,
 ) -> Result<mpsc::UnboundedReceiver<EngineOut>, ApiError> {
     // Unbounded on purpose: the engine thread emits into this channel for every
     // active sequence, so a bounded channel lets one connected-but-not-reading
@@ -591,6 +658,13 @@ fn submit_request(
     // still paces the client.
     let (tx, rx) = mpsc::unbounded_channel::<EngineOut>();
     let prompt: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+    let GenReq {
+        sampling,
+        priority,
+        class,
+        attribution,
+        json_object,
+    } = gen;
     let sampler =
         Sampler::new(sampling.temperature, sampling.top_p, seed()).with_top_k(sampling.top_k);
     state
@@ -604,6 +678,7 @@ fn submit_request(
             priority,
             class,
             attribution,
+            json_object,
         })
         .map_err(|r| match r {
             // Backpressure, not failure: the backlog is at COLI_QUEUE_DEPTH and
@@ -648,6 +723,20 @@ fn classify_request(messages: &[ChatMessage]) -> peregrine_model::TokenClass {
         start += 1;
     }
     peregrine_model::classify_str(&last_user[start..])
+}
+
+/// The per-token text lookup the engine's JSON mask advances with. Captures
+/// the tokenizer the HTTP side owns; the engine thread calls it at token rate
+/// for `response_format` requests only.
+fn json_tok_text(tokenizer: Arc<TokenBackend>) -> batch::TokText {
+    std::sync::Arc::new(move |id: i32| {
+        if id < 0 {
+            // A padded or sentinel id has no text; the automaton rejects it.
+            String::new()
+        } else {
+            tokenizer.token_text_or_empty(id as u32)
+        }
+    })
 }
 
 /// Parse an `X-Peregrine-Priority` header value into a [`Priority`]. Unknown
@@ -728,6 +817,18 @@ async fn encode_prompt(
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid_request_error",
             format!("prompt is {} tokens; max is {cap}", ids.len()),
+        ));
+    }
+    // Out-of-vocabulary ids mean the tokenizer that encoded this prompt is
+    // not the model's tokenizer. The model's embed lookup clamps such ids to
+    // the last row, which would silently serve a different prompt — refuse
+    // here, at the boundary that can see both sides, with the mismatch named.
+    let vocab = state.inner.vocab;
+    if let Some(&bad) = ids.iter().find(|&&id| id as usize >= vocab) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("token id {bad} is outside the model vocabulary ({vocab}) — tokenizer/model mismatch"),
         ));
     }
     Ok((prompt, ids))
@@ -950,6 +1051,18 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
             // Drafts the COLI_SPEC_UNION_MAX byte ceiling cut short. conf_stops
             // vs union_stops says which term of (1+accepted)/union_growth binds.
             "union_stops": t.spec_union_stops,
+            // Drafts COLI_SPEC_BYTEPRICE cut by this sequence's measured
+            // acceptance EMA (accept_ema^g below the survival floor). The
+            // per-sequence twin of conf_stops: a stream whose drafts keep
+            // missing stops early here instead of paying verify rows for a
+            // run that would have been rejected anyway.
+            "byteprice_stops": t.spec_byteprice_stops,
+            // response_format: tokens emitted under the JSON mask, and the
+            // drafts it suppressed (a mask forbids speculation — accept_run
+            // decides by the unmasked argmax). masked_tokens at 0 with
+            // suppressed at 0 means no structured request was ever served.
+            "json_masked_tokens": t.json_masked_tokens,
+            "json_spec_suppressed": t.json_spec_suppressed,
             // COLI_DRAFT_TREE: hedges taken, and hedges that paid (the accepted
             // path left the prompt-lookup branch). trees climbing with
             // branch_wins flat means the extra rows buy nothing.
@@ -1001,8 +1114,19 @@ async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
         // triggered at least one.
         "rlm": { "passes": t.rlm.0, "tokens_recursed": t.rlm.1 },
         // Disk-persisted KV sessions (COLI_KV_STORE_DIR); null when off.
-        "kvstore": t.kvstore.map(|(s, l, r)| serde_json::json!({
-            "saved": s, "loaded": l, "tokens_restored": r,
+        "kvstore": t.kvstore.map(|k| serde_json::json!({
+            // Historical keys first, same names — a dashboard pinned to
+            // `saved`/`loaded` keeps reading.
+            "saved": k.saves, "loaded": k.hits, "tokens_restored": k.tokens_restored,
+            "lookups": k.lookups, "misses": k.misses,
+            // The selective-write gate (COLI_KV_STORE_MIN_DEMAND): every
+            // skip is a one-off prompt's checkpoint not competing with
+            // expert streaming for the same NVMe.
+            "saves_skipped_demand": k.saves_skipped_demand,
+            "evictions": k.evictions,
+            // Lookups whose head was evicted earlier — the demand a smarter
+            // policy (or a bigger budget) would have served.
+            "redemands_after_eviction": k.redemands_after_eviction,
         })),
         // O_DIRECT slab buffers in flight (null when experts are resident);
         // pinned at the pool cap = reads serializing on buffer availability.
@@ -1051,6 +1175,13 @@ async fn chat_completions(
 ) -> Result<Response, ApiError> {
     let req = http::json_body(body)?;
     let (ids, max_new, sampling) = resolve_params(&state, &req).await?;
+    // `response_format` is validated here, before anything is generated: an
+    // unsupported value (notably `json_schema`) must be a 400 rather than a
+    // silently-unconstrained completion.
+    let json_object = match req.response_format {
+        Some(ref fmt) => ResponseFormat::parse_text(fmt)?,
+        None => false,
+    };
     let model_id = state.inner.model_id.clone();
     let priority = priority_from_header(headers.get("x-peregrine-priority").and_then(header_utf8));
     let class = classify_request(&req.messages);
@@ -1144,10 +1275,13 @@ async fn chat_completions(
         &state,
         &ids,
         max_new,
-        sampling,
-        priority,
-        class,
-        sink.clone(),
+        GenReq {
+            sampling,
+            priority,
+            class,
+            attribution: sink.clone(),
+            json_object,
+        },
     )?;
 
     if req.stream {
@@ -2200,6 +2334,7 @@ async fn serve_native(
     }
     // Capture the prompt dialect before the model moves into the engine thread.
     let chatml_prompt = model.uses_chatml_prompt();
+    let vocab = model.cfg.vocab as usize;
     let prefix_cachable = model.prefix_cachable();
 
     // Identity: verified against the manifest when one is supplied (refusing
@@ -2280,7 +2415,17 @@ async fn serve_native(
     let memo = memo::ResponseMemo::from_env();
     let profile = server_profile(&args, &knobs, prefix_cachable, &memo, tokenizer.name());
     // One engine thread owns the model and continuously batches all requests.
-    let (engine, engine_join) = batch::spawn(model, args.max_batch)?;
+    // The engine is tokenizer-free; `response_format` needs per-token text to
+    // advance its JSON prefix automaton, so it borrows this one closure from
+    // the HTTP side (which owns the tokenizer) and calls it at token rate for
+    // masked sequences only.
+    let tok_text = json_tok_text(Arc::clone(&tokenizer));
+    let (engine, engine_join) = batch::spawn_full(
+        model,
+        args.max_batch,
+        batch::EngineKnobs::from_env(),
+        Some(tok_text),
+    )?;
 
     let listener = bind(&args.host, args.port).await?;
     let api_key = args.api_key.take().map(Arc::<str>::from);
@@ -2336,6 +2481,7 @@ async fn serve_native(
             args,
             memo: parking_lot::Mutex::new(memo),
             chatml_prompt,
+            vocab,
             envelope,
             info: server_info,
             sptc,
@@ -2819,7 +2965,11 @@ mod serving_identity_tests {
         if d.exists() {
             std::fs::remove_dir_all(&d)?;
         }
-        peregrine_model::testkit::build_tiny_model(&d)?;
+        // Vocab 50257 to match the GPT-2 fixture tokenizer below: serve now
+        // (correctly) rejects token ids outside the model vocabulary, so the
+        // fixture pair must actually agree — the old 32-vocab model only
+        // "worked" because the embed lookup clamped every id to 31.
+        peregrine_model::testkit::build_tiny_model_with_vocab(&d, 50257)?;
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
         std::fs::copy(fixture, d.join("tokenizer.json"))?;
@@ -2882,7 +3032,8 @@ mod serving_identity_tests {
             tokenizer.name(),
         );
         let chatml_prompt = model.uses_chatml_prompt();
-        let (engine, join) = batch::spawn(model, 4)?;
+        let vocab = model.cfg.vocab as usize;
+        let (engine, join) = batch::spawn_full(model, 4, batch::EngineKnobs::from_env(), None)?;
         let envelope = Arc::new(envelope::Envelope::new(
             args.max_concurrent,
             args.memory_budget_mb,
@@ -2897,6 +3048,7 @@ mod serving_identity_tests {
                 args,
                 memo: parking_lot::Mutex::new(memo),
                 chatml_prompt,
+                vocab,
                 envelope,
                 info: ServerInfo {
                     model_dir: dir.to_path_buf(),
@@ -3086,6 +3238,59 @@ mod serving_identity_tests {
             return Err("engine thread panicked".into());
         }
         std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// A tokenizer whose ids exceed the model vocabulary is a misconfigured
+    /// container (or a wrong tokenizer file): the request must be refused
+    /// with the mismatch named, not silently clamped to the embed table's
+    /// last row and served as a different prompt.
+    #[test]
+    fn chat_rejects_token_ids_outside_the_model_vocabulary() -> TestResult {
+        let d = std::env::temp_dir().join(format!("peregrine_serve_oov_{}", std::process::id()));
+        if d.exists() {
+            std::fs::remove_dir_all(&d)?;
+        }
+        peregrine_model::testkit::build_tiny_model(&d)?; // vocab 32
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../peregrine-token/tests/fixtures/gpt2_tokenizer.json");
+        std::fs::copy(fixture, d.join("tokenizer.json"))?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let args = Args::try_parse_from(["peregrine-serve", "--model", "unused"])?;
+        let (state, join) = state_for(&d, args)?;
+        let app = build_router(state, None);
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
+        let addr = listener.local_addr()?;
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = rt.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    if stop_rx.await.is_err() {
+                        peregrine_core::note_advisory_err("test server", &"stop sender dropped");
+                    }
+                })
+                .await
+        });
+        let req =
+            json!({"messages": [{"role": "user", "content": "hello there"}], "max_tokens": 4});
+        let (code, _, body) = http(addr, "POST", "/v1/chat/completions", &[], Some(&req))?;
+        assert_eq!(code, 400, "{body}");
+        assert!(
+            body.contains("outside the model vocabulary"),
+            "the refusal must name the mismatch: {body}"
+        );
+        if stop_tx.send(()).is_err() {
+            return Err("server already stopped".into());
+        }
+        rt.block_on(server)??;
+        drop(rt);
+        if join.join().is_err() {
+            return Err("engine thread panicked".into());
+        }
+        std::fs::remove_dir_all(&d)?;
         Ok(())
     }
 

@@ -10,15 +10,24 @@ use peregrine_io::{OwnedReadReq, Reactor, ALIGN};
 const MERGE_BYTES: usize = 16 << 20;
 
 pub(crate) fn window_from_env() -> Result<usize, Error> {
-    match std::env::var("COLI_LAYER_STREAM").as_deref().map(str::trim) {
-        Err(std::env::VarError::NotPresent) | Ok("" | "0" | "false") => Ok(0),
-        Ok("true") => Ok(2),
-        Ok(s) => s.parse::<usize>().map_err(|e| {
+    match std::env::var("COLI_LAYER_STREAM") {
+        Ok(v) => window_from_value(Some(&v)),
+        Err(std::env::VarError::NotPresent) => window_from_value(None),
+        Err(e) => Err(Error::Format(format!("COLI_LAYER_STREAM: {e}"))),
+    }
+}
+
+/// The env resolution as a pure function of the value, so every spelling is
+/// testable without mutating the process environment (parallel tests share it).
+pub(crate) fn window_from_value(value: Option<&str>) -> Result<usize, Error> {
+    match value.map(str::trim) {
+        None | Some("" | "0" | "false") => Ok(0),
+        Some("true") => Ok(2),
+        Some(s) => s.parse::<usize>().map_err(|e| {
             Error::Format(format!(
                 "COLI_LAYER_STREAM expects a layer count or true/false ({e})"
             ))
         }),
-        Err(e) => Err(Error::Format(format!("COLI_LAYER_STREAM: {e}"))),
     }
 }
 
@@ -307,5 +316,129 @@ impl Drop for LayerReads<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use peregrine_core::Cfg;
+    use std::path::PathBuf;
+
+    #[test]
+    fn window_spellings() -> Result<(), Error> {
+        assert_eq!(window_from_value(None)?, 0);
+        assert_eq!(window_from_value(Some(""))?, 0);
+        assert_eq!(window_from_value(Some("0"))?, 0);
+        assert_eq!(window_from_value(Some("false"))?, 0);
+        assert_eq!(window_from_value(Some("true"))?, 2);
+        assert_eq!(window_from_value(Some(" 3 "))?, 3);
+        assert!(window_from_value(Some("banana")).is_err());
+        assert!(window_from_value(Some("-1")).is_err());
+        Ok(())
+    }
+
+    fn tiny_plan(
+        window: usize,
+        stream_experts: bool,
+    ) -> Result<(PathBuf, LayerPlan, SafeTensors), Error> {
+        // Unique per call: tests run in parallel threads of one process, and
+        // a shared path would race remove_dir_all against another test's open.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "peregrine_layerplan_{}_{}_{}",
+            std::process::id(),
+            if stream_experts { "stream" } else { "resident" },
+            stamp
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        crate::testkit::build_tiny_model(&dir)?;
+        let cfg = Cfg::load(&dir)?;
+        let st = SafeTensors::open(&dir)?;
+        let plan = LayerPlan::new(&st, cfg.n_layers as usize, window, stream_experts, false)?;
+        Ok((dir, plan, st))
+    }
+
+    #[test]
+    fn plan_partitions_extents_and_clamps_window() -> Result<(), Error> {
+        let (dir, plan, _st) = tiny_plan(0, false)?;
+        let n_layers = plan.layers.len();
+        assert!(n_layers >= 1);
+        assert_eq!(plan.window, 1, "window 0 clamps to 1 in the plan");
+        // Ranges are contiguous, non-empty, and cover every extent exactly once.
+        assert_eq!(plan.layers[0].start, 0);
+        for w in plan.layers.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "layer ranges must tile the extents");
+            assert!(
+                w[0].start < w[0].end,
+                "every layer stages at least one extent"
+            );
+        }
+        assert_eq!(plan.layers[n_layers - 1].end, plan.extents.len());
+        assert!(
+            plan.working_bytes >= plan.resident_bytes,
+            "working set includes resident bytes"
+        );
+        std::fs::remove_dir_all(&dir)?;
+
+        let (dir, plan, _st) = tiny_plan(999, false)?;
+        assert_eq!(
+            plan.window, n_layers,
+            "an oversized window clamps to the layer count"
+        );
+        std::fs::remove_dir_all(&dir)?;
+
+        // Streaming experts: expert tensors leave the layer plan entirely, so
+        // the streamed plan stages strictly fewer bytes than the resident one
+        // over the same container.
+        let total = |p: &LayerPlan| p.extents.iter().map(|e| e.len as u64).sum::<u64>();
+        let (dir_s, streamed, _sts) = tiny_plan(2, true)?;
+        let (dir_r, resident, _str) = tiny_plan(2, false)?;
+        assert!(
+            total(&streamed) < total(&resident),
+            "streamed plan ({} B) must stage fewer bytes than resident ({} B)",
+            total(&streamed),
+            total(&resident)
+        );
+        std::fs::remove_dir_all(&dir_s)?;
+        std::fs::remove_dir_all(&dir_r)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stream_take_returns_the_layers_bytes_and_refuses_outside_window() -> Result<(), Error> {
+        let (dir, plan, st) = tiny_plan(2, false)?;
+        let n_layers = plan.layers.len();
+        let layer0_bytes: usize = plan.extents[plan.layers[0].clone()]
+            .iter()
+            .map(|e| e.len)
+            .sum();
+        let stream = LayerStream::new(plan, &st);
+        // Check before `begin`: LayerReads holds the ring mutex for its
+        // whole life, so `uses_ring()` after `begin` would deadlock on it.
+        let ring_backed = stream.uses_ring();
+        let mut reads = stream.begin(0)?;
+        if ring_backed {
+            let ranges = reads
+                .take(0)?
+                .ok_or_else(|| Error::Format("ring-backed take returned no ranges".into()))?;
+            let got: usize = ranges.values().map(|b| b.len()).sum();
+            assert_eq!(
+                got, layer0_bytes,
+                "take(0) must deliver exactly layer 0's extents"
+            );
+            // A layer beyond the queued window is refused, never silently empty.
+            assert!(
+                reads.take(n_layers + 5).is_err(),
+                "take outside the window must error"
+            );
+        }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

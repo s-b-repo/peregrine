@@ -167,7 +167,14 @@ perf counter is opened on the decode thread in `peregrine-engine`'s `serve` and
 read at shutdown). Note the counter's row overstates what was fixed: the opener
 now has a caller, but the **documented consumer** — miss deltas steering the
 prefetch tuner — is a separate piece of work, and a row can be half-resolved
-without the list saying so.*
+without the list saying so.* **Update 2026-12-14:** the remaining triage rows
+below have since resolved the same way — DSA sparse attention is wired on the
+single-sequence *and* batched paths (`batched_dsa_rows_get_what_each_sequence_would_get_alone`),
+MTP speculative decode is wired behind `--draft N`/`COLI_DRAFT` with a
+production caller (`generate_speculative` from `peregrine-engine`), `COLI_REGBUF`
+is read in the concurrent MoE lane, and `pick_lfru`/`pick_swap` are reachable
+from the GPU tier's `reheat`. The rows keep their discovery-time "Reality"
+text as evidence; read them through this note and `todo.md`.
 
 **The audit could not see its own headline example, until 2026-08-02.** It
 recorded one definition site per name (`defs.setdefault`) and excluded exactly

@@ -73,6 +73,13 @@ mkdir -p "$OUT"
     echo "built $(date -Is)"
     echo "batch=$BATCH steps=$STEPS ecache_gb=$ECACHE draft=$DRAFT memmax=$MEMMAX"
     echo "model=$MODEL"
+    # The variables these disk-bound numbers turn on (added 2026-12-14):
+    # toolchain identity, kernel, CPU governor, and page-cache occupancy.
+    echo "rustc: $(rustc -V 2>/dev/null || echo unknown)"
+    echo "kernel: $(uname -srm 2>/dev/null || echo unknown)"
+    echo "governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+    echo "memavailable: $(awk '/^MemAvailable/{print $2" kB"}' /proc/meminfo 2>/dev/null || echo unknown)"
+    echo "hostname: $(hostname 2>/dev/null || echo unknown)"
 } >"$OUT/BUILD.txt"
 
 if [ "$BATCH" -gt 1 ]; then

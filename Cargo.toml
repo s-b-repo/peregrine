@@ -8,23 +8,42 @@
 #   peregrine-cuda     FFI to cuda/backend_cuda.cu (feature = "cuda")
 #   peregrine-model    MLA, router, MoE, DSA, MTP + top-level Model
 #   peregrine-sched    concurrent MoE scheduler: io_uring streaming || CPU
+#   peregrine-par      persistent scoped worker pool (bit-identical to serial)
 #   peregrine-engine   binary `peregrine`: CLI + stdio serve protocol
+#   peregrine-serve    binary `peregrine-serve`: OpenAI HTTP server
+#   peregrine-tools    offline layout/quantization tools (lib + 9 binaries)
+#   peregrine-token    vendored gigatoken BPE subset (MIT)
 [workspace]
 resolver = "2"
 members = ["crates/peregrine-core", "crates/peregrine-kernels", "crates/peregrine-model", "crates/peregrine-io", "crates/peregrine-sched", "crates/peregrine-engine", "crates/peregrine-cuda", "crates/peregrine-serve", "crates/peregrine-par", "crates/peregrine-tools", "crates/peregrine-token"]
 
 [workspace.package]
+rust-version = "1.95"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/s-b-repo/peregrine"
 
 [workspace.dependencies]
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+parking_lot = "0.13"
+thiserror = "2"
+crossbeam-channel = "0.5"
+tokio = "1.54.1"
+axum = "0.8"
+tokio-stream = "0.1"
 
 # Release profile tuned for the CPU matmul path (M1+): fat LTO + single codegen
 # unit so the SIMD kernels inline across crate boundaries. Harmless for M0.
+# Panic strategy is explicitly `unwind` (the default, stated so nobody
+# "optimizes" it back to abort): this binary serves on a dedicated engine
+# thread, and a panic there must isolate to that thread/request — with abort
+# it killed the whole server mid-flight and skipped every Drop (KV flush,
+# prefetch joins, route-stats persist). The panic *rate* is unchanged by
+# this (the deny-lint gate holds production code panic-free); unwind only
+# changes what a residual panic costs.
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"

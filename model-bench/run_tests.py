@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
-"""Automated benchmark: tests both peregrine-serve (:8132) and llama-server (:8080).
-Saves results as JSON for speed extraction by auto-improve-loop.sh."""
-import json, subprocess, time, os, urllib.request, urllib.error
+"""Automated benchmark: tests both peregrine-serve and llama-server.
+Saves results as JSON for speed extraction by scripts/bench-speed.py.
+
+Configuration (environment, all optional):
+  PEREGRINE_PORT      peregrine-serve port        (default 8132)
+  LLAMA_PORT          llama-server port           (default 8080)
+  MODEL_BENCH_MODEL   model id sent in requests   (default qwen3.8-27b)
+  MODEL_BENCH_RESULTS results directory           (default <repo>/model-bench/results)
+  PEREGRINE_API_KEY   bearer key for peregrine-serve (default none)
+"""
+import argparse, json, subprocess, time, os, urllib.request, urllib.error
 from datetime import datetime
+from pathlib import Path
 
 TESTS = [
     {"name": "arithmetic", "prompt": "What is 2+2?", "expected": "4"},
@@ -10,14 +19,26 @@ TESTS = [
     {"name": "reasoning", "prompt": "If x=5, y=3, what is x+y?", "expected": "8"},
 ]
 
-RESULTS_DIR = "/home/cortix/peregrine/model-bench/results"
+def _port(env_name, default):
+    try:
+        return int(os.environ.get(env_name, default))
+    except ValueError:
+        return default
+
+RESULTS_DIR = os.environ.get(
+    "MODEL_BENCH_RESULTS",
+    str(Path(__file__).resolve().parent / "results"),
+)
 os.makedirs(RESULTS_DIR, exist_ok=True)
+PEREGRINE_PORT = _port("PEREGRINE_PORT", 8132)
+LLAMA_PORT = _port("LLAMA_PORT", 8080)
+MODEL_ID = os.environ.get("MODEL_BENCH_MODEL", "qwen3.8-27b")
 
 def call_model(port, prompt, max_tokens=8, api_key=None):
     """Call a model via the local API and return (response, latency_ms)."""
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     data = json.dumps({
-        "model": "qwen3.8-27b",
+        "model": MODEL_ID,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "stream": False
@@ -58,12 +79,12 @@ def run_bench():
         "run_id": run_id,
         "timestamp": datetime.now().isoformat(),
         "servers": {
-            "peregrine_serve_8132": {},
-            "llama_server_8080": {}
+            f"peregrine_serve_{PEREGRINE_PORT}": {},
+            f"llama_server_{LLAMA_PORT}": {}
         }
     }
 
-    for server_name, port in [("peregrine_serve_8132", 8132), ("llama_server_8080", 8080)]:
+    for server_name, port in [(f"peregrine_serve_{PEREGRINE_PORT}", PEREGRINE_PORT), (f"llama_server_{LLAMA_PORT}", LLAMA_PORT)]:
         metrics_before = get_metrics(port, api_key)
         results = []
         for test in TESTS:

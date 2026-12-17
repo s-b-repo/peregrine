@@ -11,7 +11,9 @@
   engine for loading and streaming alike. See
   [portability.md](portability.md) for what that costs and what else varies
   across machines.
-- **Stable Rust** (edition 2021 workspace; no nightly features anywhere).
+- **Stable Rust ≥ 1.95** (the workspace is edition 2021, except the vendored
+  `peregrine-token` crate at edition 2024; no nightly features anywhere).
+  The floor is declared as `rust-version` in the workspace manifest.
 - **Optional — NVIDIA GPU + CUDA toolkit** (`nvcc`) for the GPU lane. The
   default build is CPU-only and the entire test suite runs without a GPU.
 
@@ -19,13 +21,24 @@
 
 ```bash
 cargo build --release                    # optimized (fat LTO)
-cargo test --workspace                   # 764 tests, CPU-only
+cargo test --workspace                   # full suite, CPU-only
 cargo clippy --workspace --all-targets   # clean
 scripts/audit-bad-patterns.sh --strict   # quality gate (see docs/BAD_PATTERNS.md)
 
-# GPU lane (NVIDIA host with CUDA installed):
-cargo build -p peregrine-cuda --features cuda
+# GPU lane (NVIDIA host with CUDA installed) — build a binary with the
+# feature, not just the FFI lib:
+cargo build --release -p peregrine-engine --features cuda
 cargo test  -p peregrine-cuda --features cuda
+```
+
+## Install
+
+No prebuilt binaries are published; install from the checkout:
+
+```bash
+cargo install --path crates/peregrine-engine   # the `peregrine` binary
+cargo install --path crates/peregrine-serve    # the `peregrine-serve` binary
+# GPU lane (NVIDIA host): add `--features cuda` to either line.
 ```
 
 ## First run: the demo
@@ -120,6 +133,12 @@ cargo run --release -p peregrine-serve -- --model /path/to/model \
 | Advisory failures seem swallowed | set `COLI_DEBUG=1` to surface them on stderr |
 | Perf counter never opens | needs `perf_event_paranoid ≤ 2` and a PMU; it degrades to off by design |
 | Want the serial A/B baseline | `COLI_PAR_THREADS=1` (fully serial, bit-identical) |
+| Server refuses to start: RSS/RAM guard | the checkpoint does not fit the configured budget — raise the relevant budget knob (`COLI_KV_BUDGET_MB` for resident KV; see [Configuration](configuration.md)) or use a streaming container |
+| `peregrine-serve` cannot find `tokenizer.json` | serve needs the tokenizer in the model dir (ByteLevel BPE → gigatoken; other formats → the HF `tokenizers` fallback); point `--model` at a converted container, see [Serving](serving.md) |
+| Port already in use | the default port is taken — pass `--port <n>` or stop the other listener (`ss -tlnp`) |
+| CUDA build warns/errors about `nvcc` | the toolkit is not on `PATH` — set `CUDA_HOME`/`ROCM_PATH`, see [GPU vendors](gpu-vendors.md); the CPU build needs neither |
 
-Every tuning knob is documented in [Configuration](configuration.md); none of
-them can change the token stream.
+Every tuning knob is documented in [Configuration](configuration.md). **Most**
+cannot change the token stream; the ones that can are listed at the top of
+that page under *Knobs that change token values* — gate those with
+`peregrine flip-rate` before relying on them.

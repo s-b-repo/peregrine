@@ -19,8 +19,8 @@ use std::os::unix::io::RawFd;
 
 use peregrine_core::{Context, Error};
 use peregrine_model::{
-    apply_expert_budget, apply_route_topp, batch_union, expert_budget, route, route_topp, Mlp, MoeCfg, Routed,
-    RouterCfg,
+    apply_expert_budget, apply_route_topp, batch_union, expert_budget, route, route_topp, Mlp,
+    MoeCfg, Routed, RouterCfg,
 };
 use reconstruct::{mlp_from_segments, QtMeta};
 
@@ -70,7 +70,8 @@ impl Streamer {
     /// Create a reusable streamer with a ring of `depth` submission slots.
     /// Errors if io_uring is unavailable (Linux without io_uring, or non-Linux).
     pub fn new(depth: u32) -> Result<Streamer, Error> {
-        let reactor = peregrine_io::Reactor::new(depth.max(1)).ctx(|| "io_uring reactor init".to_string())?;
+        let reactor =
+            peregrine_io::Reactor::new(depth.max(1)).ctx(|| "io_uring reactor init".to_string())?;
         Ok(Streamer { reactor })
     }
 
@@ -78,7 +79,10 @@ impl Streamer {
     /// reconstruct them into `Mlp`s. Each region is read to completion through
     /// the io_uring ring (short completions are retried by `read_exact`); any
     /// I/O error propagates — no fallback.
-    fn read_experts(&mut self, experts: &[(usize, &DiskExpert)]) -> Result<Vec<(usize, Mlp)>, Error> {
+    fn read_experts(
+        &mut self,
+        experts: &[(usize, &DiskExpert)],
+    ) -> Result<Vec<(usize, Mlp)>, Error> {
         // One deep submit for every region of every expert. Reading them one at
         // a time (six blocking `read_exact`s per expert) put the ring at queue
         // depth 1 — 6·E serialized NVMe round-trips on the lane whose whole
@@ -98,10 +102,23 @@ impl Streamer {
                 qts.extend([&de.gate, &de.up, &de.down]);
             }
             for (q, (w, sc)) in qts.iter().zip(bufs.iter_mut()) {
-                reqs.push(peregrine_io::ReadReq { fd: q.w_fd, offset: q.w_off, buf: w.as_mut_slice(), tag: 0 });
-                reqs.push(peregrine_io::ReadReq { fd: q.s_fd, offset: q.s_off, buf: sc.as_mut_slice(), tag: 0 });
+                reqs.push(peregrine_io::ReadReq {
+                    fd: q.w_fd,
+                    offset: q.w_off,
+                    buf: w.as_mut_slice(),
+                    tag: 0,
+                });
+                reqs.push(peregrine_io::ReadReq {
+                    fd: q.s_fd,
+                    offset: q.s_off,
+                    buf: sc.as_mut_slice(),
+                    tag: 0,
+                });
             }
-            let results = self.reactor.read_many(&mut reqs).ctx(|| "io_uring batched expert read".to_string())?;
+            let results = self
+                .reactor
+                .read_many(&mut reqs)
+                .ctx(|| "io_uring batched expert read".to_string())?;
             // Complete any short region individually (the kernel may return less
             // than requested); a hard error propagates.
             for (j, n) in results.iter().enumerate() {
@@ -140,7 +157,15 @@ impl Streamer {
 
 /// Accumulate one expert's contribution into `out` (gather routed rows → SwiGLU
 /// → weighted scatter). Identical math to `peregrine_model::moe_forward`'s inner loop.
-fn contribute(out: &mut [f32], x: &[f32], mlp: &Mlp, r: &Routed, eid: usize, hidden: usize, s_n: usize) {
+fn contribute(
+    out: &mut [f32],
+    x: &[f32],
+    mlp: &Mlp,
+    r: &Routed,
+    eid: usize,
+    hidden: usize,
+    s_n: usize,
+) {
     let mut rows = Vec::new();
     let mut rw = Vec::new();
     for s in 0..s_n {
@@ -183,9 +208,28 @@ pub fn moe_streamed(
     shared: Option<&Mlp>,
     cfg: MoeCfg,
 ) -> Result<Vec<f32>, Error> {
-    let MoeCfg { s_n, hidden, k: topk, norm_topk, routed_scale } = cfg;
+    let MoeCfg {
+        s_n,
+        hidden,
+        k: topk,
+        norm_topk,
+        routed_scale,
+    } = cfg;
     let e_n = experts.len();
-    let mut r = route(x, router_w, router_bias, RouterCfg { s_n, d_n: hidden, e_n, k: topk, norm_topk, routed_scale, min_share: 0.0 });
+    let mut r = route(
+        x,
+        router_w,
+        router_bias,
+        RouterCfg {
+            s_n,
+            d_n: hidden,
+            e_n,
+            k: topk,
+            norm_topk,
+            routed_scale,
+            min_share: 0.0,
+        },
+    );
     apply_route_topp(&mut r, s_n, route_topp(), norm_topk, routed_scale);
     apply_expert_budget(&mut r, s_n, expert_budget(), norm_topk, routed_scale);
     let uniq = batch_union(&r, s_n);
@@ -263,7 +307,9 @@ pub struct SchedEngine {
 impl SchedEngine {
     /// Build the engine with an io_uring ring `depth` entries deep.
     pub fn new(depth: u32) -> Result<SchedEngine, Error> {
-        Ok(SchedEngine { streamer: std::sync::Mutex::new(Streamer::new(depth)?) })
+        Ok(SchedEngine {
+            streamer: std::sync::Mutex::new(Streamer::new(depth)?),
+        })
     }
 }
 
@@ -278,7 +324,14 @@ impl peregrine_model::concurrent::MoeEngine for SchedEngine {
         call: peregrine_model::concurrent::MoeCall,
     ) -> Result<Vec<f32>, Error> {
         use peregrine_core::QtInfo;
-        let peregrine_model::concurrent::MoeCall { layer, x, router_w, router_bias, shared, s_n } = call;
+        let peregrine_model::concurrent::MoeCall {
+            layer,
+            x,
+            router_w,
+            router_bias,
+            shared,
+            s_n,
+        } = call;
         let cfg = ctx.cfg;
         let hidden = cfg.hidden as usize;
         let mi = cfg.moe_inter as usize;
@@ -291,10 +344,14 @@ impl peregrine_model::concurrent::MoeEngine for SchedEngine {
         let qt_of = |name: &str, o: usize, i: usize| -> Result<DiskQt, Error> {
             let info = QtInfo::detect(ctx.st, name, o as i64, i as i64);
             let sname = format!("{name}.qs");
-            let (w_fd, w_off, w_len) =
-                ctx.st.region(name).ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-            let (s_fd, s_off, s_len) =
-                ctx.st.region(&sname).ok_or_else(|| Error::Format(format!("missing tensor {sname}")))?;
+            let (w_fd, w_off, w_len) = ctx
+                .st
+                .region(name)
+                .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
+            let (s_fd, s_off, s_len) = ctx
+                .st
+                .region(&sname)
+                .ok_or_else(|| Error::Format(format!("missing tensor {sname}")))?;
             Ok(DiskQt {
                 w_fd,
                 w_off,
@@ -302,7 +359,12 @@ impl peregrine_model::concurrent::MoeEngine for SchedEngine {
                 s_fd,
                 s_off,
                 s_len,
-                meta: QtMeta { fmt: info.fmt, o, i, gs: info.gs as usize },
+                meta: QtMeta {
+                    fmt: info.fmt,
+                    o,
+                    i,
+                    gs: info.gs as usize,
+                },
             })
         };
         let mut disk: Vec<DiskExpert> = Vec::with_capacity(e_n);
@@ -351,7 +413,10 @@ mod tests {
     struct Lcg(u64);
     impl Lcg {
         fn f(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         }
     }
@@ -365,7 +430,12 @@ mod tests {
         let g: Vec<f32> = (0..inter * hidden).map(|_| r.f()).collect();
         let u: Vec<f32> = (0..inter * hidden).map(|_| r.f()).collect();
         let d: Vec<f32> = (0..hidden * inter).map(|_| r.f()).collect();
-        Mlp { gate: qi4(&g, inter, hidden), up: qi4(&u, inter, hidden), down: qi4(&d, hidden, inter), limit: 0.0 }
+        Mlp {
+            gate: qi4(&g, inter, hidden),
+            up: qi4(&u, inter, hidden),
+            down: qi4(&d, hidden, inter),
+            limit: 0.0,
+        }
     }
 
     /// Append one QtWeight's weight + scale regions to `f`, returning its DiskQt
@@ -393,7 +463,12 @@ mod tests {
             s_fd: fd,
             s_off,
             s_len: sb.len(),
-            meta: QtMeta { fmt: QtFmt::Int4, o, i, gs: 0 },
+            meta: QtMeta {
+                fmt: QtFmt::Int4,
+                o,
+                i,
+                gs: 0,
+            },
         })
     }
 
@@ -420,10 +495,10 @@ mod tests {
     /// across them.
     #[test]
     fn streamed_matches_the_production_concurrent_path() -> Result<(), peregrine_core::Error> {
+        use parking_lot::Mutex;
         use peregrine_core::{Cfg, QtInfo, SafeTensors};
         use peregrine_model::concurrent::{moe_forward_concurrent, ForwardCtx};
         use peregrine_model::testkit::build_tiny_model_seeded;
-        use parking_lot::Mutex;
 
         let dir = std::env::temp_dir().join(format!("peregrine_oracle_{}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
@@ -466,6 +541,7 @@ mod tests {
             calib: None,
             route_log_multi: None,
             direct: false,
+            model_bytes: 0,
             heat: None,
             pins: None,
             spill: None,
@@ -480,7 +556,8 @@ mod tests {
             expert_index: None,
             fd_devices: None,
         };
-        let production = moe_forward_concurrent(&ctx, layer, &x, &router_w, &router_bias, None, s_n)?;
+        let production =
+            moe_forward_concurrent(&ctx, layer, &x, &router_w, &router_bias, None, s_n)?;
 
         // Point this crate's `DiskQt`s at the *same* container bytes. `region`
         // is what `tplan` uses; a scale tensor is always `<name>.qs`.
@@ -500,7 +577,12 @@ mod tests {
                 s_fd,
                 s_off,
                 s_len,
-                meta: QtMeta { fmt: info.fmt, o, i, gs: info.gs as usize },
+                meta: QtMeta {
+                    fmt: info.fmt,
+                    o,
+                    i,
+                    gs: info.gs as usize,
+                },
             })
         };
         let mut disk: Vec<DiskExpert> = Vec::with_capacity(e_n);
@@ -522,9 +604,21 @@ mod tests {
             norm_topk: cfg.norm_topk,
             routed_scale: cfg.routed_scale,
         };
-        let streamed = moe_streamed(&mut streamer, &x, &router_w, &router_bias, &locs, None, mcfg)?;
+        let streamed = moe_streamed(
+            &mut streamer,
+            &x,
+            &router_w,
+            &router_bias,
+            &locs,
+            None,
+            mcfg,
+        )?;
 
-        assert_eq!(streamed.len(), production.len(), "both engines produce [s_n, hidden]");
+        assert_eq!(
+            streamed.len(),
+            production.len(),
+            "both engines produce [s_n, hidden]"
+        );
         // A model whose output is all zeros would satisfy any tolerance, so
         // require the comparison to have had something to compare.
         assert!(
@@ -562,7 +656,20 @@ mod tests {
         let shared = make_mlp(&mut r, hidden, inter);
 
         // sequential reference: all experts resident
-        let seq = moe_forward(&x, &router_w, &router_bias, &experts, Some(&shared), MoeCfg { s_n, hidden, k, norm_topk: true, routed_scale: 2.5 });
+        let seq = moe_forward(
+            &x,
+            &router_w,
+            &router_bias,
+            &experts,
+            Some(&shared),
+            MoeCfg {
+                s_n,
+                hidden,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+            },
+        );
 
         // write the odd-indexed experts' gate/up/down (6 regions each) to a file;
         // even ones stay resident — exercises the mixed CPU∥IO path.
@@ -593,13 +700,46 @@ mod tests {
 
         // one persistent streamer, reused across calls (the ring is set up once)
         let mut streamer = Streamer::new(64)?;
-        let conc = moe_streamed(&mut streamer, &x, &router_w, &router_bias, &locs, Some(&shared), MoeCfg { s_n, hidden, k, norm_topk: true, routed_scale: 2.5 })?;
-        let conc2 = moe_streamed(&mut streamer, &x, &router_w, &router_bias, &locs, Some(&shared), MoeCfg { s_n, hidden, k, norm_topk: true, routed_scale: 2.5 })?;
+        let conc = moe_streamed(
+            &mut streamer,
+            &x,
+            &router_w,
+            &router_bias,
+            &locs,
+            Some(&shared),
+            MoeCfg {
+                s_n,
+                hidden,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+            },
+        )?;
+        let conc2 = moe_streamed(
+            &mut streamer,
+            &x,
+            &router_w,
+            &router_bias,
+            &locs,
+            Some(&shared),
+            MoeCfg {
+                s_n,
+                hidden,
+                k,
+                norm_topk: true,
+                routed_scale: 2.5,
+            },
+        )?;
         assert_eq!(conc, conc2, "reused streamer must give identical output");
 
         for z in 0..s_n * hidden {
             let tol = 1e-3 * seq[z].abs().max(1.0);
-            assert!((seq[z] - conc[z]).abs() < tol, "z={z} seq={} conc={}", seq[z], conc[z]);
+            assert!(
+                (seq[z] - conc[z]).abs() < tol,
+                "z={z} seq={} conc={}",
+                seq[z],
+                conc[z]
+            );
         }
         std::fs::remove_file(&path)?;
         Ok(())

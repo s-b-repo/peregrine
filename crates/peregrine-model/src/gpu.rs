@@ -2053,31 +2053,12 @@ mod real {
     /// upload error as "stop, keep what landed") — so one odd expert could cost
     /// every expert behind it. Residency is therefore mixed-format, which the byte
     /// accounting already models via the per-expert `precision` map.
-    /// Host buffers an async upload's DMA is still reading out of.
-    ///
-    /// The GPU keeps reading these *after* `upload_int4_async` has returned, so
-    /// freeing one before the stream drains hands the DMA engine freed memory.
-    /// `Drop` therefore drains as a backstop: [`drain_uploads`] is the fast path
-    /// that syncs a whole batch at once and marks these done, but any other way
-    /// out of the loop — an early return, an error, a `break` — still cannot get
-    /// this wrong.
-    struct HostStaging {
-        device: i32,
-        drained: bool,
-        _gate: QtWeight,
-        _up: QtWeight,
-        _down: QtWeight,
-    }
-
-    impl Drop for HostStaging {
-        fn drop(&mut self) {
-            if !self.drained {
-                if let Err(e) = peregrine_cuda::stream_sync(self.device) {
-                    peregrine_io::note_advisory_err("gpu upload drain on drop", &e);
-                }
-            }
-        }
-    }
+    /// The staging a staged async upload's DMA reads out of: the three
+    /// projections' host weights, owned by the `StagedUpload` guard
+    /// (`peregrine_cuda`) whose drop/drain syncs the stream before they can
+    /// be freed — the guarantee the old local `HostStaging` hand-rolled,
+    /// now discharged inside the crate that owns the `unsafe` contract.
+    type UploadStaging = peregrine_cuda::StagedUpload<(QtWeight, QtWeight, QtWeight)>;
 
     /// Experts uploaded through the pinned async lane, and through the blocking
     /// one, since process start.
@@ -2118,7 +2099,10 @@ mod real {
     /// Wait for every queued upload on `device`, then release the host buffers
     /// they were reading. The order is the point: the sync must return before
     /// the staging is dropped.
-    fn drain_uploads(device: i32, pending: &mut Vec<HostStaging>) -> Result<(), Error> {
+    fn drain_uploads<S>(
+        device: i32,
+        pending: &mut Vec<peregrine_cuda::StagedUpload<S>>,
+    ) -> Result<(), Error> {
         if pending.is_empty() {
             return Ok(());
         }
@@ -2127,7 +2111,7 @@ mod real {
         // there is nothing a per-buffer drop can do better, and re-syncing once
         // per buffer on the way out would just repeat the same failure.
         for p in pending.iter_mut() {
-            p.drained = true;
+            p.mark_drained();
         }
         pending.clear();
         res
@@ -2140,7 +2124,7 @@ mod real {
         e: usize,
         device: i32,
         int4: bool,
-    ) -> Result<(GpuExpert, bool, Option<HostStaging>), Error> {
+    ) -> Result<(GpuExpert, bool, Option<UploadStaging>), Error> {
         let hidden = cfg.hidden as usize;
         let inter = cfg.moe_inter as usize;
         let pe = |t: &str| format!("model.layers.{layer}.mlp.experts.{e}.{t}");
@@ -2180,26 +2164,20 @@ mod real {
             // the obligation, none of the benefit.
             let pinned = raw_to_vram && gate.is_pinned() && up.is_pinned() && down.is_pinned();
             if pinned {
-                let ex = GpuExpert::upload_int4_async(
+                // The staged safe twin: the three weights move into the
+                // returned guard, which owns the sync-before-free obligation
+                // (this crate is `#![forbid(unsafe_code)]`, so the unsafe
+                // contract is discharged inside `peregrine-cuda` where the
+                // FFI lives — see `upload_int4_async_staged`).
+                let (ex, staged) = GpuExpert::upload_int4_async_staged(
                     device,
-                    gate.raw(),
-                    up.raw(),
-                    down.raw(),
+                    (gate, up, down),
+                    |s| (s.0.raw(), s.1.raw(), s.2.raw()),
                     hidden,
                     inter,
                 )?;
                 UPLOADS_PINNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok((
-                    ex,
-                    true,
-                    Some(HostStaging {
-                        device,
-                        drained: false,
-                        _gate: gate,
-                        _up: up,
-                        _down: down,
-                    }),
-                ));
+                return Ok((ex, true, Some(staged)));
             }
             UPLOADS_BLOCKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok((
@@ -2405,7 +2383,7 @@ mod real {
             // mark drained) the wrong one. Nothing here evicts, so each lane can
             // run `upload_depth()` experts deep: expert N's copy to VRAM overlaps
             // expert N+1's read off disk.
-            let mut pending: Vec<Vec<HostStaging>> =
+            let mut pending: Vec<Vec<UploadStaging>> =
                 (0..devices.len()).map(|_| Vec::new()).collect();
             let depth = upload_depth();
             for ((layer, e), dev_idx) in assigned {
@@ -2447,9 +2425,9 @@ mod real {
                 }
             }
             // Before anything reads these weights or drops their host buffers.
-            // `HostStaging::drop` would cover the second on its own; doing it
-            // here covers the first as well, and does it once per device instead
-            // of once per buffer.
+            // The staging guard's drop would cover the second on its own;
+            // doing it here covers the first as well, and does it once per
+            // device instead of once per buffer.
             for (idx, q) in pending.iter_mut().enumerate() {
                 if let Err(e_s) = drain_uploads(devices[idx], q) {
                     peregrine_io::note_advisory_err("gpu upload drain (final)", &e_s);
@@ -2705,7 +2683,7 @@ mod real {
             // At most one admission in flight here: each iteration frees the
             // victim's VRAM, and that must not race a copy still running. The
             // in-flight queue is per device for the same reason as at build.
-            let mut pending: Vec<Vec<HostStaging>> =
+            let mut pending: Vec<Vec<UploadStaging>> =
                 (0..self.devices.len()).map(|_| Vec::new()).collect();
             // Where each device's remaining room stood after the eviction pass:
             // the upload target for every admission this generation, hottest
@@ -2887,7 +2865,7 @@ mod real {
             let target = self.devices[target_idx];
             self.evict_coldest_for(need, target, heat, cfg.n_experts as usize);
             let mut bytes = 0usize;
-            let mut pending: Vec<HostStaging> = Vec::new();
+            let mut pending: Vec<UploadStaging> = Vec::new();
             for key in order {
                 if self.experts.contains_key(&key) {
                     // Already resident, in whatever format it landed in. A pin is
@@ -3056,7 +3034,7 @@ mod real {
             // Single queue plus a "which device it belongs to" tag: swaps are
             // one-in-one-out and strictly ordered, so per-device queues would
             // only ever hold one entry each.
-            let mut pending: Vec<HostStaging> = Vec::new();
+            let mut pending: Vec<UploadStaging> = Vec::new();
             let mut pending_device: Option<i32> = None;
             // Remaining room per device, kept current across the loop: a victim's
             // eviction refunds its card before the admission picks its target.

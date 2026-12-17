@@ -68,8 +68,9 @@ are both ready for it.
    layouts, physical checkpoint self-rewrite (`--apply`), online bandit +
    Q-learning schedulers, per-shape dispatch specialization, kblock layout
    auto-conversion, the `compile-plan` execution plan.
-4. **Tokenizer fast path** — the vendored gigatoken BPE engine as the sole
-   runtime tokenizer, parity-gated, 34× measured.
+4. **Tokenizer fast path** — the vendored gigatoken BPE engine as the runtime
+   tokenizer for ByteLevel BPE (HF `tokenizers` fallback for other formats),
+   parity-gated, 34× measured.
 
 Items marked **pragmatic** in `todo.md` were completed in user-approved
 pragmatic forms (e.g. profile-guided execution *planning* rather than

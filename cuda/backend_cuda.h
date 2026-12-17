@@ -162,6 +162,10 @@ COLI_CUDA_DLLEXPORT void *coli_cuda_pipe_alloc(int device,size_t bytes);
 COLI_CUDA_DLLEXPORT void coli_cuda_pipe_free(int device,void *p);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_upload(int device,void *dst,const void *src,size_t bytes);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_download(int device,const void *src,void *dst,size_t bytes);
+/* Async staging twins: queued on the device stream, no sync — capturable
+ * into a graph; the caller drains the stream before touching the host side. */
+COLI_CUDA_DLLEXPORT int coli_cuda_pipe_upload_async(int device,void *dst,const void *src,size_t bytes);
+COLI_CUDA_DLLEXPORT int coli_cuda_pipe_download_async(int device,const void *src,void *dst,size_t bytes);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rmsnorm(int device,float *y_dev,const float *x_dev,
                            const float *w_dev,int S,int D,float eps);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rope(int device,float *v_dev,const int *pos_dev,int rows,
@@ -171,6 +175,8 @@ COLI_CUDA_DLLEXPORT int coli_cuda_pipe_add(int device,float *x_dev,const float *
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rows_add(int device,float *x_dev,const float *partial_dev,
                             const int *rows_dev,int nrows,int D);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_gemm(ColiCudaTensor *t,float *y_dev,const float *x_dev,int S);
+/* Device-resident single-row GEMV (per-row int4): no transfers, no sync. */
+COLI_CUDA_DLLEXPORT int coli_cuda_pipe_w4_gemv(ColiCudaTensor *w,float *y_dev,const float *x_dev);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_rmsnorm_s(int device,float *y_dev,const float *x_dev,
                              const float *w_dev,int S,int D,float eps,
                              int xstride,int ystride);

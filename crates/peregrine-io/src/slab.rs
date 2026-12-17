@@ -348,13 +348,23 @@ impl Bytes {
 impl std::ops::Deref for Bytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
+        // Total: the windowed variants' fields are public, so safe code can
+        // construct a `head`/`len` outside the backing buffer — that must
+        // yield an empty slice, never a panic from a `Deref` impl (which
+        // would also fire inside formatting/logging of the value itself).
+        // Sound values (head+len within the backing, by construction) are
+        // unaffected bit-for-bit.
         match self {
             Bytes::Vec(v) => v,
-            // head+len <= capacity by construction (the aligned window covers the region)
-            Bytes::Aligned { buf, head, len } => &buf.as_slice()[*head..*head + *len],
+            Bytes::Aligned { buf, head, len } => match head.checked_add(*len) {
+                Some(end) => buf.as_slice().get(*head..end).unwrap_or(&[]),
+                None => &[],
+            },
             Bytes::Shared(a) => a,
-            // head+len <= owner.len() by construction (`Bytes::view` refuses otherwise)
-            Bytes::View { owner, head, len } => &owner[*head..*head + *len],
+            Bytes::View { owner, head, len } => match head.checked_add(*len) {
+                Some(end) => owner.get(*head..end).unwrap_or(&[]),
+                None => &[],
+            },
         }
     }
 }

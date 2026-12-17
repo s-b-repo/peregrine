@@ -33,7 +33,6 @@ fn main() {
     }
 }
 
-
 /// Install an alternative MoE expert-dispatch engine when `COLI_MOE_ENGINE`
 /// asks for one. Unset or `concurrent` leaves the default three-lane path.
 ///
@@ -69,7 +68,10 @@ fn install_moe_engine() {
             return;
         }
     }
-    let depth: u32 = std::env::var("COLI_IO_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    let depth: u32 = std::env::var("COLI_IO_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
     match peregrine_sched::SchedEngine::new(depth) {
         Ok(engine) => {
             if peregrine_model::concurrent::install_moe_engine(Box::new(engine)) {
@@ -97,11 +99,20 @@ fn run() -> Result<(), Error> {
     // what the PCIe link negotiated — the three facts that most often explain a
     // number nobody can reproduce. Suppressed for `build`, which writes a tiny
     // fixture and has no machine-dependent behavior worth annotating.
-    if !matches!(args.get(1).map(String::as_str), Some("build") | Some("build-info")) {
+    if !matches!(
+        args.get(1).map(String::as_str),
+        Some("build") | Some("build-info") | Some("help") | Some("--help") | Some("-h")
+    ) {
         eprintln!("{}", peregrine_model::startup_banner());
     }
     install_moe_engine();
     match args.get(1).map(String::as_str) {
+        // `help`: usage on stdout, exit 0 — the one place a typo'd subcommand
+        // can discover the real spelling without a failed model load.
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{USAGE}");
+            Ok(())
+        }
         // `build-info`: this binary's build provenance (git revision, dirty
         // flag, source-diff digest, rustc, flags) as JSON on stdout.
         Some("build-info") => {
@@ -116,7 +127,9 @@ fn run() -> Result<(), Error> {
         Some("bench") => run_bench(&args[2..]),
         // `build <dir>`: write a tiny synthetic model to <dir> (for serve testing).
         Some("build") => {
-            let dir = args.get(2).ok_or_else(|| Error::Format("usage: peregrine build <dir>".into()))?;
+            let dir = args
+                .get(2)
+                .ok_or_else(|| Error::Format("usage: peregrine build <dir>".into()))?;
             peregrine_model::testkit::build_tiny_model(Path::new(dir))?;
             eprintln!("wrote demo model to {dir}");
             Ok(())
@@ -125,7 +138,9 @@ fn run() -> Result<(), Error> {
         // through the model, accumulates the expert-transition automaton, and writes
         // `<model-dir>/automaton.json` (auto-loaded on the next model load).
         Some("build-automaton") => {
-            let dir = args.get(2).ok_or_else(|| Error::Format("usage: peregrine build-automaton <model-dir> [corpus-len]".into()))?;
+            let dir = args.get(2).ok_or_else(|| {
+                Error::Format("usage: peregrine build-automaton <model-dir> [corpus-len]".into())
+            })?;
             let len = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256);
             let mut model = Model::load_streaming(Path::new(dir), true)?;
             let corpus = synth_corpus(model.cfg.vocab as usize, len);
@@ -140,7 +155,9 @@ fn run() -> Result<(), Error> {
         // automaton.json, macrostates.json, routes.json, schedule.json
         // (co-occurrence → Louvain communities), and a route_stats.json seed.
         Some("galactic") => {
-            let dir = args.get(2).ok_or_else(|| Error::Format("usage: peregrine galactic <model-dir> [corpus-len]".into()))?;
+            let dir = args.get(2).ok_or_else(|| {
+                Error::Format("usage: peregrine galactic <model-dir> [corpus-len]".into())
+            })?;
             let len = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256);
             let dirp = Path::new(dir);
             let mut model = Model::load_streaming(dirp, true)?;
@@ -148,7 +165,8 @@ fn run() -> Result<(), Error> {
             let (table, macros, trace) = model.build_artifacts(&corpus)?;
             peregrine_model::save_automaton(&table, &dirp.join("automaton.json"))?;
             peregrine_model::save_macrostates(&macros, &dirp.join("macrostates.json"))?;
-            let routes_json = serde_json::to_vec(&trace).map_err(|e| Error::Format(format!("serialize trace: {e}")))?;
+            let routes_json = serde_json::to_vec(&trace)
+                .map_err(|e| Error::Format(format!("serialize trace: {e}")))?;
             peregrine_core::write_atomic(&dirp.join("routes.json"), &routes_json)?;
             // layout schedule from the same trace (Louvain + 2-opt refinement)
             let mut ordered = peregrine_tools::order_experts(&trace, "louvain")?;
@@ -159,8 +177,14 @@ fn run() -> Result<(), Error> {
             peregrine_tools::write_schedule(dirp, &ordered)?;
             // storage-tier placement (hypergraph: whole communities per tier),
             // emitted when the operator declares tier byte budgets.
-            let vram_mb: u64 = std::env::var("COLI_TIER_VRAM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-            let ram_mb: u64 = std::env::var("COLI_TIER_RAM_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let vram_mb: u64 = std::env::var("COLI_TIER_VRAM_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let ram_mb: u64 = std::env::var("COLI_TIER_RAM_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             if vram_mb > 0 || ram_mb > 0 {
                 // Size an expert from what the checkpoint actually stores rather
                 // than assuming int4: an int8 model is twice as large per
@@ -178,7 +202,8 @@ fn run() -> Result<(), Error> {
                 let int4_guess = (3 * inter * hidden) / 2;
                 let n_layers = model.cfg.n_layers as usize;
                 let sparse0 = model.cfg.first_dense as usize;
-                let per_layer_v = (vram_mb << 20) / (n_layers.saturating_sub(sparse0).max(1) as u64);
+                let per_layer_v =
+                    (vram_mb << 20) / (n_layers.saturating_sub(sparse0).max(1) as u64);
                 let per_layer_r = (ram_mb << 20) / (n_layers.saturating_sub(sparse0).max(1) as u64);
                 let mut vram_all: Vec<(usize, i32)> = Vec::new();
                 let mut ram_all: Vec<(usize, i32)> = Vec::new();
@@ -191,7 +216,13 @@ fn run() -> Result<(), Error> {
                             .and_then(|eu| model.expert_bytes_on_disk(l, eu))
                             .unwrap_or(int4_guess)
                     };
-                    let (v, r) = peregrine_tools::assign_tiers(&w, &heat, bytes_of, per_layer_v, per_layer_r);
+                    let (v, r) = peregrine_tools::assign_tiers(
+                        &w,
+                        &heat,
+                        bytes_of,
+                        per_layer_v,
+                        per_layer_r,
+                    );
                     vram_all.extend(v.into_iter().map(|e| (l, e)));
                     ram_all.extend(r.into_iter().map(|e| (l, e)));
                 }
@@ -214,7 +245,9 @@ fn run() -> Result<(), Error> {
         // loader consumes in one shot. Profile-guided: every input is a recorded
         // profile. Missing artifacts are simply omitted.
         Some("compile-plan") => {
-            let dir = args.get(2).ok_or_else(|| Error::Format("usage: peregrine compile-plan <model-dir>".into()))?;
+            let dir = args
+                .get(2)
+                .ok_or_else(|| Error::Format("usage: peregrine compile-plan <model-dir>".into()))?;
             let dirp = Path::new(dir);
             // A missing artifact is normal (that part of the plan is simply
             // absent); a corrupt one is not, and silently omitting it produced a
@@ -226,8 +259,9 @@ fn run() -> Result<(), Error> {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                     Err(e) => return Err(Error::Io(e)).ctx(|| format!("read {}", path.display())),
                 };
-                let v: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| Error::Format(format!("{}: not valid JSON ({e})", path.display())))?;
+                let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    Error::Format(format!("{}: not valid JSON ({e})", path.display()))
+                })?;
                 Ok(Some(v))
             };
             let mut plan = serde_json::Map::new();
@@ -265,7 +299,10 @@ fn run() -> Result<(), Error> {
             let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(plan))
                 .map_err(|e| Error::Format(format!("serialize plan: {e}")))?;
             peregrine_core::write_atomic(&dirp.join("plan.json"), &bytes)?;
-            eprintln!("compiled execution plan ({}) → {dir}/plan.json", parts.join(" + "));
+            eprintln!(
+                "compiled execution plan ({}) → {dir}/plan.json",
+                parts.join(" + ")
+            );
             Ok(())
         }
         // `dump-routes <model-dir> <out.json> [corpus-len] [--text FILE]`: write the raw
@@ -278,9 +315,19 @@ fn run() -> Result<(), Error> {
                         .into(),
                 )
             };
-            let dir = args.get(2).filter(|s| !s.starts_with("--")).ok_or_else(usage)?;
-            let out = args.get(3).filter(|s| !s.starts_with("--")).ok_or_else(usage)?;
-            let len = args.get(4).filter(|s| !s.starts_with("--")).and_then(|s| s.parse().ok()).unwrap_or(256);
+            let dir = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or_else(usage)?;
+            let out = args
+                .get(3)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or_else(usage)?;
+            let len = args
+                .get(4)
+                .filter(|s| !s.starts_with("--"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(256);
             let text = flag_value(&args, "--text");
             let mut model = Model::load_streaming(Path::new(dir), true)?;
             let corpus = match &text {
@@ -314,10 +361,16 @@ fn run() -> Result<(), Error> {
             // on — without it, REAP saliency is counting wearing another name.
             if args.iter().any(|a| a == "--weights") {
                 let n = model.dump_routes_weighted_to(&corpus, Path::new(out))?;
-                eprintln!("wrote {n} weighted routing frames to {out} ({} tokens)", corpus.len());
+                eprintln!(
+                    "wrote {n} weighted routing frames to {out} ({} tokens)",
+                    corpus.len()
+                );
             } else {
                 let n = model.dump_routes_to(&corpus, Path::new(out))?;
-                eprintln!("wrote {n} forwards of routing trace to {out} ({} tokens)", corpus.len());
+                eprintln!(
+                    "wrote {n} forwards of routing trace to {out} ({} tokens)",
+                    corpus.len()
+                );
             }
             Ok(())
         }
@@ -334,9 +387,19 @@ fn run() -> Result<(), Error> {
                     "usage: peregrine calib-capture <model-dir> <out.json> [corpus-len] [--text FILE]".into(),
                 )
             };
-            let dir = args.get(2).filter(|s| !s.starts_with("--")).ok_or_else(usage)?;
-            let out = args.get(3).filter(|s| !s.starts_with("--")).ok_or_else(usage)?;
-            let len = args.get(4).filter(|s| !s.starts_with("--")).and_then(|s| s.parse().ok()).unwrap_or(2048);
+            let dir = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or_else(usage)?;
+            let out = args
+                .get(3)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or_else(usage)?;
+            let len = args
+                .get(4)
+                .filter(|s| !s.starts_with("--"))
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2048);
             let text = flag_value(&args, "--text");
             let mut model = Model::load_streaming(Path::new(dir), true)?;
             let corpus = match &text {
@@ -411,7 +474,10 @@ fn run() -> Result<(), Error> {
                     "usage: peregrine flip-rate <source-dir> <candidate-dir|--reference-json FILE> [--text FILE] [--tokens N] [--dump-flips FILE] [--candidate-env KEY=VAL]...".into(),
                 )
             };
-            let src = args.get(2).filter(|s| !s.starts_with("--")).ok_or_else(usage)?;
+            let src = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or_else(usage)?;
             // `--reference-json` replaces the candidate container: the reference
             // arm was computed elsewhere (the HF bf16 offload runner,
             // scripts/qwen-parity-reference.py) and dumped as
@@ -487,7 +553,8 @@ fn run() -> Result<(), Error> {
                         // The dump carries its own ids; a --text alongside it
                         // would silently be ignored, which reads like it was used.
                         return Err(Error::Format(
-                            "flip-rate: --reference-json carries its own token ids; drop --text".into(),
+                            "flip-rate: --reference-json carries its own token ids; drop --text"
+                                .into(),
                         ));
                     }
                     if !topk.is_empty() {
@@ -499,10 +566,14 @@ fn run() -> Result<(), Error> {
                 _ => return Err(usage()),
             };
 
-            let rate = Model::prediction_flip_rate(&a, &b)
-                .ok_or_else(|| Error::Format("flip-rate: the two runs disagree on length".into()))?;
+            let rate = Model::prediction_flip_rate(&a, &b).ok_or_else(|| {
+                Error::Format("flip-rate: the two runs disagree on length".into())
+            })?;
             println!("positions   {}", a.len());
-            println!("flips       {}", a.iter().zip(&b).filter(|(x, y)| x != y).count());
+            println!(
+                "flips       {}",
+                a.iter().zip(&b).filter(|(x, y)| x != y).count()
+            );
             println!("flip_rate   {rate:.6}");
             println!("source      {src}");
             println!("candidate   {cand_label}");
@@ -540,7 +611,10 @@ fn run() -> Result<(), Error> {
                 let flips: Vec<usize> = (0..a.len()).filter(|&i| a[i] != b[i]).collect();
                 let near = flips.iter().filter(|&&i| topk[i].contains(&a[i])).count();
                 let k = topk.first().map_or(0, Vec::len);
-                println!("flips_in_reference_top{k}   {near} of {} flips", flips.len());
+                println!(
+                    "flips_in_reference_top{k}   {near} of {} flips",
+                    flips.len()
+                );
             }
             // Top-1 agreement only, and on one text. It is a floor on quality,
             // not a summary of it: a container can hold top-1 and still shift
@@ -558,9 +632,11 @@ fn run() -> Result<(), Error> {
         // process rather than a second in-process load because the knobs this
         // exists to A/B latch once per process; see `candidate_env_pairs`.
         Some("flip-arm") => {
-            let dir = args
-                .get(2)
-                .ok_or_else(|| Error::Format("flip-arm (internal): peregrine flip-arm <model-dir> < token-ids".into()))?;
+            let dir = args.get(2).ok_or_else(|| {
+                Error::Format(
+                    "flip-arm (internal): peregrine flip-arm <model-dir> < token-ids".into(),
+                )
+            })?;
             // The knobs this arm actually ran with, read back from its own
             // environment rather than trusted from the parent's argv: a parent
             // that failed to pass the env would measure a candidate identical
@@ -572,7 +648,11 @@ fn run() -> Result<(), Error> {
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
             knobs.sort();
-            let knobs = if knobs.is_empty() { "(no COLI_* set)".into() } else { knobs.join(" ") };
+            let knobs = if knobs.is_empty() {
+                "(no COLI_* set)".into()
+            } else {
+                knobs.join(" ")
+            };
             eprintln!("peregrine: flip-arm: env: {knobs}");
             let mut toks = Vec::new();
             for line in std::io::stdin().lock().lines() {
@@ -581,13 +661,14 @@ fn run() -> Result<(), Error> {
                 if t.is_empty() {
                     continue;
                 }
-                toks.push(
-                    t.parse::<i32>()
-                        .map_err(|e| Error::Format(format!("flip-arm: not a token id: {t:?} ({e})")))?,
-                );
+                toks.push(t.parse::<i32>().map_err(|e| {
+                    Error::Format(format!("flip-arm: not a token id: {t:?} ({e})"))
+                })?);
             }
             if toks.is_empty() {
-                return Err(Error::Format("flip-arm: no token ids arrived on stdin".into()));
+                return Err(Error::Format(
+                    "flip-arm: no token ids arrived on stdin".into(),
+                ));
             }
             let mut m = Model::load_streaming(Path::new(dir), true)?;
             let t0 = std::time::Instant::now();
@@ -623,10 +704,15 @@ fn run() -> Result<(), Error> {
             let mut traces: Vec<(String, Vec<Vec<Vec<i32>>>)> = Vec::new();
             for a in args.iter().skip(2) {
                 let (name, path) = a.split_once('=').ok_or_else(usage)?;
-                traces.push((name.to_string(), peregrine_tools::read_routes(Path::new(path))?));
+                traces.push((
+                    name.to_string(),
+                    peregrine_tools::read_routes(Path::new(path))?,
+                ));
             }
             if traces.len() < 2 {
-                return Err(Error::Format("expert-map needs at least two labelled traces to compare".into()));
+                return Err(Error::Format(
+                    "expert-map needs at least two labelled traces to compare".into(),
+                ));
             }
             // Split each trace into contiguous chunks and label them by domain.
             // Four per domain, because the permutation null needs items: two
@@ -645,7 +731,10 @@ fn run() -> Result<(), Error> {
             // GLM-5.2's 19 200) is where the stable component was found to live,
             // so bracket it rather than trusting one cut.
             let ks = [100usize, 600, 2400];
-            print!("{}", peregrine_tools::format_domain_separation(&chunks, &ks, 500, 0x5EED));
+            print!(
+                "{}",
+                peregrine_tools::format_domain_separation(&chunks, &ks, 500, 0x5EED)
+            );
             Ok(())
         }
         // `align-cost <model-dir>`: price aligning expert regions to the drive's
@@ -684,9 +773,9 @@ fn run() -> Result<(), Error> {
             Ok(())
         }
         Some("route-stats") => {
-            let path = args
-                .get(2)
-                .ok_or_else(|| Error::Format("usage: peregrine route-stats <routes.json> [n_experts]".into()))?;
+            let path = args.get(2).ok_or_else(|| {
+                Error::Format("usage: peregrine route-stats <routes.json> [n_experts]".into())
+            })?;
             let trace = peregrine_tools::read_routes(Path::new(path))?;
             // The pool size is not recorded in the trace, so it is an argument.
             // Defaulting it to 0 rather than guessing keeps the null honest: with
@@ -706,11 +795,30 @@ fn run() -> Result<(), Error> {
             // or a flag's value. Taking `args[1]` blindly made `peregrine
             // --draft 4` (with COLI_MODEL unset) try to load a directory called
             // "--draft" and report a file-not-found instead of the usage line.
-            let dir = std::env::var("COLI_MODEL").ok().or_else(|| positional_dir(&args)).ok_or_else(|| {
-                Error::Format(
-                    "usage: peregrine <model-dir> [--draft N]  (or COLI_MODEL=<dir>)  |  peregrine demo".into(),
-                )
-            })?;
+            // A positional that is not an existing directory (and no COLI_MODEL)
+            // is far more likely a mistyped subcommand than a model path —
+            // say so with the usage instead of a load error about a directory
+            // that was never meant to exist.
+            let env_dir = match std::env::var("COLI_MODEL") {
+                Ok(v) => Some(v),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(e) => {
+                    peregrine_io::note_advisory_err("COLI_MODEL read", &e);
+                    None
+                }
+            };
+            let positional = positional_dir(&args);
+            let positional_is_dir = positional.as_ref().is_some_and(|d| Path::new(d).is_dir());
+            let dir =
+                resolve_serve_dir(env_dir.as_deref(), positional.as_deref(), positional_is_dir)
+                    .ok_or_else(|| match positional.as_deref() {
+                        Some(first) if env_dir.is_none() => Error::Format(format!(
+                            "unknown subcommand or missing model dir '{first}'\n{USAGE}"
+                        )),
+                        _ => Error::Format(format!(
+                    "usage: peregrine <model-dir> [--draft N]  (or COLI_MODEL=<dir>)\n{USAGE}"
+                )),
+                    })?;
             let mut model = Model::load(Path::new(&dir))?;
             // Speculative decode needs an MTP head, which only checkpoints
             // converted with `--mtp` carry. Refuse loudly rather than silently
@@ -757,10 +865,10 @@ struct ReferenceDump {
 }
 
 fn load_reference_dump(path: &Path) -> Result<ReferenceDump, Error> {
-    let bytes =
-        peregrine_io::read_file(path).map_err(|e| Error::Format(format!("read {}: {e}", path.display())))?;
-    let v: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
+    let bytes = peregrine_io::read_file(path)
+        .map_err(|e| Error::Format(format!("read {}: {e}", path.display())))?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Format(format!("{}: {e}", path.display())))?;
     let ids = |key: &str| -> Result<Vec<i32>, Error> {
         v.get(key)
             .and_then(|t| t.as_array())
@@ -768,7 +876,10 @@ fn load_reference_dump(path: &Path) -> Result<ReferenceDump, Error> {
             .iter()
             .map(|x| {
                 x.as_i64().map(|n| n as i32).ok_or_else(|| {
-                    Error::Format(format!("{}: non-integer entry in \"{key}\"", path.display()))
+                    Error::Format(format!(
+                        "{}: non-integer entry in \"{key}\"",
+                        path.display()
+                    ))
                 })
             })
             .collect()
@@ -779,7 +890,9 @@ fn load_reference_dump(path: &Path) -> Result<ReferenceDump, Error> {
             .iter()
             .map(|row| {
                 row.as_array()
-                    .ok_or_else(|| Error::Format(format!("{}: topk row is not an array", path.display())))?
+                    .ok_or_else(|| {
+                        Error::Format(format!("{}: topk row is not an array", path.display()))
+                    })?
                     .iter()
                     .map(|x| {
                         x.as_i64().map(|n| n as i32).ok_or_else(|| {
@@ -790,7 +903,11 @@ fn load_reference_dump(path: &Path) -> Result<ReferenceDump, Error> {
             })
             .collect::<Result<Vec<Vec<i32>>, Error>>()?,
     };
-    let d = ReferenceDump { tokens: ids("tokens")?, argmax: ids("argmax")?, topk };
+    let d = ReferenceDump {
+        tokens: ids("tokens")?,
+        argmax: ids("argmax")?,
+        topk,
+    };
     if d.tokens.len() != d.argmax.len() || d.tokens.is_empty() {
         return Err(Error::Format(format!(
             "{}: tokens ({}) and argmax ({}) must be equal-length and non-empty",
@@ -803,7 +920,10 @@ fn load_reference_dump(path: &Path) -> Result<ReferenceDump, Error> {
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 /// Every `--candidate-env KEY=VAL` occurrence, refusing any key that is also
@@ -825,9 +945,11 @@ fn candidate_env_pairs(args: &[String]) -> Result<Vec<(String, String)>, Error> 
         .filter(|(a, _)| *a == "--candidate-env")
         .map(|(_, v)| v);
     for kv in values {
-        let (k, v) = kv
-            .split_once('=')
-            .ok_or_else(|| Error::Format(format!("flip-rate: --candidate-env wants KEY=VAL, got {kv:?}")))?;
+        let (k, v) = kv.split_once('=').ok_or_else(|| {
+            Error::Format(format!(
+                "flip-rate: --candidate-env wants KEY=VAL, got {kv:?}"
+            ))
+        })?;
         if std::env::var_os(k).is_some() {
             return Err(Error::Format(format!(
                 "flip-rate: {k} is set in this environment, so the source arm would run with it too \
@@ -849,8 +971,8 @@ fn candidate_env_pairs(args: &[String]) -> Result<Vec<(String, String)>, Error> 
 /// arm's banner and timing land in the same log as the parent's. No deadlock
 /// at any corpus size: the arm reads stdin to EOF before it writes anything.
 fn run_candidate_arm(dir: &str, toks: &[i32], env: &[(String, String)]) -> Result<Vec<i32>, Error> {
-    let exe =
-        std::env::current_exe().map_err(|e| Error::Format(format!("flip-rate: current_exe: {e}")))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| Error::Format(format!("flip-rate: current_exe: {e}")))?;
     for (k, v) in env {
         eprintln!("peregrine: flip-rate: candidate arm only: {k}={v}");
     }
@@ -881,7 +1003,10 @@ fn run_candidate_arm(dir: &str, toks: &[i32], env: &[(String, String)]) -> Resul
         .wait_with_output()
         .map_err(|e| Error::Format(format!("flip-rate: wait for flip-arm: {e}")))?;
     if !out.status.success() {
-        return Err(Error::Format(format!("flip-rate: the candidate arm failed ({})", out.status)));
+        return Err(Error::Format(format!(
+            "flip-rate: the candidate arm failed ({})",
+            out.status
+        )));
     }
     let text = String::from_utf8(out.stdout)
         .map_err(|e| Error::Format(format!("flip-rate: candidate arm stdout: {e}")))?;
@@ -908,7 +1033,12 @@ fn run_candidate_arm(dir: &str, toks: &[i32], env: &[(String, String)]) -> Resul
 /// reason to carry the temporal structure `route-stats` exists to look for.
 /// `flip-rate` grew a `--text` for this in 2026-08; `dump-routes` did not, and
 /// every `route-stats` number taken from a synthetic trace measured the corpus.
-fn encode_text_corpus(dir: &str, path: &str, n_tokens: usize, who: &str) -> Result<Vec<i32>, Error> {
+fn encode_text_corpus(
+    dir: &str,
+    path: &str,
+    n_tokens: usize,
+    who: &str,
+) -> Result<Vec<i32>, Error> {
     let raw = peregrine_io::read_file(Path::new(path))
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .map_err(|e| Error::Format(format!("{who}: read {path}: {e}")))?;
@@ -927,6 +1057,15 @@ fn encode_text_corpus(dir: &str, path: &str, n_tokens: usize, who: &str) -> Resu
         return Err(Error::Format(format!("{who}: --text encoded to no tokens")));
     }
     ids.truncate(n_tokens);
+    // The tokenizer travels with the container, so its ids must fit the
+    // container's vocabulary — a mismatch here would otherwise be clamped
+    // silently at the embed lookup and measured as if it were the text.
+    let vocab = peregrine_core::Cfg::load(Path::new(dir))?.vocab;
+    if let Some(&bad) = ids.iter().find(|&&id| i64::from(id) >= vocab) {
+        return Err(Error::Format(format!(
+            "{who}: token id {bad} is outside the container vocabulary ({vocab}) — tokenizer/model mismatch"
+        )));
+    }
     Ok(ids.into_iter().map(|i| i as i32).collect())
 }
 
@@ -935,7 +1074,9 @@ fn synth_corpus(vocab: usize, n: usize) -> Vec<i32> {
     let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
     (0..n)
         .map(|_| {
-            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((s >> 33) % vocab) as i32
         })
         .collect()
@@ -961,8 +1102,57 @@ fn draft_depth(args: &[String]) -> usize {
         .position(|a| a == "--draft")
         .and_then(|i| args.get(i + 1))
         .and_then(|s| s.parse::<usize>().ok())
-        .or_else(|| std::env::var("COLI_DRAFT").ok().and_then(|s| s.trim().parse::<usize>().ok()))
+        .or_else(|| {
+            std::env::var("COLI_DRAFT")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        })
         .unwrap_or(0)
+}
+
+/// Every subcommand, in the order `peregrine help` presents them. One
+/// definition shared by `help`, the unknown-command error, and the no-dir
+/// usage — the three places that used to each paraphrase a subset.
+const USAGE: &str = "\
+usage: peregrine <subcommand> [args]
+       peregrine <model-dir> [--draft N]        serve mode (stdio protocol; COLI_MODEL also works)
+
+  demo                                          tiny synthetic model, load + generate, exit
+  build-info                                    build provenance as JSON
+  build <dir>                                   write a tiny demo model to <dir>
+  bench [B ...]                                 decode-throughput sweep (model from COLI_MODEL)
+  build-automaton <model-dir> [corpus-len]      expert-transition FSA → automaton.json
+  galactic <model-dir> [corpus-len]             one-shot offline preprocessing artifacts
+  calib-capture <model-dir> <out.json> [len] [--text FILE]
+                                                calibration sidecar for peregrine-requantize --calib
+  dump-routes <model-dir> <out.json> [len] [--text FILE] [--weights]
+                                                per-forward routing trace
+  flip-rate <src> <cand|--reference-json FILE> [--text FILE] [--tokens N] [--dump-flips FILE] [--candidate-env K=V]...
+                                                lossy-container / lossy-knob quality gate
+  align-cost <model-dir>                        price aligning expert regions to the drive unit
+  route-stats <routes.json> [n_experts]         route overlap vs the independence null
+  expert-map <name=routes.json> [...]           do domains route to different expert cores?
+  compile-plan <model-dir>                      bundle artifacts into plan.json
+  help                                          this text
+
+Full reference: docs/cli-peregrine.md";
+
+/// Resolve serve mode's model dir: `COLI_MODEL` wins (historical), else the
+/// positional argument — but only when it names an existing directory.
+/// `None` means neither source produced a usable dir (the caller prints
+/// usage). Pure so the precedence is testable without touching the fs or env.
+fn resolve_serve_dir(
+    env_dir: Option<&str>,
+    positional: Option<&str>,
+    positional_is_dir: bool,
+) -> Option<String> {
+    if let Some(d) = env_dir {
+        return Some(d.to_string());
+    }
+    match positional {
+        Some(d) if positional_is_dir => Some(d.to_string()),
+        _ => None,
+    }
 }
 
 /// The first positional argument, skipping `--flag` tokens and the value that
@@ -1046,7 +1236,7 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
         if it.next() == Some("GEN") {
             // Parse the count and ids strictly; a malformed request is reported
             // to stderr and answered with an empty frame (never silently coerced).
-            match parse_gen(&mut it) {
+            match parse_gen(&mut it, model.cfg.vocab) {
                 Ok((ngen, prompt)) if ngen > 0 && !prompt.is_empty() => {
                     let toks = if draft > 0 {
                         // Greedy acceptance, so this returns exactly what the
@@ -1078,7 +1268,11 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
                         eprintln!(
                             "[workingset] {:.2} GB per token; prefetch-protect {}",
                             per_token as f64 / (1u64 << 30) as f64,
-                            if protect { "on (budget cannot hold a pass)" } else { "off (budget holds a pass)" }
+                            if protect {
+                                "on (budget cannot hold a pass)"
+                            } else {
+                                "off (budget holds a pass)"
+                            }
                         );
                     }
                     if let Some((h, m, d)) = model.ecache_stats() {
@@ -1113,11 +1307,15 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
                                     format!("L{l}={n}+{pf}pf")
                                 })
                                 .collect();
-                            eprintln!("[ecache] busiest layers by disk+prefetch reads: {}", top.join(" "));
+                            eprintln!(
+                                "[ecache] busiest layers by disk+prefetch reads: {}",
+                                top.join(" ")
+                            );
                         }
                         // prefetch effectiveness: how many speculative reads paid off,
                         // plus fadvise hints and (opt-in) verify mismatches.
-                        let (used, wasted) = model.ecache_prefetch_effectiveness().unwrap_or((0, 0));
+                        let (used, wasted) =
+                            model.ecache_prefetch_effectiveness().unwrap_or((0, 0));
                         let acc = 100.0 * model.prefetch_accuracy().unwrap_or(0.0);
                         let fadv = model.ecache_fadvise_hints().unwrap_or(0);
                         let vm = model.ecache_verify_mismatch().unwrap_or(0);
@@ -1129,7 +1327,11 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
                         // first serving-path run classified 64 of 433 reads. Both
                         // rates are printed so neither can be read as the other.
                         let unclassified = pf.saturating_sub(used + wasted);
-                        let yield_pct = if pf > 0 { 100.0 * used as f64 / pf as f64 } else { 0.0 };
+                        let yield_pct = if pf > 0 {
+                            100.0 * used as f64 / pf as f64
+                        } else {
+                            0.0
+                        };
                         // `stale_dropped` is *not* part of `issued`: those items
                         // never reached a read — bandwidth returned to demand.
                         let sd = model.ecache_prefetch_stale_dropped().unwrap_or(0);
@@ -1143,7 +1345,11 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
                         // speculation is holding rather than how often it guessed
                         // right. This is what competes with demand data.
                         if let Some((sb, slots, budget)) = model.ecache_speculative_resident() {
-                            let share = if budget > 0 { 100.0 * sb as f64 / budget as f64 } else { 0.0 };
+                            let share = if budget > 0 {
+                                100.0 * sb as f64 / budget as f64
+                            } else {
+                                0.0
+                            };
                             eprintln!(
                                 "[prefetch] resident-unused: {slots} slots, {:.2} GB of {:.2} GB budget ({share:.1}%)",
                                 sb as f64 / 1e9,
@@ -1186,11 +1392,16 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
                     // cache already exploits it, so a predictor that fails to beat it
                     // has bought nothing whatever its recall looks like alone.
                     if let Some((arms, layers)) = model.predict_eval_report() {
-                        eprintln!("[predict-eval] scored {layers} layer transitions, width={}",
-                            arms.first().map(|a| a.precision_at.len()).unwrap_or(0));
+                        eprintln!(
+                            "[predict-eval] scored {layers} layer transitions, width={}",
+                            arms.first().map(|a| a.precision_at.len()).unwrap_or(0)
+                        );
                         for a in &arms {
-                            let by_rank: Vec<String> =
-                                a.precision_at.iter().map(|p| format!("{:.0}%", 100.0 * p)).collect();
+                            let by_rank: Vec<String> = a
+                                .precision_at
+                                .iter()
+                                .map(|p| format!("{:.0}%", 100.0 * p))
+                                .collect();
                             eprintln!(
                                 "[predict-eval] {:<16} recall={:.1}% precision={:.1}% silent={}/{} p@r=[{}]",
                                 a.name,
@@ -1267,8 +1478,19 @@ fn serve(model: &mut Model, draft: usize) -> Result<(), Error> {
 
 /// Parse a `GEN <ngen> <id...>` request body (the iterator is positioned after
 /// the `GEN` token). Returns a descriptive [`Error`] on any malformed field.
-fn parse_gen<'a>(it: &mut impl Iterator<Item = &'a str>) -> Result<(usize, Vec<i32>), Error> {
-    let cnt = it.next().ok_or_else(|| Error::Format("missing token count".into()))?;
+///
+/// Ids are range-checked against the model's vocabulary here, at the
+/// protocol boundary: the embed lookup clamps out-of-range ids to the table
+/// edge, which would silently generate from a different prompt than the
+/// client sent (a tokenizer/model mismatch, or a corrupt caller). Refusing
+/// reports the mismatch and answers with the usual empty frame.
+fn parse_gen<'a>(
+    it: &mut impl Iterator<Item = &'a str>,
+    vocab: i64,
+) -> Result<(usize, Vec<i32>), Error> {
+    let cnt = it
+        .next()
+        .ok_or_else(|| Error::Format("missing token count".into()))?;
     let ngen: usize = match cnt.parse() {
         Ok(n) => n,
         Err(e) => return Err(Error::Format(format!("token count '{cnt}': {e}"))),
@@ -1276,7 +1498,14 @@ fn parse_gen<'a>(it: &mut impl Iterator<Item = &'a str>) -> Result<(usize, Vec<i
     let mut prompt = Vec::new();
     for s in it {
         match s.parse::<i32>() {
-            Ok(v) => prompt.push(v),
+            Ok(v) => {
+                if v < 0 || i64::from(v) >= vocab {
+                    return Err(Error::Format(format!(
+                        "token id {v} outside the model vocabulary [0,{vocab})"
+                    )));
+                }
+                prompt.push(v);
+            }
             Err(e) => return Err(Error::Format(format!("token id '{s}': {e}"))),
         }
     }
@@ -1339,11 +1568,19 @@ fn report_gate_stats() {
 /// is the finding — not either number alone.
 fn report_union_stats() {
     if let Some((sel, distinct, calls)) = peregrine_model::union_stats_snapshot() {
-        let share = if distinct > 0 { sel as f64 / distinct as f64 } else { 0.0 };
+        let share = if distinct > 0 {
+            sel as f64 / distinct as f64
+        } else {
+            0.0
+        };
         eprintln!("[union] selections={sel} distinct={distinct} calls={calls} share={share:.3}x");
     }
     if let Some((all_low, distinct)) = peregrine_model::union_low_gate_snapshot() {
-        let f = if distinct > 0 { all_low as f64 / distinct as f64 } else { 0.0 };
+        let f = if distinct > 0 {
+            all_low as f64 / distinct as f64
+        } else {
+            0.0
+        };
         eprintln!(
             "[union] all-low-gate reads={all_low}/{distinct} ({:.1}%) — the ceiling on \
              per-token precision selection under batch union",
@@ -1357,11 +1594,16 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
     // / `COLI_DRAFT` here. Using the same `draft_depth` helper that serve uses
     // keeps the meaning of `--draft 4` identical across the two entry points.
     let draft = draft_depth(batch_args);
-    let dir = std::env::var("COLI_MODEL")
+    let dir = std::env::var("COLI_MODEL").ok().ok_or_else(|| {
+        Error::Format(
+            "bench needs COLI_MODEL=<dir>  (e.g. a tiny model from `peregrine build`)".into(),
+        )
+    })?;
+    let steps: usize = std::env::var("COLI_BENCH_STEPS")
         .ok()
-        .ok_or_else(|| Error::Format("bench needs COLI_MODEL=<dir>  (e.g. a tiny model from `peregrine build`)".into()))?;
-    let steps: usize =
-        std::env::var("COLI_BENCH_STEPS").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(3);
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(3);
     let batches: Vec<usize> = if batch_args.is_empty() {
         vec![1, 4, 16]
     } else {
@@ -1382,7 +1624,11 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
             }
             filtered.push(a.clone());
         }
-        filtered.into_iter().filter_map(|s| s.parse().ok()).filter(|&b| b > 0).collect()
+        filtered
+            .into_iter()
+            .filter_map(|s| s.parse().ok())
+            .filter(|&b| b > 0)
+            .collect()
     };
 
     let t0 = std::time::Instant::now();
@@ -1411,7 +1657,9 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
     for &b in &batches {
         let mut seqs: Vec<SeqKv> = (0..b).map(|_| SeqKv::new(&model.cfg)).collect();
         // distinct starting token per sequence so their routing diverges
-        let mut toks: Vec<i32> = (0..b).map(|i| (i as i32 * 7 + 1) % vocab.max(1) as i32).collect();
+        let mut toks: Vec<i32> = (0..b)
+            .map(|i| (i as i32 * 7 + 1) % vocab.max(1) as i32)
+            .collect();
         // per-sequence last accepted position — speculation rewinds KV to it each step
         let mut pos_of: Vec<usize> = (0..b).map(|_| 0).collect();
         // Hidden states of the last accepted row per sequence — seeded inside the
@@ -1419,7 +1667,10 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
         // token) and consumed by the next draft round. Left empty on the
         // non-speculative path; the bench harness reads it only when `spec`.
         let mut hlast: Vec<f32>;
-        let (d0, _) = model.ecache_stats().map(|(_, _, d)| (d, ())).unwrap_or((0, ()));
+        let (d0, _) = model
+            .ecache_stats()
+            .map(|(_, _, d)| (d, ()))
+            .unwrap_or((0, ()));
 
         let t = std::time::Instant::now();
         let mut verified_tokens = 0usize;
@@ -1448,7 +1699,8 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
                 let mut refs: Vec<&mut SeqKv> = seqs.iter_mut().collect();
                 let owner: Vec<usize> = (0..b).collect();
                 let pos0: Vec<usize> = vec![0; b];
-                let (_logits, hidden) = model.forward_rows_batched_hidden(&toks, &owner, &mut refs, &pos0, None)?;
+                let (_logits, hidden) =
+                    model.forward_rows_batched_hidden(&toks, &owner, &mut refs, &pos0, None)?;
                 // pick next tokens from this forward, and stash each row's
                 // pre-final-norm hidden for the next round's `mtp_draft`.
                 let next: Vec<i32> = (0..b)
@@ -1460,7 +1712,9 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
                 // Each sequence's first committed row is the starting token
                 // at position 0, so its hidden is row `s`. The next round
                 // decodes `next[s]` at position 1.
-                hlast = (0..b).flat_map(|s| hidden[s * d..s * d + d].iter().copied()).collect();
+                hlast = (0..b)
+                    .flat_map(|s| hidden[s * d..s * d + d].iter().copied())
+                    .collect();
                 toks = next;
                 pos_of.iter_mut().for_each(|p| *p = 1);
                 verified_tokens += b; // each sequence committed its starting token
@@ -1494,7 +1748,8 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
                     verified_tokens += v.tokens.len();
                     next_toks[s] = v.next;
                     pos_of[s] += v.tokens.len();
-                    next_hlast[s * d..(s + 1) * d].copy_from_slice(&hidden_after[s * d..(s + 1) * d]);
+                    next_hlast[s * d..(s + 1) * d]
+                        .copy_from_slice(&hidden_after[s * d..(s + 1) * d]);
                 }
                 toks = next_toks;
                 hlast = next_hlast;
@@ -1509,7 +1764,10 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
             vps / b as f64
         );
         if let Some((_, _, d)) = model.ecache_stats() {
-            eprintln!("    [ecache] disk_reads this batch: {}", d.saturating_sub(d0));
+            eprintln!(
+                "    [ecache] disk_reads this batch: {}",
+                d.saturating_sub(d0)
+            );
         }
     }
     // The batched figures §13 needs. Printed once at the end rather than per
@@ -1574,12 +1832,20 @@ fn run_demo() -> Result<(), Error> {
     let mut sampler = Sampler::new(0.0, 0.9, 1);
     let toks = model.generate(&prompt, 8, &mut sampler)?;
     println!("peregrine — demo");
-    println!("  model: {} layers, vocab {}, hidden {}", model.cfg.n_layers, model.cfg.vocab, model.cfg.hidden);
+    println!(
+        "  model: {} layers, vocab {}, hidden {}",
+        model.cfg.n_layers, model.cfg.vocab, model.cfg.hidden
+    );
     println!("  prompt {prompt:?} -> generated {toks:?}");
     // Both ends: a negative id is as out of range as an oversized one, and
     // `< vocab` alone accepts every negative value.
-    if !toks.iter().all(|&t| (0..model.cfg.vocab).contains(&(t as i64))) {
-        return Err(Error::Format("demo generated an out-of-range token id".into()));
+    if !toks
+        .iter()
+        .all(|&t| (0..model.cfg.vocab).contains(&(t as i64)))
+    {
+        return Err(Error::Format(
+            "demo generated an out-of-range token id".into(),
+        ));
     }
     std::fs::remove_dir_all(&dir)?;
     Ok(())
@@ -1590,20 +1856,73 @@ mod tests {
     use super::*;
 
     fn argv(rest: &[&str]) -> Vec<String> {
-        std::iter::once("peregrine".to_string()).chain(rest.iter().map(|s| s.to_string())).collect()
+        std::iter::once("peregrine".to_string())
+            .chain(rest.iter().map(|s| s.to_string()))
+            .collect()
     }
 
     #[test]
     fn positional_dir_skips_flags_and_their_values() {
-        assert_eq!(positional_dir(&argv(&["/models/glm"])).as_deref(), Some("/models/glm"));
+        assert_eq!(
+            positional_dir(&argv(&["/models/glm"])).as_deref(),
+            Some("/models/glm")
+        );
         // The case that motivated this: the flag's *value* must not be mistaken
         // for the directory either, so "4" is skipped along with "--draft".
-        assert_eq!(positional_dir(&argv(&["--draft", "4", "/models/glm"])).as_deref(), Some("/models/glm"));
-        assert_eq!(positional_dir(&argv(&["/models/glm", "--draft", "4"])).as_deref(), Some("/models/glm"));
+        assert_eq!(
+            positional_dir(&argv(&["--draft", "4", "/models/glm"])).as_deref(),
+            Some("/models/glm")
+        );
+        assert_eq!(
+            positional_dir(&argv(&["/models/glm", "--draft", "4"])).as_deref(),
+            Some("/models/glm")
+        );
         // Flags only, no directory → None, so the caller prints usage instead of
         // trying to load a path named "--draft".
         assert_eq!(positional_dir(&argv(&["--draft", "4"])), None);
         assert_eq!(positional_dir(&argv(&[])), None);
+    }
+
+    #[test]
+    fn serve_dir_resolution_prefers_env_and_rejects_non_dirs() {
+        // COLI_MODEL wins over any positional (historical), even a bogus one.
+        assert_eq!(
+            resolve_serve_dir(Some("/env/model"), Some("bogus"), false).as_deref(),
+            Some("/env/model")
+        );
+        // Positional counts only when it is an existing directory.
+        assert_eq!(
+            resolve_serve_dir(None, Some("/models/glm"), true).as_deref(),
+            Some("/models/glm")
+        );
+        assert_eq!(resolve_serve_dir(None, Some("dem0"), false), None);
+        assert_eq!(resolve_serve_dir(None, None, false), None);
+        assert_eq!(
+            resolve_serve_dir(Some("/env/model"), None, false).as_deref(),
+            Some("/env/model")
+        );
+    }
+
+    #[test]
+    fn usage_lists_every_subcommand() {
+        for name in [
+            "demo",
+            "build-info",
+            "build",
+            "bench",
+            "build-automaton",
+            "galactic",
+            "calib-capture",
+            "dump-routes",
+            "flip-rate",
+            "align-cost",
+            "route-stats",
+            "expert-map",
+            "compile-plan",
+            "help",
+        ] {
+            assert!(USAGE.contains(name), "USAGE is missing {name}");
+        }
     }
 
     #[test]

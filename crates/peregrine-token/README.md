@@ -2,9 +2,11 @@
 
 A **vendored, stable-toolchain subset** of
 [marcelroed/gigatoken](https://github.com/marcelroed/gigatoken) **v0.10.0** (MIT
-— see `LICENSE-MIT-gigatoken`): GB/s BPE tokenization, the **sole runtime
-tokenizer** of `peregrine-serve` (the HuggingFace `tokenizers` crate is a
-dev-dependency parity oracle only).
+— see `LICENSE-MIT-gigatoken`): GB/s BPE tokenization, the runtime tokenizer
+of `peregrine-serve` for ByteLevel BPE checkpoints. Other `tokenizer.json`
+formats are served by an HuggingFace `tokenizers` fallback lane in
+`peregrine-serve` (a runtime dependency there, and the parity oracle in
+tests).
 
 ## What is vendored (upstream-verbatim where possible)
 
@@ -23,8 +25,8 @@ dev-dependency parity oracle only).
 - **SentencePiece engine** — upstream's only `portable_simd` user, which is what
   makes the whole upstream crate nightly-only. Dropping it keeps this workspace
   on **stable Rust** (edition 2024 crate-locally for let-chains).
-  `byte_fallback` models get a descriptive error; serve treats that as a
-  hard boot error (no runtime fallback).
+  `byte_fallback` models get a descriptive error here; serve routes such
+  checkpoints to its HuggingFace `tokenizers` fallback lane instead.
 - **PyO3 / numpy bindings** — would link libpython into `peregrine-serve`
   (verified absent: `ldd` shows no libpython).
 - **batch / parquet / jsonl / hub layers** — peregrine feeds in-memory prompts.

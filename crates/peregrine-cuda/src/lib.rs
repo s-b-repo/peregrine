@@ -45,7 +45,11 @@ mod ffi {
         pub fn coli_cuda_shutdown();
         pub fn coli_cuda_device_count() -> c_int;
         pub fn coli_cuda_probe_device_count() -> c_int;
-        pub fn coli_cuda_mem_info(device: c_int, free_bytes: *mut usize, total_bytes: *mut usize) -> c_int;
+        pub fn coli_cuda_mem_info(
+            device: c_int,
+            free_bytes: *mut usize,
+            total_bytes: *mut usize,
+        ) -> c_int;
         pub fn coli_cuda_largest_free_block(device: c_int, out: *mut usize) -> c_int;
         pub fn coli_cuda_tensor_upload(
             tensor: *mut *mut ColiCudaTensor,
@@ -140,6 +144,28 @@ mod ffi {
             invalidations: *mut u64,
             uncacheable: *mut u64,
         );
+        // Device-resident pipe staging + GEMV — production callers are
+        // `PipeBuffer` and `GpuMatrix::matvec_device` below (un-gated with
+        // them, per the note on the cfg(test) block that follows).
+        pub fn coli_cuda_pipe_alloc(device: c_int, bytes: usize) -> *mut c_void;
+        pub fn coli_cuda_pipe_free(device: c_int, p: *mut c_void);
+        pub fn coli_cuda_pipe_upload_async(
+            device: c_int,
+            dst: *mut c_void,
+            src: *const c_void,
+            bytes: usize,
+        ) -> c_int;
+        pub fn coli_cuda_pipe_download_async(
+            device: c_int,
+            src: *const c_void,
+            dst: *mut c_void,
+            bytes: usize,
+        ) -> c_int;
+        pub fn coli_cuda_pipe_w4_gemv(
+            w: *mut ColiCudaTensor,
+            y_dev: *mut f32,
+            x_dev: *const f32,
+        ) -> c_int;
     }
 
     // Device-pointer pipe primitives — exercised by the graph-capture tests.
@@ -150,22 +176,43 @@ mod ffi {
     // that stream is `cudaStreamNonBlocking`, so an op on the default stream is
     // not synchronized against the rest of the chain.
     //
-    // **Still `#[cfg(test)]`, deliberately.** Un-gating so a plain
-    // `cargo check --features cuda` type-checks them against the header is
-    // worth doing — but only *with* the production caller. `mod ffi` is private,
-    // so a `pub fn` in it with no caller is dead code, and un-gating on its own
-    // trades one gate for nine `never used` warnings against a repo whose stated
-    // bar is zero. `#[allow(dead_code)]` is not the escape: the bad-patterns
-    // audit's `[C]` section treats lint suppression as a strict failure, which is
-    // the correct call. Un-gate when the device-resident forward issues them.
+    // **The remaining pipe decls stay `#[cfg(test)]`, deliberately.** The
+    // staging/GEMV decls above un-gated together with their production
+    // wrappers (`PipeBuffer`, `GpuMatrix::matvec_device`); these three still
+    // have only test callers (the graph-capture tests), so they stay gated
+    // rather than trading one gate for `never used` warnings against a repo
+    // whose stated bar is zero. `#[allow(dead_code)]` is not the escape: the
+    // bad-patterns audit's `[C]` section treats lint suppression as a strict
+    // failure, which is the correct call. Un-gate each with its production
+    // caller in the device-resident forward.
     #[cfg(test)]
     extern "C" {
-        pub fn coli_cuda_pipe_alloc(device: c_int, bytes: usize) -> *mut c_void;
-        pub fn coli_cuda_pipe_free(device: c_int, p: *mut c_void);
-        pub fn coli_cuda_pipe_upload(device: c_int, dst: *mut c_void, src: *const c_void, bytes: usize) -> c_int;
-        pub fn coli_cuda_pipe_download(device: c_int, src: *const c_void, dst: *mut c_void, bytes: usize) -> c_int;
-        pub fn coli_cuda_pipe_silu_mul(device: c_int, gate_dev: *mut f32, up_dev: *const f32, n: usize) -> c_int;
-        pub fn coli_cuda_pipe_add(device: c_int, x_dev: *mut f32, t_dev: *const f32, n: usize) -> c_int;
+        // The syncing staging pair: production code uses the async twins
+        // above; these remain for the clamp/graph tests that chain one call.
+        pub fn coli_cuda_pipe_upload(
+            device: c_int,
+            dst: *mut c_void,
+            src: *const c_void,
+            bytes: usize,
+        ) -> c_int;
+        pub fn coli_cuda_pipe_download(
+            device: c_int,
+            src: *const c_void,
+            dst: *mut c_void,
+            bytes: usize,
+        ) -> c_int;
+        pub fn coli_cuda_pipe_silu_mul(
+            device: c_int,
+            gate_dev: *mut f32,
+            up_dev: *const f32,
+            n: usize,
+        ) -> c_int;
+        pub fn coli_cuda_pipe_add(
+            device: c_int,
+            x_dev: *mut f32,
+            t_dev: *const f32,
+            n: usize,
+        ) -> c_int;
         pub fn coli_cuda_pipe_rmsnorm(
             device: c_int,
             y_dev: *mut f32,
@@ -294,7 +341,11 @@ pub fn set_swiglu_limit(limit: f32) -> bool {
     // SAFETY: plain setters over a process-global float; always safe to call.
     unsafe { ffi::coli_cuda_set_swiglu_limit(limit) };
     let live = unsafe { ffi::coli_cuda_swiglu_limit() };
-    let want = if limit > 0.0 && limit < 1e30 { limit } else { 0.0 };
+    let want = if limit > 0.0 && limit < 1e30 {
+        limit
+    } else {
+        0.0
+    };
     live.to_bits() == want.to_bits() && !vendor::BACKEND.is_empty()
 }
 #[cfg(not(feature = "cuda"))]
@@ -326,7 +377,9 @@ pub fn mem_info(device: i32) -> Result<(usize, usize), Error> {
     if ok == 1 {
         Ok((free, total))
     } else {
-        Err(Error::Format(format!("cuda mem_info(device={device}) failed")))
+        Err(Error::Format(format!(
+            "cuda mem_info(device={device}) failed"
+        )))
     }
 }
 #[cfg(not(feature = "cuda"))]
@@ -348,7 +401,9 @@ pub fn largest_free_block(device: i32) -> Result<usize, Error> {
     if ok == 1 {
         Ok(out)
     } else {
-        Err(Error::Format(format!("cuda largest_free_block(device={device}) failed")))
+        Err(Error::Format(format!(
+            "cuda largest_free_block(device={device}) failed"
+        )))
     }
 }
 #[cfg(not(feature = "cuda"))]
@@ -364,6 +419,9 @@ pub struct GpuExpert {
     gate: *mut ffi::ColiCudaTensor,
     up: *mut ffi::ColiCudaTensor,
     down: *mut ffi::ColiCudaTensor,
+    /// Owning device, remembered so `Drop` can drain the stream before
+    /// freeing (an async upload or kernel may still be in flight).
+    device: i32,
 }
 
 // SAFETY: the fields are opaque device-tensor handles, never dereferenced on the
@@ -388,8 +446,13 @@ impl GpuExpert {
         hidden: usize,
         inter: usize,
     ) -> Result<GpuExpert, Error> {
-        if gate.len() != inter * hidden || up.len() != inter * hidden || down.len() != hidden * inter {
-            return Err(Error::Format("gpu expert upload: weight length mismatch".into()));
+        if gate.len() != inter * hidden
+            || up.len() != inter * hidden
+            || down.len() != hidden * inter
+        {
+            return Err(Error::Format(
+                "gpu expert upload: weight length mismatch".into(),
+            ));
         }
         // Upload in order; on any failure free the ones already uploaded (no leak).
         let g = upload_tensor(device, gate, hidden, inter)?;
@@ -408,7 +471,12 @@ impl GpuExpert {
                 return Err(e);
             }
         };
-        Ok(GpuExpert { gate: g, up: u, down: d })
+        Ok(GpuExpert {
+            gate: g,
+            up: u,
+            down: d,
+            device,
+        })
     }
 
     /// Upload one expert's **per-row int4** (`fmt=2`) weights directly — no dequant,
@@ -426,9 +494,15 @@ impl GpuExpert {
         hidden: usize,
         inter: usize,
     ) -> Result<GpuExpert, Error> {
-        let ok = |b: &[u8], s: &[f32], o: usize, i: usize| b.len() == o * i.div_ceil(2) && s.len() == o;
-        if !ok(gate.0, gate.1, inter, hidden) || !ok(up.0, up.1, inter, hidden) || !ok(down.0, down.1, hidden, inter) {
-            return Err(Error::Format("gpu int4 expert upload: byte/scale length mismatch".into()));
+        let ok =
+            |b: &[u8], s: &[f32], o: usize, i: usize| b.len() == o * i.div_ceil(2) && s.len() == o;
+        if !ok(gate.0, gate.1, inter, hidden)
+            || !ok(up.0, up.1, inter, hidden)
+            || !ok(down.0, down.1, hidden, inter)
+        {
+            return Err(Error::Format(
+                "gpu int4 expert upload: byte/scale length mismatch".into(),
+            ));
         }
         let g = upload_tensor_i4(device, gate.0, gate.1, hidden, inter)?;
         let u = match upload_tensor_i4(device, up.0, up.1, hidden, inter) {
@@ -446,7 +520,12 @@ impl GpuExpert {
                 return Err(e);
             }
         };
-        Ok(GpuExpert { gate: g, up: u, down: d })
+        Ok(GpuExpert {
+            gate: g,
+            up: u,
+            down: d,
+            device,
+        })
     }
 
     /// Async twin of [`Self::upload_int4`] — the GPU end of the disk→GPU lane.
@@ -466,7 +545,19 @@ impl GpuExpert {
     /// [`pin_host`]). An async copy from pageable memory is legal but the driver
     /// must bounce it through its own staging buffer, which serializes the very
     /// thing this exists to overlap.
-    pub fn upload_int4_async(
+    ///
+    /// # Safety
+    ///
+    /// The queued H2D copies read `gate`/`up`/`down` *after* this call returns,
+    /// so the caller must uphold obligations 1–2 above. (Dropping the
+    /// returned [`GpuExpert`] before the sync is safe — its `Drop` drains
+    /// the stream first — but frees the weights being copied *to*, which is
+    /// a logic error, not UB.) Violating 1–2 is a DMA use-after-free /
+    /// read-of-uninitialized-device-memory — hence `unsafe`, not a doc
+    /// promise a safe caller could break by accident. Prefer
+    /// [`Self::upload_int4_async_staged`], which discharges both obligations
+    /// by ownership.
+    pub unsafe fn upload_int4_async(
         device: i32,
         gate: (&[u8], &[f32]),
         up: (&[u8], &[f32]),
@@ -474,9 +565,15 @@ impl GpuExpert {
         hidden: usize,
         inter: usize,
     ) -> Result<GpuExpert, Error> {
-        let ok = |b: &[u8], s: &[f32], o: usize, i: usize| b.len() == o * i.div_ceil(2) && s.len() == o;
-        if !ok(gate.0, gate.1, inter, hidden) || !ok(up.0, up.1, inter, hidden) || !ok(down.0, down.1, hidden, inter) {
-            return Err(Error::Format("gpu int4 async expert upload: byte/scale length mismatch".into()));
+        let ok =
+            |b: &[u8], s: &[f32], o: usize, i: usize| b.len() == o * i.div_ceil(2) && s.len() == o;
+        if !ok(gate.0, gate.1, inter, hidden)
+            || !ok(up.0, up.1, inter, hidden)
+            || !ok(down.0, down.1, hidden, inter)
+        {
+            return Err(Error::Format(
+                "gpu int4 async expert upload: byte/scale length mismatch".into(),
+            ));
         }
         let g = upload_tensor_i4_async(device, gate.0, gate.1, hidden, inter)?;
         let u = match upload_tensor_i4_async(device, up.0, up.1, hidden, inter) {
@@ -512,22 +609,143 @@ impl GpuExpert {
                 return Err(e);
             }
         };
-        Ok(GpuExpert { gate: g, up: u, down: d })
+        Ok(GpuExpert {
+            gate: g,
+            up: u,
+            down: d,
+            device,
+        })
     }
 }
 
 #[cfg(feature = "cuda")]
 impl Drop for GpuExpert {
     fn drop(&mut self) {
+        // Drain before freeing: an async upload (or a just-launched kernel)
+        // may still be reading/writing these tensors. The stream sync is
+        // near-free when the stream is already idle (the common case: the
+        // caller drained, as the tier build does per batch), and a failure
+        // is advisory — the frees below still happen.
+        if let Err(e) = stream_sync(self.device) {
+            peregrine_core::note_advisory_err("gpu expert drain on drop", &e);
+        }
         free_tensor(self.gate);
         free_tensor(self.up);
         free_tensor(self.down);
     }
 }
 
+/// Ownership of the host buffers an async upload's DMA is still reading.
+///
+/// Produced by [`GpuExpert::upload_int4_async_staged`]: the staging value
+/// moves in here, and the guard guarantees the stream is drained before it
+/// is freed — `Drop` syncs as a backstop (the batch-drain fast path calls
+/// [`Self::mark_drained`] after one shared sync instead of paying a sync
+/// per buffer on the way out). This is what makes the staged upload a safe
+/// API: the `unsafe` contract of [`GpuExpert::upload_int4_async`] (keep the
+/// buffers alive and unmodified until the stream drains, and sync before
+/// the expert is dropped) is discharged by construction, so a caller in a
+/// `#![forbid(unsafe_code)]` crate can use the async lane without an
+/// `unsafe` block it is not allowed to write.
+#[cfg(feature = "cuda")]
+pub struct StagedUpload<S> {
+    device: i32,
+    drained: bool,
+    staging: Option<S>,
+}
+
+#[cfg(feature = "cuda")]
+impl<S> StagedUpload<S> {
+    /// Record that the caller has already drained this upload's stream
+    /// (typically one batch-wide sync in the caller's drain loop), so
+    /// `Drop` does not sync again per buffer.
+    pub fn mark_drained(&mut self) {
+        self.drained = true;
+    }
+
+    /// The owned staging value, if it has not been taken.
+    pub fn staging(&self) -> Option<&S> {
+        self.staging.as_ref()
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl<S> Drop for StagedUpload<S> {
+    fn drop(&mut self) {
+        if !self.drained {
+            if let Err(e) = stream_sync(self.device) {
+                peregrine_core::note_advisory_err("staged upload drain on drop", &e);
+            }
+        }
+        // `staging` drops after this body (field drop order), i.e. after the
+        // drain above — the DMA can no longer be reading it.
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl GpuExpert {
+    /// Safe staged twin of [`Self::upload_int4_async`]: uploads from buffers
+    /// owned by `staging` and returns the expert together with a
+    /// [`StagedUpload`] guard owning `staging`. `parts` extracts the
+    /// `(packed, scales)` triple from a reference to the staging value —
+    /// taking the buffers and the references in one call is what keeps the
+    /// borrow sound: the references are created from the owned staging
+    /// *inside* this function, consumed by the upload, and the staging
+    /// itself only becomes inaccessible once the guard's drain has run.
+    ///
+    /// On upload error the staging is dropped through the guard (sync
+    /// first), so a failed call cannot leak a buffer under a live copy.
+    pub fn upload_int4_async_staged<S, F>(
+        device: i32,
+        staging: S,
+        parts: F,
+        hidden: usize,
+        inter: usize,
+    ) -> Result<(GpuExpert, StagedUpload<S>), Error>
+    where
+        F: for<'a> FnOnce(
+            &'a S,
+        ) -> (
+            (&'a [u8], &'a [f32]),
+            (&'a [u8], &'a [f32]),
+            (&'a [u8], &'a [f32]),
+        ),
+    {
+        let guard = StagedUpload {
+            device,
+            drained: false,
+            staging: Some(staging),
+        };
+        let Some(staging_ref) = guard.staging.as_ref() else {
+            return Err(Error::Format("staged upload: staging already taken".into()));
+        };
+        let (gate, up, down) = parts(staging_ref);
+        // SAFETY: the guard owns the buffers `gate`/`up`/`down` borrow. The
+        // upload's obligations — sync before any kernel reads the weights,
+        // buffers alive/untouched until then — are discharged by the guard:
+        // it cannot be dropped (freeing the buffers) without draining
+        // first, and `mark_drained` is only reachable after the caller
+        // drained the stream itself. A failed upload drops the guard here,
+        // which drains before the buffers are freed.
+        let res = unsafe { Self::upload_int4_async(device, gate, up, down, hidden, inter) };
+        match res {
+            Ok(ex) => Ok((ex, guard)),
+            Err(e) => {
+                drop(guard);
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Upload one f32 weight tensor `[o, i]` as `fmt=0` (no scales).
 #[cfg(feature = "cuda")]
-fn upload_tensor(device: i32, w: &[f32], i: usize, o: usize) -> Result<*mut ffi::ColiCudaTensor, Error> {
+fn upload_tensor(
+    device: i32,
+    w: &[f32],
+    i: usize,
+    o: usize,
+) -> Result<*mut ffi::ColiCudaTensor, Error> {
     let mut t: *mut ffi::ColiCudaTensor = std::ptr::null_mut();
     // SAFETY: `t` is a valid out-slot; `w` points to `o*i` valid f32; `fmt=0`
     // permits a null `scales`. The call copies host→device and returns 1 on success.
@@ -546,7 +764,9 @@ fn upload_tensor(device: i32, w: &[f32], i: usize, o: usize) -> Result<*mut ffi:
         Ok(t)
     } else {
         free_tensor(t);
-        Err(Error::Format(format!("cuda tensor_upload failed (i={i}, o={o})")))
+        Err(Error::Format(format!(
+            "cuda tensor_upload failed (i={i}, o={o})"
+        )))
     }
 }
 
@@ -572,7 +792,13 @@ fn upload_tensor(device: i32, w: &[f32], i: usize, o: usize) -> Result<*mut ffi:
 /// accuracy-versus-truth assertion. **A new device kernel must follow the
 /// device rule, and must ship with a test that compares against f32 truth.**
 #[cfg(feature = "cuda")]
-fn upload_tensor_i4(device: i32, w: &[u8], scales: &[f32], i: usize, o: usize) -> Result<*mut ffi::ColiCudaTensor, Error> {
+fn upload_tensor_i4(
+    device: i32,
+    w: &[u8],
+    scales: &[f32],
+    i: usize,
+    o: usize,
+) -> Result<*mut ffi::ColiCudaTensor, Error> {
     let mut t: *mut ffi::ColiCudaTensor = std::ptr::null_mut();
     // SAFETY: `w` holds o*ceil(i/2) packed bytes and `scales` holds `o` f32; fmt=2
     // (int4) requires non-null scales. The call copies host→device, returns 1 on ok.
@@ -591,7 +817,9 @@ fn upload_tensor_i4(device: i32, w: &[u8], scales: &[f32], i: usize, o: usize) -
         Ok(t)
     } else {
         free_tensor(t);
-        Err(Error::Format(format!("cuda int4 tensor_upload failed (i={i}, o={o})")))
+        Err(Error::Format(format!(
+            "cuda int4 tensor_upload failed (i={i}, o={o})"
+        )))
     }
 }
 
@@ -709,8 +937,7 @@ pub unsafe fn unpin_host(ptr: *mut u8, len: usize) -> bool {
 /// Register the CUDA callbacks with the aligned buffer allocator.
 #[cfg(feature = "cuda")]
 pub fn install_host_pinning() -> bool {
-    // SAFETY: both callbacks check or forward the sizes of live allocations.
-    unsafe { peregrine_io::set_pin_hook(pin_host, unpin_host) };
+    peregrine_io::set_pin_hook(pin_host, unpin_host);
     peregrine_io::pin_hook_installed()
 }
 
@@ -770,7 +997,9 @@ pub fn stream_sync(device: i32) -> Result<(), Error> {
     if unsafe { ffi::coli_cuda_stream_sync(device as c_int) } == 1 {
         Ok(())
     } else {
-        Err(Error::Format(format!("cuda stream_sync failed on device {device}")))
+        Err(Error::Format(format!(
+            "cuda stream_sync failed on device {device}"
+        )))
     }
 }
 
@@ -811,7 +1040,9 @@ fn upload_tensor_i4_async(
         Ok(t)
     } else {
         free_tensor(t);
-        Err(Error::Format(format!("cuda int4 tensor_upload_async failed (i={i}, o={o})")))
+        Err(Error::Format(format!(
+            "cuda int4 tensor_upload_async failed (i={i}, o={o})"
+        )))
     }
 }
 
@@ -825,7 +1056,12 @@ fn free_tensor(t: *mut ffi::ColiCudaTensor) {
 /// `rows[k]` consecutive token-rows of `x` (`x` is `[Σrows, hidden]` f32); the
 /// full expert SwiGLU runs on the GPU. Returns `y` `[Σrows, hidden]` f32.
 #[cfg(feature = "cuda")]
-pub fn expert_group(experts: &[&GpuExpert], rows: &[i32], x: &[f32], hidden: usize) -> Result<Vec<f32>, Error> {
+pub fn expert_group(
+    experts: &[&GpuExpert],
+    rows: &[i32],
+    x: &[f32],
+    hidden: usize,
+) -> Result<Vec<f32>, Error> {
     // Through the untiled C entry, not `expert_group_tiled(.., None)`. The two
     // are the same code path on the C side, and routing everything through the
     // tiled one would be tidier — but it would also leave the default,
@@ -859,6 +1095,8 @@ pub struct GpuMatrix {
     t: *mut ffi::ColiCudaTensor,
     o: usize,
     i: usize,
+    /// Owning device, remembered so `Drop` can drain before freeing.
+    device: i32,
 }
 
 // SAFETY: as for `GpuExpert` — an opaque device handle, never dereferenced on the
@@ -873,7 +1111,13 @@ impl GpuMatrix {
     /// Upload a per-row int4 weight `[o, i]`: `o*ceil(i/2)` packed bytes plus `o`
     /// row scales — the same encoding [`GpuExpert::upload_int4`] takes, and the
     /// same host/device nibble asymmetry applies (see `upload_tensor_i4`).
-    pub fn upload_int4(device: i32, packed: &[u8], scales: &[f32], o: usize, i: usize) -> Result<GpuMatrix, Error> {
+    pub fn upload_int4(
+        device: i32,
+        packed: &[u8],
+        scales: &[f32],
+        o: usize,
+        i: usize,
+    ) -> Result<GpuMatrix, Error> {
         if packed.len() != o * i.div_ceil(2) || scales.len() != o {
             return Err(Error::Format(format!(
                 "gpu matrix upload: {} bytes / {} scales for [{o},{i}]",
@@ -881,7 +1125,12 @@ impl GpuMatrix {
                 scales.len()
             )));
         }
-        Ok(GpuMatrix { t: upload_tensor_i4(device, packed, scales, i, o)?, o, i })
+        Ok(GpuMatrix {
+            t: upload_tensor_i4(device, packed, scales, i, o)?,
+            o,
+            i,
+            device,
+        })
     }
 
     /// Device bytes this matrix holds — what a VRAM budget is spent in.
@@ -893,7 +1142,11 @@ impl GpuMatrix {
     /// [`dense_mlp_w4a16`] for why decode does not want WMMA here).
     pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>, Error> {
         if x.len() != self.i {
-            return Err(Error::Format(format!("w4 matvec: x is {} floats, expected {}", x.len(), self.i)));
+            return Err(Error::Format(format!(
+                "w4 matvec: x is {} floats, expected {}",
+                x.len(),
+                self.i
+            )));
         }
         let mut y = vec![0f32; self.o];
         // SAFETY: `self.t` is a live device tensor owned by this `GpuMatrix`
@@ -901,7 +1154,9 @@ impl GpuMatrix {
         // the C entry reads and writes, checked above.
         let ok = unsafe { ffi::coli_cuda_w4_matvec(self.t, y.as_mut_ptr(), x.as_ptr()) };
         if ok == 0 {
-            return Err(Error::Format("w4 matvec: device call failed (format/shape/launch)".into()));
+            return Err(Error::Format(
+                "w4 matvec: device call failed (format/shape/launch)".into(),
+            ));
         }
         Ok(y)
     }
@@ -910,7 +1165,186 @@ impl GpuMatrix {
 #[cfg(feature = "cuda")]
 impl Drop for GpuMatrix {
     fn drop(&mut self) {
+        // Drain before freeing (see `GpuExpert::drop`).
+        if let Err(e) = stream_sync(self.device) {
+            peregrine_core::note_advisory_err("gpu matrix drain on drop", &e);
+        }
         free_tensor(self.t);
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl GpuMatrix {
+    /// Device-resident twin of [`Self::matvec`]: `y_dev[O] = W · x_dev[I]` with
+    /// both activations already on the device. No host transfers and **no
+    /// synchronization** — the op is queued on the device stream in order
+    /// with the surrounding `pipe_*` chain and is legal inside a graph
+    /// capture, which is the entire point: [`Self::matvec`] syncs per call
+    /// because its caller reads host memory immediately, and that made
+    /// chaining projections pointless.
+    ///
+    /// # Safety-caller obligations
+    ///
+    /// `x_dev`/`y_dev` must be device allocations holding at least `i`/`o`
+    /// floats respectively (e.g. from [`PipeBuffer::ptr`]) on this matrix's
+    /// device, and must outlive the queued op — drain the stream
+    /// ([`PipeBuffer::sync`]) before freeing or overwriting them.
+    pub fn matvec_device(&self, x_dev: *mut f32, y_dev: *mut f32) -> Result<(), Error> {
+        // SAFETY: the caller obligations above (device pointers sized i/o on
+        // this device, kept alive until the stream drains).
+        let ok = unsafe { ffi::coli_cuda_pipe_w4_gemv(self.t, y_dev, x_dev) };
+        if ok == 0 {
+            return Err(Error::Format(
+                "pipe w4 gemv: device call failed (format/shape/launch)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// An owned device-resident f32 buffer for the pipe chain: the staging half
+/// of a device-resident decode step. Uploads/downloads are **async**
+/// (stream-ordered, no sync), so a chain of `pipe_*` ops and the transfers
+/// feeding it overlap instead of serializing per op, and the whole sequence
+/// is capturable into a [`Graph`]. [`Self::sync`] is the drain point the
+/// caller owns before reading downloaded host memory or freeing buffers.
+///
+/// RAII: `Drop` drains the device stream before freeing, so an async op
+/// still in flight can never read freed memory — the failure mode the
+/// syncing one-shot entries exist to avoid by accident.
+#[cfg(feature = "cuda")]
+pub struct PipeBuffer {
+    device: i32,
+    ptr: *mut f32,
+    floats: usize,
+}
+
+// SAFETY: the handle is an opaque device allocation, never dereferenced on
+// the host; ops on it serialize on the owning device's stream. (Same
+// rationale as `GpuExpert`/`GpuMatrix`.)
+#[cfg(feature = "cuda")]
+unsafe impl Send for PipeBuffer {}
+
+#[cfg(feature = "cuda")]
+impl PipeBuffer {
+    /// Allocate `floats` device floats on `device`.
+    pub fn alloc(device: i32, floats: usize) -> Result<PipeBuffer, Error> {
+        if floats == 0 {
+            return Err(Error::Format("pipe buffer: zero-length allocation".into()));
+        }
+        // SAFETY: plain allocation request; null is reported, never used.
+        let ptr = unsafe { ffi::coli_cuda_pipe_alloc(device as c_int, floats * size_of::<f32>()) }
+            as *mut f32;
+        if ptr.is_null() {
+            return Err(Error::Format(format!(
+                "pipe buffer: device allocation of {floats} floats failed"
+            )));
+        }
+        Ok(PipeBuffer {
+            device,
+            ptr,
+            floats,
+        })
+    }
+
+    /// Number of f32 slots in this buffer.
+    pub fn len(&self) -> usize {
+        self.floats
+    }
+
+    /// Whether this buffer holds no slots (cannot happen via [`Self::alloc`],
+    /// which rejects zero; kept for the length-positive API shape).
+    pub fn is_empty(&self) -> bool {
+        self.floats == 0
+    }
+
+    /// The device pointer for `pipe_*` ops. Valid while this buffer is alive
+    /// and until it is dropped; the queued ops must be drained (see
+    /// [`Self::sync`]) before the buffer is freed or reused for other shapes.
+    pub fn ptr(&self) -> *mut f32 {
+        self.ptr
+    }
+
+    /// Queue an async H2D copy of `src` (exactly [`Self::len`] floats) into
+    /// this buffer. Returns without waiting: `src` must stay alive and
+    /// unmodified until the stream drains ([`Self::sync`]).
+    pub fn upload(&self, src: &[f32]) -> Result<(), Error> {
+        if src.len() != self.floats {
+            return Err(Error::Format(format!(
+                "pipe upload: {} floats for a {}-float buffer",
+                src.len(),
+                self.floats
+            )));
+        }
+        // SAFETY: `dst` is this buffer's own allocation of exactly
+        // `src.len() * 4` bytes (length-checked above); `src` is a live host
+        // slice for the call. The copy is stream-ordered; keeping `src`
+        // alive until drain is the caller's obligation (see above).
+        let ok = unsafe {
+            ffi::coli_cuda_pipe_upload_async(
+                self.device as c_int,
+                self.ptr as *mut c_void,
+                src.as_ptr() as *const c_void,
+                src.len() * size_of::<f32>(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Format(
+                "pipe upload async: device call failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Queue an async D2H copy of this buffer into `dst` (exactly
+    /// [`Self::len`] floats). Returns without waiting: `dst` must not be
+    /// read until the stream drains ([`Self::sync`]).
+    pub fn download(&self, dst: &mut [f32]) -> Result<(), Error> {
+        if dst.len() != self.floats {
+            return Err(Error::Format(format!(
+                "pipe download: {} floats for a {}-float buffer",
+                dst.len(),
+                self.floats
+            )));
+        }
+        // SAFETY: `src` is this buffer's own allocation; `dst` is a live host
+        // slice of exactly the buffer's byte length (checked above).
+        let ok = unsafe {
+            ffi::coli_cuda_pipe_download_async(
+                self.device as c_int,
+                self.ptr as *const c_void,
+                dst.as_mut_ptr() as *mut c_void,
+                dst.len() * size_of::<f32>(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Format(
+                "pipe download async: device call failed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Drain this buffer's device stream: every queued op (uploads, pipe
+    /// kernels, downloads) is complete afterwards, on host and device.
+    pub fn sync(&self) -> Result<(), Error> {
+        stream_sync(self.device)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for PipeBuffer {
+    fn drop(&mut self) {
+        // Drain before freeing: an in-flight async op reading this buffer is
+        // a use-after-free the syncing one-shot entries prevent by stopping
+        // the world; here the stop is deferred to exactly this point. A
+        // failed drain is advisory — the free still happens, and the error
+        // that matters (if any) was already reported by the failing op.
+        if let Err(e) = stream_sync(self.device) {
+            peregrine_core::note_advisory_err("pipe buffer drain on drop", &e);
+        }
+        // SAFETY: `ptr` came from `coli_cuda_pipe_alloc`; free is null-safe.
+        unsafe { ffi::coli_cuda_pipe_free(self.device as c_int, self.ptr as *mut c_void) };
     }
 }
 
@@ -923,22 +1357,37 @@ impl Drop for GpuMatrix {
 /// there the fragments are full and WMMA is the right kernel.
 #[cfg(feature = "cuda")]
 fn gemv_enabled() -> bool {
-    !matches!(std::env::var("COLI_CUDA_GEMV").as_deref(), Ok("0") | Ok("false"))
+    !matches!(
+        std::env::var("COLI_CUDA_GEMV").as_deref(),
+        Ok("0") | Ok("false")
+    )
 }
 
 #[cfg(feature = "cuda")]
-pub fn dense_mlp_w4a16(e: &GpuExpert, x: &[f32], s_n: usize, hidden: usize) -> Result<Vec<f32>, Error> {
+pub fn dense_mlp_w4a16(
+    e: &GpuExpert,
+    x: &[f32],
+    s_n: usize,
+    hidden: usize,
+) -> Result<Vec<f32>, Error> {
     if s_n == 1 && gemv_enabled() {
         let mut y = vec![0f32; hidden];
         if x.len() != hidden {
-            return Err(Error::Format(format!("dense_mlp_gemv: x is {} floats, expected {hidden}", x.len())));
+            return Err(Error::Format(format!(
+                "dense_mlp_gemv: x is {} floats, expected {hidden}",
+                x.len()
+            )));
         }
         // SAFETY: same contract as the w4a16 call below — `e`'s handles are live
         // device tensors owned by `e`, and `x`/`y` are host buffers sized exactly
         // as the C entry reads and writes them (one row of `hidden`), checked here.
-        let ok = unsafe { ffi::coli_cuda_dense_mlp_gemv(e.gate, e.up, e.down, y.as_mut_ptr(), x.as_ptr()) };
+        let ok = unsafe {
+            ffi::coli_cuda_dense_mlp_gemv(e.gate, e.up, e.down, y.as_mut_ptr(), x.as_ptr())
+        };
         if ok == 0 {
-            return Err(Error::Format("dense_mlp_gemv: device MLP failed (format/shape/launch)".into()));
+            return Err(Error::Format(
+                "dense_mlp_gemv: device MLP failed (format/shape/launch)".into(),
+            ));
         }
         return Ok(y);
     }
@@ -964,7 +1413,9 @@ pub fn dense_mlp_w4a16(e: &GpuExpert, x: &[f32], s_n: usize, hidden: usize) -> R
         )
     };
     if ok == 0 {
-        return Err(Error::Format("dense_mlp_w4a16: device MLP failed (format/shape/launch)".into()));
+        return Err(Error::Format(
+            "dense_mlp_w4a16: device MLP failed (format/shape/launch)".into(),
+        ));
     }
     Ok(y)
 }
@@ -1028,14 +1479,18 @@ fn expert_group_dispatch(
     arm_out: Option<&mut c_int>,
 ) -> Result<Vec<f32>, Error> {
     if experts.len() != rows.len() {
-        return Err(Error::Format("expert_group: experts/rows length mismatch".into()));
+        return Err(Error::Format(
+            "expert_group: experts/rows length mismatch".into(),
+        ));
     }
     if rows.iter().any(|&r| r < 0) {
         return Err(Error::Format("expert_group: negative row count".into()));
     }
     let total: usize = rows.iter().map(|&r| r as usize).sum();
     if x.len() != total * hidden {
-        return Err(Error::Format("expert_group: x length != sum(rows)*hidden".into()));
+        return Err(Error::Format(
+            "expert_group: x length != sum(rows)*hidden".into(),
+        ));
     }
     let gates: Vec<*mut ffi::ColiCudaTensor> = experts.iter().map(|e| e.gate).collect();
     let ups: Vec<*mut ffi::ColiCudaTensor> = experts.iter().map(|e| e.up).collect();
@@ -1169,28 +1624,42 @@ pub fn expert_group_reduce(
     s_n: usize,
 ) -> Result<Vec<f32>, Error> {
     if experts.len() != rows.len() {
-        return Err(Error::Format("expert_group_reduce: experts/rows length mismatch".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: experts/rows length mismatch".into(),
+        ));
     }
     if rows.iter().any(|&r| r < 0) {
-        return Err(Error::Format("expert_group_reduce: negative row count".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: negative row count".into(),
+        ));
     }
     let total: usize = rows.iter().map(|&r| r as usize).sum();
     if x.len() != total * hidden {
-        return Err(Error::Format("expert_group_reduce: x length != sum(rows)*hidden".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: x length != sum(rows)*hidden".into(),
+        ));
     }
     // Every one of these would index out of bounds inside the kernel, where the
     // failure is a wrong number or a fault rather than an error return.
     if rw.len() != total || layout.row_idx.len() != total {
-        return Err(Error::Format("expert_group_reduce: weights/row_idx length != sum(rows)".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: weights/row_idx length != sum(rows)".into(),
+        ));
     }
     if s_n == 0 || layout.row_ptr.len() != s_n + 1 {
-        return Err(Error::Format("expert_group_reduce: row_ptr length != s_n + 1".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: row_ptr length != s_n + 1".into(),
+        ));
     }
     if layout.row_ptr.last() != Some(&(total as i32)) || layout.row_ptr.first() != Some(&0) {
-        return Err(Error::Format("expert_group_reduce: row_ptr does not span [0, sum(rows)]".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: row_ptr does not span [0, sum(rows)]".into(),
+        ));
     }
     if layout.row_idx.iter().any(|&k| k < 0 || k as usize >= total) {
-        return Err(Error::Format("expert_group_reduce: row_idx out of range".into()));
+        return Err(Error::Format(
+            "expert_group_reduce: row_idx out of range".into(),
+        ));
     }
     let gates: Vec<*mut ffi::ColiCudaTensor> = experts.iter().map(|e| e.gate).collect();
     let ups: Vec<*mut ffi::ColiCudaTensor> = experts.iter().map(|e| e.up).collect();
@@ -1231,9 +1700,23 @@ pub fn group_stats() -> GroupStats {
     // SAFETY: all six out-pointers are valid and distinct; the C call only writes
     // scalar counters through them and returns nothing.
     unsafe {
-        ffi::coli_cuda_group_stats(&mut calls, &mut experts, &mut rows, &mut h2d, &mut kernel, &mut d2h);
+        ffi::coli_cuda_group_stats(
+            &mut calls,
+            &mut experts,
+            &mut rows,
+            &mut h2d,
+            &mut kernel,
+            &mut d2h,
+        );
     }
-    GroupStats { calls, experts, rows, h2d_ms: h2d, kernel_ms: kernel, d2h_ms: d2h }
+    GroupStats {
+        calls,
+        experts,
+        rows,
+        h2d_ms: h2d,
+        kernel_ms: kernel,
+        d2h_ms: d2h,
+    }
 }
 #[cfg(not(feature = "cuda"))]
 pub fn group_stats() -> GroupStats {
@@ -1269,9 +1752,19 @@ pub fn graph_cache_stats() -> GraphCacheStats {
     let (mut captures, mut replays, mut invalidations, mut uncacheable) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: four valid, distinct out-pointers; the C call only writes scalars.
     unsafe {
-        ffi::coli_cuda_graph_cache_stats(&mut captures, &mut replays, &mut invalidations, &mut uncacheable);
+        ffi::coli_cuda_graph_cache_stats(
+            &mut captures,
+            &mut replays,
+            &mut invalidations,
+            &mut uncacheable,
+        );
     }
-    GraphCacheStats { captures, replays, invalidations, uncacheable }
+    GraphCacheStats {
+        captures,
+        replays,
+        invalidations,
+        uncacheable,
+    }
 }
 #[cfg(not(feature = "cuda"))]
 pub fn graph_cache_stats() -> GraphCacheStats {
@@ -1331,7 +1824,11 @@ pub fn capture(device: i32, body: impl FnOnce() -> Result<(), Error>) -> Result<
     // Take ownership of whatever the capture produced BEFORE propagating a body
     // error: `graph_end` can succeed even when the body failed, and returning
     // early with a bare pointer would leak the instantiated graph.
-    let graph = if ended == 1 && !ptr.is_null() { Some(Graph { ptr }) } else { None };
+    let graph = if ended == 1 && !ptr.is_null() {
+        Some(Graph { ptr })
+    } else {
+        None
+    };
     body_res?; // surface a body error only after the capture is properly ended
     match graph {
         Some(g) => Ok(g),
@@ -1342,14 +1839,25 @@ pub fn capture(device: i32, body: impl FnOnce() -> Result<(), Error>) -> Result<
 /// Reference f32 SwiGLU on the CPU, matching what the GPU `expert_group`
 /// computes for one expert: `down( silu(x·gateᵀ) ⊙ (x·upᵀ) )`.
 #[cfg(all(test, feature = "cuda"))]
-fn cpu_swiglu(x: &[f32], gate: &[f32], up: &[f32], down: &[f32], n: usize, hidden: usize, inter: usize) -> Vec<f32> {
+fn cpu_swiglu(
+    x: &[f32],
+    gate: &[f32],
+    up: &[f32],
+    down: &[f32],
+    n: usize,
+    hidden: usize,
+    inter: usize,
+) -> Vec<f32> {
     let silu = |v: f32| v / (1.0 + (-v).exp());
     let mut y = vec![0f32; n * hidden];
     for t in 0..n {
         let xt = &x[t * hidden..t * hidden + hidden];
         let mut h = vec![0f32; inter];
         for o in 0..inter {
-            let (gw, uw) = (&gate[o * hidden..o * hidden + hidden], &up[o * hidden..o * hidden + hidden]);
+            let (gw, uw) = (
+                &gate[o * hidden..o * hidden + hidden],
+                &up[o * hidden..o * hidden + hidden],
+            );
             let g: f32 = xt.iter().zip(gw).map(|(&a, &b)| a * b).sum();
             let u: f32 = xt.iter().zip(uw).map(|(&a, &b)| a * b).sum();
             h[o] = silu(g) * u;
@@ -1369,7 +1877,10 @@ mod gpu_tests {
     struct Lcg(u64);
     impl Lcg {
         fn f(&mut self) -> f32 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0
         }
     }
@@ -1427,8 +1938,11 @@ mod gpu_tests {
             }
             w
         };
-        let (gw, uw, dw) =
-            (deq(&gq, &gs, inter, hidden), deq(&uq, &us, inter, hidden), deq(&dq, &ds, hidden, inter));
+        let (gw, uw, dw) = (
+            deq(&gq, &gs, inter, hidden),
+            deq(&uq, &us, inter, hidden),
+            deq(&dq, &ds, hidden, inter),
+        );
         let mut want = vec![0f32; s_n * hidden];
         for srow in 0..s_n {
             let xr = &x[srow * hidden..(srow + 1) * hidden];
@@ -1443,7 +1957,10 @@ mod gpu_tests {
             }
         }
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let worst = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         println!("dense-mlp gpu-vs-cpu: worst abs {worst:.3e} on scale {scale:.3e}");
         assert!(
             worst / scale < 5e-3,
@@ -1474,8 +1991,11 @@ mod gpu_tests {
         let up: Vec<f32> = vec![12.0, -10.0, 9.75, 40.0, 0.5, -11.0, 10.0, -25.0, 1.0, -0.0];
         let n = gate.len();
         let silu = |v: f32| v / (1.0 + (-v).exp());
-        let want: Vec<f32> =
-            gate.iter().zip(&up).map(|(&g, &u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0)).collect();
+        let want: Vec<f32> = gate
+            .iter()
+            .zip(&up)
+            .map(|(&g, &u)| silu(g.min(10.0)) * u.clamp(-10.0, 10.0))
+            .collect();
         // Sanity: the clamp actually moves these values — without it the test
         // would pass against the old kernel and prove nothing.
         let plain: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| silu(g) * u).collect();
@@ -1503,7 +2023,12 @@ mod gpu_tests {
             ffi::coli_cuda_pipe_upload(0, u_dev as *mut c_void, up.as_ptr() as *const c_void, nb);
             let status = ffi::coli_cuda_pipe_silu_mul(0, g_dev, u_dev, n);
             let mut out = vec![0f32; n];
-            ffi::coli_cuda_pipe_download(0, g_dev as *const c_void, out.as_mut_ptr() as *mut c_void, nb);
+            ffi::coli_cuda_pipe_download(
+                0,
+                g_dev as *const c_void,
+                out.as_mut_ptr() as *mut c_void,
+                nb,
+            );
             ffi::coli_cuda_pipe_free(0, g_dev as *mut c_void);
             ffi::coli_cuda_pipe_free(0, u_dev as *mut c_void);
             (status, out)
@@ -1511,7 +2036,10 @@ mod gpu_tests {
         assert!(set_swiglu_limit(0.0), "reset must take");
         assert_eq!(status, 1, "clamped silu_mul launch");
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let worst = out.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let worst = out
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(
             worst / scale < 1e-4,
             "device clamp must match CPU clamp (worst {worst:.3e}, scale {scale:.3e})"
@@ -1557,12 +2085,70 @@ mod gpu_tests {
             want[oo] = acc;
         }
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let worst = got.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let worst = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         println!("w4 matvec gpu-vs-cpu: worst abs {worst:.3e} on scale {scale:.3e}");
-        assert!(worst / scale < 5e-3, "device matvec must match the CPU matvec (worst {worst:.3e}, scale {scale:.3e})");
+        assert!(
+            worst / scale < 5e-3,
+            "device matvec must match the CPU matvec (worst {worst:.3e}, scale {scale:.3e})"
+        );
         // `bytes()` is what a VRAM budget is spent in, so it must not drift from
         // the upload's own length checks.
         assert_eq!(m.bytes(), o * i.div_ceil(2) + o * 4);
+        Ok(())
+    }
+
+    /// The device-resident pipe GEMV must compute exactly what the host
+    /// staging matvec computes — same kernel (`w4_gemv_rows`), same inputs,
+    /// so the results are bit-identical, not merely close. And the async
+    /// staging pair must round-trip bytes exactly: it is the seam the
+    /// graph-capture legality depends on (no sync inside the capture).
+    #[test]
+    fn pipe_buffer_and_device_matvec_agree_with_the_host_matvec() -> Result<(), Error> {
+        let _g = gpu_guard();
+        if init(&[0]) < 1 {
+            return Ok(());
+        }
+        let (o, i) = (384usize, 256usize);
+        let mut r = Lcg(0xBEEF);
+        let wf: Vec<f32> = (0..o * i).map(|_| r.f() * 0.1).collect();
+        let (wq, ws) = quant_i4(&wf, o, i);
+        let m = GpuMatrix::upload_int4(0, &wq, &ws, o, i)?;
+        let x: Vec<f32> = (0..i).map(|_| r.f()).collect();
+        let want = m.matvec(&x)?;
+
+        let x_dev = PipeBuffer::alloc(0, i)?;
+        let y_dev = PipeBuffer::alloc(0, o)?;
+        x_dev.upload(&x)?;
+        m.matvec_device(x_dev.ptr(), y_dev.ptr())?;
+        let mut got = vec![0f32; o];
+        y_dev.download(&mut got)?;
+        y_dev.sync()?;
+        for (k, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "element {k}: device-resident GEMV != host matvec"
+            );
+        }
+
+        // Async staging round-trip over the same buffers (fresh upload into
+        // x_dev, drain, download == what was uploaded, bit for bit).
+        let x2: Vec<f32> = (0..i).map(|_| r.f()).collect();
+        x_dev.upload(&x2)?;
+        x_dev.sync()?;
+        let mut back = vec![0f32; i];
+        x_dev.download(&mut back)?;
+        x_dev.sync()?;
+        for (k, (a, b)) in back.iter().zip(&x2).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "element {k}: async staging round-trip"
+            );
+        }
         Ok(())
     }
 
@@ -1577,14 +2163,18 @@ mod gpu_tests {
     /// ever fails, the `cudaMallocAsync` pool earns its build; until then the
     /// item stays closed on this number.
     #[test]
-    fn vram_churn_of_the_two_expert_block_sizes_leaves_free_memory_in_one_block() -> Result<(), Error> {
+    fn vram_churn_of_the_two_expert_block_sizes_leaves_free_memory_in_one_block(
+    ) -> Result<(), Error> {
         let _g = gpu_guard();
         if init(&[0]) < 1 {
             return Ok(());
         }
         let base = largest_free_block(0)?;
         let (free0, _) = mem_info(0)?;
-        assert!(base > 0 && base <= free0, "probe sanity: 0 < largest ({base}) <= free ({free0})");
+        assert!(
+            base > 0 && base <= free0,
+            "probe sanity: 0 < largest ({base}) <= free ({free0})"
+        );
 
         // ~8 MB per f32 tensor triple at this shape; int4 is ~16× smaller.
         let (hidden, inter) = (1024usize, 2048usize);
@@ -1625,8 +2215,10 @@ mod gpu_tests {
 
         let (free1, _) = mem_info(0)?;
         let largest = largest_free_block(0)?;
-        println!("vram-frag probe: free {free1} B, largest block {largest} B ({:.1}%)",
-                 largest as f64 / free1 as f64 * 100.0);
+        println!(
+            "vram-frag probe: free {free1} B, largest block {largest} B ({:.1}%)",
+            largest as f64 / free1 as f64 * 100.0
+        );
         assert!(
             largest.saturating_mul(2) >= free1,
             "churning the two expert block sizes fragmented VRAM: largest allocatable block \
@@ -1667,7 +2259,11 @@ mod gpu_tests {
             let s = sc[oo];
             for ii in 0..i {
                 let byte = q[oo * rb + (ii >> 1)];
-                let nib = if ii & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
+                let nib = if ii & 1 == 0 {
+                    (byte & 0x0F) as i32
+                } else {
+                    (byte >> 4) as i32
+                };
                 out[oo * i + ii] = (nib - 8) as f32 * s;
             }
         }
@@ -1705,7 +2301,12 @@ mod gpu_tests {
         assert_eq!(y_gpu.len(), y_cpu.len());
         for k in 0..y_cpu.len() {
             let tol = 3e-2 * y_cpu[k].abs().max(1.0);
-            assert!((y_gpu[k] - y_cpu[k]).abs() < tol, "k={k} gpu={} cpu={}", y_gpu[k], y_cpu[k]);
+            assert!(
+                (y_gpu[k] - y_cpu[k]).abs() < tol,
+                "k={k} gpu={} cpu={}",
+                y_gpu[k],
+                y_cpu[k]
+            );
         }
         Ok(())
     }
@@ -1775,9 +2376,18 @@ mod gpu_tests {
         let replayed = with_graph_knob(true, || expert_group(&[&e], &[n as i32], &x, hidden))?;
         let after = graph_cache_stats();
 
-        assert_eq!(eager, captured, "the captured graph must reproduce the eager result exactly");
-        assert_eq!(eager, replayed, "a replay must reproduce the eager result exactly");
-        assert!(after.captures > before.captures, "the first graphed call must capture");
+        assert_eq!(
+            eager, captured,
+            "the captured graph must reproduce the eager result exactly"
+        );
+        assert_eq!(
+            eager, replayed,
+            "a replay must reproduce the eager result exactly"
+        );
+        assert!(
+            after.captures > before.captures,
+            "the first graphed call must capture"
+        );
         assert!(
             after.replays > before.replays,
             "the second call at the same shape must REPLAY, not re-capture — a shape key that \
@@ -1872,12 +2482,18 @@ mod gpu_tests {
 
         let want_a = with_graph_knob(false, || expert_group(&[&a], &[n as i32], &x, hidden))?;
         let want_b = with_graph_knob(false, || expert_group(&[&b], &[n as i32], &x, hidden))?;
-        assert_ne!(want_a, want_b, "the two experts must actually differ or this proves nothing");
+        assert_ne!(
+            want_a, want_b,
+            "the two experts must actually differ or this proves nothing"
+        );
 
         let got_a = with_graph_knob(true, || expert_group(&[&a], &[n as i32], &x, hidden))?;
         let got_b = with_graph_knob(true, || expert_group(&[&b], &[n as i32], &x, hidden))?;
         assert_eq!(want_a, got_a);
-        assert_eq!(want_b, got_b, "a replay at the same shape must use the CURRENT descriptors");
+        assert_eq!(
+            want_b, got_b,
+            "a replay at the same shape must use the CURRENT descriptors"
+        );
         Ok(())
     }
 
@@ -1904,7 +2520,10 @@ mod gpu_tests {
         });
         got?;
 
-        assert_eq!(after.captures, before.captures, "the W4A16 arm must not be captured");
+        assert_eq!(
+            after.captures, before.captures,
+            "the W4A16 arm must not be captured"
+        );
         assert!(
             after.uncacheable > before.uncacheable,
             "a call skipped with the knob on must be counted, or 'the cache is doing nothing' \
@@ -1937,9 +2556,17 @@ mod gpu_tests {
 
         let out = with_env("COLI_CUDA_TC_W4A16", "1", || {
             let run = |tile: Option<(u16, u16, u16)>| {
-                with_graph_knob(false, || expert_group_tiled(&[&e], &[n as i32], &x, hidden, tile))
+                with_graph_knob(false, || {
+                    expert_group_tiled(&[&e], &[n as i32], &x, hidden, tile)
+                })
             };
-            [None, Some((16, 16, 16)), Some((32, 8, 16)), Some((8, 32, 16))].map(run)
+            [
+                None,
+                Some((16, 16, 16)),
+                Some((32, 8, 16)),
+                Some((8, 32, 16)),
+            ]
+            .map(run)
         });
 
         let mut got = Vec::new();
@@ -1947,9 +2574,17 @@ mod gpu_tests {
             got.push(o?);
         }
         let (want, want_arm) = &got[0];
-        assert_eq!(*want_arm, GroupArm::W4A16, "the tile only means anything on the W4A16 arm");
+        assert_eq!(
+            *want_arm,
+            GroupArm::W4A16,
+            "the tile only means anything on the W4A16 arm"
+        );
         for (i, (y, arm)) in got.iter().enumerate().skip(1) {
-            assert_eq!(*arm, GroupArm::W4A16, "tile {i} did not reach the W4A16 arm");
+            assert_eq!(
+                *arm,
+                GroupArm::W4A16,
+                "tile {i} did not reach the W4A16 arm"
+            );
             assert_eq!(y.len(), want.len());
             let worst = y
                 .iter()
@@ -1985,18 +2620,31 @@ mod gpu_tests {
         let nb = n * 4;
 
         // SAFETY: allocate two n-float device buffers on device 0.
-        let (gate_dev, up_dev) =
-            unsafe { (ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32, ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32) };
+        let (gate_dev, up_dev) = unsafe {
+            (
+                ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
+                ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
+            )
+        };
         assert!(!gate_dev.is_null() && !up_dev.is_null(), "device alloc");
 
         let upload = |dst: *mut f32, src: &[f32]| {
             // SAFETY: `dst` has `nb` bytes; `src` has `n` f32.
-            unsafe { ffi::coli_cuda_pipe_upload(0, dst as *mut c_void, src.as_ptr() as *const c_void, nb) };
+            unsafe {
+                ffi::coli_cuda_pipe_upload(0, dst as *mut c_void, src.as_ptr() as *const c_void, nb)
+            };
         };
         let download = |src: *mut f32| -> Vec<f32> {
             let mut out = vec![0f32; n];
             // SAFETY: `src` has `nb` bytes; `out` has `n` f32.
-            unsafe { ffi::coli_cuda_pipe_download(0, src as *const c_void, out.as_mut_ptr() as *mut c_void, nb) };
+            unsafe {
+                ffi::coli_cuda_pipe_download(
+                    0,
+                    src as *const c_void,
+                    out.as_mut_ptr() as *mut c_void,
+                    nb,
+                )
+            };
             out
         };
 
@@ -2016,7 +2664,12 @@ mod gpu_tests {
         let out1 = download(gate_dev);
         for k in 0..n {
             let tol = 1e-4 * want[k].abs().max(1.0);
-            assert!((out1[k] - want[k]).abs() < tol, "launch1 k={k} got={} want={}", out1[k], want[k]);
+            assert!(
+                (out1[k] - want[k]).abs() < tol,
+                "launch1 k={k} got={} want={}",
+                out1[k],
+                want[k]
+            );
         }
 
         upload(gate_dev, &gate); // silu_mul overwrote gate_dev — restore before replay
@@ -2089,7 +2742,9 @@ mod gpu_tests {
         );
         let upload = |dst: *mut f32, src: &[f32]| {
             // SAFETY: `dst` has `nb` bytes; `src` has `d` f32.
-            unsafe { ffi::coli_cuda_pipe_upload(0, dst as *mut c_void, src.as_ptr() as *const c_void, nb) };
+            unsafe {
+                ffi::coli_cuda_pipe_upload(0, dst as *mut c_void, src.as_ptr() as *const c_void, nb)
+            };
         };
         upload(x_dev, &x);
         upload(w_dev, &w);
@@ -2097,7 +2752,8 @@ mod gpu_tests {
 
         let graph = capture(0, || {
             // SAFETY: y = rmsnorm(x) * w over one row of `d`, then y = silu(y)*up.
-            let a = unsafe { ffi::coli_cuda_pipe_rmsnorm(0, y_dev, x_dev, w_dev, 1, d as c_int, eps) };
+            let a =
+                unsafe { ffi::coli_cuda_pipe_rmsnorm(0, y_dev, x_dev, w_dev, 1, d as c_int, eps) };
             let b = unsafe { ffi::coli_cuda_pipe_silu_mul(0, y_dev, u_dev, d) };
             if a == 1 && b == 1 {
                 Ok(())
@@ -2114,7 +2770,14 @@ mod gpu_tests {
         graph.launch()?;
         let mut out = vec![0f32; d];
         // SAFETY: `y_dev` has `nb` bytes; `out` has `d` f32.
-        unsafe { ffi::coli_cuda_pipe_download(0, y_dev as *const c_void, out.as_mut_ptr() as *mut c_void, nb) };
+        unsafe {
+            ffi::coli_cuda_pipe_download(
+                0,
+                y_dev as *const c_void,
+                out.as_mut_ptr() as *mut c_void,
+                nb,
+            )
+        };
         for k in 0..d {
             let tol = 1e-4 * want[k].abs().max(1.0);
             assert!(
@@ -2159,7 +2822,10 @@ mod gpu_tests {
         let nb = N * 4;
         // SAFETY: two N-float device buffers on device 0.
         let (x_dev, t_dev) = unsafe {
-            (ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32, ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32)
+            (
+                ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
+                ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
+            )
         };
         assert!(!x_dev.is_null() && !t_dev.is_null(), "device alloc");
 
@@ -2168,7 +2834,12 @@ mod gpu_tests {
         // SAFETY: both device buffers hold `nb` bytes; both slices hold N f32.
         let up = unsafe {
             ffi::coli_cuda_pipe_upload(0, x_dev as *mut c_void, zero.as_ptr() as *const c_void, nb)
-                & ffi::coli_cuda_pipe_upload(0, t_dev as *mut c_void, one.as_ptr() as *const c_void, nb)
+                & ffi::coli_cuda_pipe_upload(
+                    0,
+                    t_dev as *mut c_void,
+                    one.as_ptr() as *const c_void,
+                    nb,
+                )
         };
         assert_eq!(up, 1, "pipe_upload");
         for _ in 0..ROUNDS {
@@ -2180,11 +2851,20 @@ mod gpu_tests {
         // what has to carry the ordering.
         let mut out = vec![f32::NAN; N];
         // SAFETY: `x_dev` holds `nb` bytes; `out` holds N f32.
-        let ok =
-            unsafe { ffi::coli_cuda_pipe_download(0, x_dev as *const c_void, out.as_mut_ptr() as *mut c_void, nb) };
+        let ok = unsafe {
+            ffi::coli_cuda_pipe_download(
+                0,
+                x_dev as *const c_void,
+                out.as_mut_ptr() as *mut c_void,
+                nb,
+            )
+        };
         // Scan the whole buffer, not index 0: a copy that lands while the adds are
         // still running gives a correct prefix and a stale tail.
-        let bad = out.iter().position(|&v| v != ROUNDS as f32).map(|i| (i, out[i]));
+        let bad = out
+            .iter()
+            .position(|&v| v != ROUNDS as f32)
+            .map(|i| (i, out[i]));
         // SAFETY: both came from pipe_alloc; free is null-safe.
         unsafe {
             ffi::coli_cuda_pipe_free(0, x_dev as *mut c_void);
@@ -2231,10 +2911,15 @@ mod gpu_tests {
                 ffi::coli_cuda_pipe_alloc(0, nb) as *mut f32,
             )
         };
-        assert!(!g_dev.is_null() && !u_dev.is_null() && !b_dev.is_null(), "device alloc");
+        assert!(
+            !g_dev.is_null() && !u_dev.is_null() && !b_dev.is_null(),
+            "device alloc"
+        );
         let upload = |dst: *mut f32, src: &[f32]| {
             // SAFETY: `dst` has `nb` bytes; `src` has `n` f32.
-            unsafe { ffi::coli_cuda_pipe_upload(0, dst as *mut c_void, src.as_ptr() as *const c_void, nb) };
+            unsafe {
+                ffi::coli_cuda_pipe_upload(0, dst as *mut c_void, src.as_ptr() as *const c_void, nb)
+            };
         };
         upload(u_dev, &up);
         upload(b_dev, &bias);
@@ -2254,10 +2939,22 @@ mod gpu_tests {
         graph.launch()?;
         let mut out = vec![0f32; n];
         // SAFETY: `g_dev` has `nb` bytes; `out` has `n` f32.
-        unsafe { ffi::coli_cuda_pipe_download(0, g_dev as *const c_void, out.as_mut_ptr() as *mut c_void, nb) };
+        unsafe {
+            ffi::coli_cuda_pipe_download(
+                0,
+                g_dev as *const c_void,
+                out.as_mut_ptr() as *mut c_void,
+                nb,
+            )
+        };
         for k in 0..n {
             let tol = 1e-4 * want[k].abs().max(1.0);
-            assert!((out[k] - want[k]).abs() < tol, "k={k} got={} want={}", out[k], want[k]);
+            assert!(
+                (out[k] - want[k]).abs() < tol,
+                "k={k} got={} want={}",
+                out[k],
+                want[k]
+            );
         }
         // SAFETY: all three came from pipe_alloc; free is null-safe.
         unsafe {
@@ -2301,12 +2998,18 @@ mod gpu_tests {
             }
         }
 
-        let layout = ReduceLayout::build(&dst, s_n).ok_or_else(|| Error::Format("layout".into()))?;
+        let layout =
+            ReduceLayout::build(&dst, s_n).ok_or_else(|| Error::Format("layout".into()))?;
         let got = expert_group_reduce(&[&a, &b], &[2, 2], &x, hidden, &layout, &rw, s_n)?;
         assert_eq!(got.len(), s_n * hidden);
         for k in 0..got.len() {
             let tol = 1e-4 * want[k].abs().max(1.0);
-            assert!((got[k] - want[k]).abs() < tol, "k={k} fused={} host={}", got[k], want[k]);
+            assert!(
+                (got[k] - want[k]).abs() < tol,
+                "k={k} fused={} host={}",
+                got[k],
+                want[k]
+            );
         }
         Ok(())
     }
@@ -2323,8 +3026,9 @@ mod gpu_tests {
             return Ok(());
         }
         let (hidden, inter, s_n) = (64usize, 32usize, 3usize);
-        let experts: Vec<GpuExpert> =
-            (0..4).map(|i| int4_expert(0x700 + i, hidden, inter)).collect::<Result<_, Error>>()?;
+        let experts: Vec<GpuExpert> = (0..4)
+            .map(|i| int4_expert(0x700 + i, hidden, inter))
+            .collect::<Result<_, Error>>()?;
         let refs: Vec<&GpuExpert> = experts.iter().collect();
         let mut r = Lcg(0x5EED);
         // Every expert contributes to every batch row: maximal contention, which
@@ -2333,12 +3037,16 @@ mod gpu_tests {
         let rw: Vec<f32> = (0..dst.len()).map(|_| r.f().abs() + 0.1).collect();
         let x: Vec<f32> = (0..dst.len() * hidden).map(|_| r.f()).collect();
         let rows = vec![s_n as i32; 4];
-        let layout = ReduceLayout::build(&dst, s_n).ok_or_else(|| Error::Format("layout".into()))?;
+        let layout =
+            ReduceLayout::build(&dst, s_n).ok_or_else(|| Error::Format("layout".into()))?;
 
         let first = expert_group_reduce(&refs, &rows, &x, hidden, &layout, &rw, s_n)?;
         for attempt in 1..3 {
             let again = expert_group_reduce(&refs, &rows, &x, hidden, &layout, &rw, s_n)?;
-            assert_eq!(first, again, "run {attempt} differs bit-for-bit — the reduce is not ordered");
+            assert_eq!(
+                first, again,
+                "run {attempt} differs bit-for-bit — the reduce is not ordered"
+            );
         }
         Ok(())
     }
@@ -2364,7 +3072,12 @@ mod gpu_tests {
         assert_eq!(y_gpu.len(), y_cpu.len());
         for k in 0..y_cpu.len() {
             let tol = 1e-3 * y_cpu[k].abs().max(1.0);
-            assert!((y_gpu[k] - y_cpu[k]).abs() < tol, "k={k} gpu={} cpu={}", y_gpu[k], y_cpu[k]);
+            assert!(
+                (y_gpu[k] - y_cpu[k]).abs() < tol,
+                "k={k} gpu={} cpu={}",
+                y_gpu[k],
+                y_cpu[k]
+            );
         }
         Ok(())
     }
@@ -2392,7 +3105,12 @@ mod gpu_tests {
             let up: Vec<f32> = (0..inter * hidden).map(|_| r.f() * 0.1).collect();
             let down: Vec<f32> = (0..hidden * inter).map(|_| r.f() * 0.1).collect();
             let gpu = GpuExpert::upload(0, &gate, &up, &down, hidden, inter)?;
-            owned.push(OwnedExpert { gpu, gate, up, down });
+            owned.push(OwnedExpert {
+                gpu,
+                gate,
+                up,
+                down,
+            });
         }
         let refs: Vec<&GpuExpert> = owned.iter().map(|o| &o.gpu).collect();
         let rows = vec![1i32; count]; // one row per expert
@@ -2403,11 +3121,25 @@ mod gpu_tests {
         let after = group_stats();
 
         assert_eq!(y.len(), count * hidden);
-        assert!(after.calls > before.calls, "group_stats must count the call");
-        assert!(after.experts >= before.experts + count as u64, "group_stats must count experts");
+        assert!(
+            after.calls > before.calls,
+            "group_stats must count the call"
+        );
+        assert!(
+            after.experts >= before.experts + count as u64,
+            "group_stats must count experts"
+        );
         // spot-check each expert's row against the CPU reference
         for (c, o) in owned.iter().enumerate() {
-            let yc = cpu_swiglu(&x[c * hidden..c * hidden + hidden], &o.gate, &o.up, &o.down, 1, hidden, inter);
+            let yc = cpu_swiglu(
+                &x[c * hidden..c * hidden + hidden],
+                &o.gate,
+                &o.up,
+                &o.down,
+                1,
+                hidden,
+                inter,
+            );
             for k in 0..hidden {
                 let tol = 1e-3 * yc[k].abs().max(1.0);
                 assert!((y[c * hidden + k] - yc[k]).abs() < tol, "c={c} k={k}");
@@ -2443,11 +3175,16 @@ mod gpu_tests {
         let (dq, ds) = quant_i4(&downf, hidden, inter);
         let x: Vec<f32> = (0..s_n * hidden).map(|_| r.f()).collect();
 
-        let blocking = GpuExpert::upload_int4(0, (&gq, &gs), (&uq, &us), (&dq, &ds), hidden, inter)?;
+        let blocking =
+            GpuExpert::upload_int4(0, (&gq, &gs), (&uq, &us), (&dq, &ds), hidden, inter)?;
         let want = dense_mlp_w4a16(&blocking, &x, s_n, hidden)?;
         drop(blocking);
 
-        let async_e = GpuExpert::upload_int4_async(0, (&gq, &gs), (&uq, &us), (&dq, &ds), hidden, inter)?;
+        // SAFETY: gq/gs/uq/us/dq/ds outlive the stream_sync below, and nothing
+        // reads the expert before that sync — the caller's two obligations.
+        let async_e = unsafe {
+            GpuExpert::upload_int4_async(0, (&gq, &gs), (&uq, &us), (&dq, &ds), hidden, inter)?
+        };
         // The caller's obligation: nothing may read these weights, and the host
         // buffers may not be dropped, until the stream drains.
         stream_sync(0)?;
@@ -2506,16 +3243,34 @@ mod gpu_tests {
         let pinned = unsafe { pin_host(ptr, LEN) };
         let after = pin_stats();
         if pinned {
-            assert_eq!(after.buffers, before.buffers + 1, "a pinned buffer must be counted");
-            assert_eq!(after.bytes, before.bytes + LEN as u64, "its bytes must be counted");
-// SAFETY: same still-mapped pair `pin_host` just accepted.
+            assert_eq!(
+                after.buffers,
+                before.buffers + 1,
+                "a pinned buffer must be counted"
+            );
+            assert_eq!(
+                after.bytes,
+                before.bytes + LEN as u64,
+                "its bytes must be counted"
+            );
+            // SAFETY: same still-mapped pair `pin_host` just accepted.
             let end = pin_stats();
-            assert_eq!(end.buffers, before.buffers, "unpin must give the count back");
+            assert_eq!(
+                end.buffers, before.buffers,
+                "unpin must give the count back"
+            );
             assert_eq!(end.bytes, before.bytes, "unpin must give the bytes back");
         } else {
             // The honest failure: RLIMIT_MEMLOCK too small for a 4 MB pin.
-            assert_eq!(after.declined, before.declined + 1, "a refusal must be counted as declined");
-            assert_eq!(after.buffers, before.buffers, "a refused buffer must not be counted as pinned");
+            assert_eq!(
+                after.declined,
+                before.declined + 1,
+                "a refusal must be counted as declined"
+            );
+            assert_eq!(
+                after.buffers, before.buffers,
+                "a refused buffer must not be counted as pinned"
+            );
             eprintln!(
                 "note: cudaHostRegister refused 4 MB, so the pinned lane is not exercised here. \
                  This is NOT `ulimit -l`: the NVIDIA driver pins through its own accounting \
@@ -2540,7 +3295,10 @@ mod gpu_tests {
         let pinned = unsafe { pin_host(small.as_mut_ptr(), small.len()) };
         assert!(!pinned, "a 64-byte buffer must be declined");
         let after = pin_stats();
-        assert_eq!(after, before, "a policy refusal must not touch the driver or the counters");
+        assert_eq!(
+            after, before,
+            "a policy refusal must not touch the driver or the counters"
+        );
     }
 }
 
@@ -2591,7 +3349,10 @@ mod tests {
         assert_eq!(l.row_idx, vec![0, 2, 4, 1, 3]);
         for s in 0..2 {
             let (lo, hi) = (l.row_ptr[s] as usize, l.row_ptr[s + 1] as usize);
-            assert!(l.row_idx[lo..hi].windows(2).all(|w| w[0] < w[1]), "row {s} is not ascending");
+            assert!(
+                l.row_idx[lo..hi].windows(2).all(|w| w[0] < w[1]),
+                "row {s} is not ascending"
+            );
         }
         Ok(())
     }

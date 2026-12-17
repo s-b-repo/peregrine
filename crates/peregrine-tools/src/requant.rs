@@ -177,7 +177,13 @@ impl Target {
         let mut out = vec![0f32; o * i];
         let mut row = vec![0f32; i];
         for r in 0..o {
-            view.dequant_row_into(r, &mut row);
+            // `roundtrip` dequantizes its own `quantize` output, so a failure
+            // here is a producer/consumer disagreement, not bad input — it
+            // cannot be propagated (this API returns the matrix), so report
+            // it where an operator can see it instead of zeroing silently.
+            if let Err(e) = view.try_dequant_row_into(r, &mut row) {
+                peregrine_core::note_advisory_err("requant roundtrip dequant", &e);
+            }
             if let Some(dst) = out.get_mut(r * i..(r + 1) * i) {
                 dst.copy_from_slice(&row);
             }
@@ -895,7 +901,7 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
                     // one row plus the two packed copies, never a dense [o, i].
                     let mut dense = vec![0f32; o * i];
                     for r in 0..o {
-                        view.dequant_row_into(r, &mut dense[r * i..(r + 1) * i]);
+                        view.try_dequant_row_into(r, &mut dense[r * i..(r + 1) * i])?;
                     }
                     // Calibrated rounding applies only where the layer has a
                     // stats vector of the tensor's input width: gate/up (input

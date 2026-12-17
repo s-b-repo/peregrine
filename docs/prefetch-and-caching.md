@@ -229,10 +229,11 @@ with the resident trunk a hit becomes a page fault.
   its expert resident, which is the same quantity, measured over exactly the
   slots the victim choice ranges over.
 
-  Still unreachable, deliberately: `pick_lfru` and `pick_swap` are the
-  **fixed-slot swap** form of the same policy — a pinned set of constant size,
-  which is the GPU tier's shape (`reheat`), not a byte-budgeted cache's. They
-  are a `reheat` question and are tracked there, not force-fitted here.
+  `pick_lfru` and `pick_swap` are the **fixed-slot swap** form of the same
+  policy — a pinned set of constant size, which is the GPU tier's shape
+  (`reheat`), not a byte-budgeted cache's. They are reachable from the GPU
+  tier (`gpu.rs`) through `reheat`, not force-fitted into the byte-budgeted
+  cache.
 - **Heat table** (`gpu.rs::HeatTable`): lock-free atomic routing-frequency
   counters, the substrate every residency/admission decision reads.
 

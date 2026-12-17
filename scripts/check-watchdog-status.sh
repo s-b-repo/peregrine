@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Quick status check for the peregrine watchdog system
 set -uo pipefail
-LOG="/home/cortix/peregrine/auto-improve-loop.log"
-PID_FILE="/home/cortix/peregrine/auto-improve-loop.pid"
-START_MARKER="/home/cortix/peregrine/.watchdog-start.time"
+ROOT="${PEREGRINE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+LOG="$ROOT/auto-improve-loop.log"
+PID_FILE="$ROOT/auto-improve-loop.pid"
+START_MARKER="$ROOT/.watchdog-start.time"
 
 echo "=== 1. SYSTEMD TIMER (Primary) ==="
 systemctl --user is-active loop-watchdog.timer 2>&1

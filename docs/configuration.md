@@ -20,23 +20,32 @@ every default is in the code at the path given.
 **Most knobs are output-neutral**: they change how fast a token arrives, never
 which token it is. Those can be A/B'd freely against a bit-identity assertion.
 
-**Six knobs change token values.** They are real quality/performance trades, not
-tuning, and each must be gated with `Model::prediction_flip_rate` against the
+### Knobs that change token values
+
+The following knobs change token values. They are real quality/performance
+trades, not tuning, and each must be gated with
+`Model::prediction_flip_rate` (the `peregrine flip-rate` command) against the
 unmodified configuration before you rely on it:
 
 | Knob | What moves |
 |---|---|
 | [`COLI_KV_DTYPE=f16`](#coli_kv_dtype) | stored KV latents lose precision |
+| [`COLI_KV_DTYPE=f8`](#coli_kv_dtype) | as above at FP8-E4M3 (1 byte/element): a quarter of the f32 cache, and roughly an order of magnitude coarser than f16 |
 | [`COLI_ROUTE_MIN_SHARE`](#coli_route_min_share) | drops low-gate experts from the MoE sum |
 | [`COLI_DSA`](#coli_dsa) | attends only the indexer's top-k cached positions |
 | [`COLI_MLA_ABSORB`](#coli_mla_absorb) | absorb and dense agree algebraically, not numerically |
 | [`COLI_RLM`](#coli_rlm--recursive-refinement-at-contested-decode-positions) | recursive refinement of contested decode positions, may shift the argmax |
 | [`COLI_CUDA_FUSED_REDUCE`](#coli_cuda_fused_reduce) | low bits only — `f32 +=` is not associative |
+| `COLI_GPU_DENSE` | dense MLP on the device (f32) vs CPU (int8 activations) — different, more accurate tokens; which layers are resident changes the output |
+| `COLI_ACT_F32` | quantized matmuls against f32 activations instead of int8 — more accurate, still different |
+| `COLI_ROUTE_TOPP` | nucleus (top-p) routing instead of the configured top-k set |
+| `COLI_EXPERT_BUDGET` | caps the experts a token may route to — changes the MoE sum |
+| `COLI_DRAFT_SAMPLED` | sampled (non-greedy) draft acceptance in speculation — changes the emitted sequence; see [Testing & quality](testing-and-quality.md) |
 
-> Earlier revisions of this page opened by claiming *"every one of them affects
-> performance only: the token stream is unchanged"*. That was never true of the
-> five above, four of which said so in their own entries. The invariant holds for
-> everything else on this page.
+> Earlier revisions of this page (and the README) opened by claiming *"every
+> one of them affects performance only: the token stream is unchanged"*. That
+> was never true of the knobs above, most of which said so in their own
+> entries. The invariant holds for everything else on this page.
 
 ---
 
@@ -148,6 +157,8 @@ Error: ... 6.8 GB short, so the kernel would OOM-kill this run part-way through 
 | `COLI_REGBUF_SLOTS` | 16 | registered buffers = queue depth for `regbuf` — [note](#coli_regbuf) |
 | `COLI_IO_DEPTH` | 256 | ring depth for `COLI_MOE_ENGINE=sched` (`peregrine-serve/src/main.rs`) |
 | `COLI_DIRECT` | off | O_DIRECT lane: DMA into aligned buffers, bypassing the page cache. **Measured −23 %** — see [note](#coli_io_engine) |
+| `COLI_DIRECT_AUTO` | off | engage the O_DIRECT lane automatically when the streamed working set is **`COLI_DIRECT_AUTO_RATIO`×** measured available RAM — [note](#coli_direct_auto) |
+| `COLI_DIRECT_AUTO_RATIO` | 1.2 | that residency ratio; invalid/non-finite/negative falls back to 1.2 — [note](#coli_direct_auto) |
 | `COLI_FORCE_ASYNC` | on (off under SQPOLL) | force `IOSQE_ASYNC` on buffered reads — [note](#coli_force_async) |
 | `COLI_EXPERT_MERGE` | on | coalesce an expert's adjacent regions: two reads instead of six. `0` forces the six-region path; bit-identical either way |
 | `COLI_FADVISE_MAIN` | on | `POSIX_FADV_WILLNEED` batched before every main-path read |
@@ -156,7 +167,7 @@ Error: ... 6.8 GB short, so the kernel would OOM-kill this run part-way through 
 | `COLI_IO_RECOVERY` | on | per-region retry ladder on batched-read failure (transient EIO/EAGAIN/EINTR) |
 | `COLI_HUGEPAGE` | on | `MADV_HUGEPAGE` on every ≥ 2 MB allocation |
 | `COLI_MOE_ENGINE` | `concurrent` | `concurrent` (3-lane) or `sched` — [note](#coli_moe_engine) |
-| `COLI_IO_DEVICE_SCHED` | off | device-aware ring scheduling: claims are grouped per physical device instead of taken off one device-blind cursor, with cross-device work stealing. Built only when it can differ — streaming, >1 ring, shards genuinely on >1 device |
+| `COLI_IO_DEVICE_SCHED` | on | device-aware ring scheduling: claims are grouped per physical device instead of taken off one device-blind cursor, with cross-device work stealing. Built only when it can differ — streaming, >1 ring, shards genuinely on >1 device. Default **on** since 2026-08-22 (`=0` disables) |
 | `COLI_IO_DEVICE_MAP` | probed | override the shard→device-ordinal mapping the above schedules on, for a topology the prober reads wrongly. Read once per model open, not latched |
 | `COLI_SSD_AWARE_SCHED` | off | learned SSD clock: per-device bandwidth EWMA from completed claim windows, then (a) shortest-job-first claim order **within** each device-pure group and (b) ring homes spread by predicted **seconds** instead of expert count — a slow device earns more rings per byte. Reorders queued work only; output is bit-identical (`ssd_aware_scheduling_is_bit_identical_to_the_blind_cursor`). Weights equal the historical ones until the clock has measured a spread |
 | `COLI_ROUTER_LOOKAHEAD_K` | 1 | how many layers ahead the router look-ahead reaches: at the end of layer `L`, layers `L+1…L+k`' routers are applied to `L`'s output and each ranking warms its own layer. Horizon 1 is the historical Δ=1 behaviour slot-for-slot; deeper horizons halve the window each step out (`6 → 3 → 1 → 0`), trading residual-stream drift for schedule lead, bounded by the stale-drop gate. Advisory only — cannot change a token |
@@ -363,6 +374,7 @@ prefill step blocks decode.
 | `COLI_CACHE_COMPRESS` | off | zstd-compress warm-cache slabs on admit, decode on hit |
 | `COLI_CACHE_COMPRESS_IDLE` | off | background-recompress cold slots while the engine is idle |
 | `COLI_CACHE_NEGATIVE_TTL` | 0 | evict unhit warm-cache slots older than N clock ticks |
+| `COLI_JOINT_EVICTION` | off | joint (heat + recency) victim ranking for the warm cache — see `WarmCache::with_joint` in `peregrine-io` |
 | `COLI_ECACHE_AUTO_FRAC` | 0.80 | fraction of post-load `MemAvailable` that `COLI_ECACHE_GB=auto` claims, still capped by the transient reserve + 1 GiB safety |
 
 ### `COLI_ECACHE_GB`
@@ -406,6 +418,22 @@ for first. Measured at 227 slots against a 600-expert working set, pure LRU retu
 fits entirely, there is no complement to retain, and plain LRU captures ~67 % of the
 available reuse on its own.
 
+### `COLI_CACHE_GHOST`
+
+Segmented (probationary) admission, the lossless cache-policy change of the
+[other-systems cross-read](research-other-systems-2026-12-14.md): a first-touch
+expert is admitted to a **probationary** segment that is evicted before proven
+residents, and a metadata-only **ghost** record of every evicted key means a
+recurring expert re-enters hot on its second life instead of re-earning its
+slot. Bounded at 8192 ghost entries (cap cleared wholesale, not LRU'd).
+Off = historical admission, bit for bit.
+
+`/metrics` reports `ecache.ghost_admissions` / `probation_evictions` /
+`ghost_evictions` beside the existing cache counters: probation evictions
+climbing with ghost admissions climbing is the policy working; ghost
+admissions flat means the routing does not recur at this budget, which is
+itself the answer at a 10 GB cache against a ~363 GB pool.
+
 ### `COLI_CACHE_LFRU`
 
 Frequency is the slot's own hit count, so it does not need a GPU heat table.
@@ -445,7 +473,7 @@ which has no such gate — kept admitting everything. It now treats a missing ta
 | `COLI_ROUTE_HIST_DEPTH` | 4 | K-deep routing history feeding the predictor |
 | `COLI_PHASE_THRESHOLD` | 0.6 | Jaccard distance declaring a phase shift — [note](#coli_phase_threshold) |
 | `COLI_ENTROPY_ADAPT` | off | routing-entropy-adaptive breadth (needs `COLI_PREFETCH_TUNE`) |
-| `COLI_PREFETCH_STALE_DROP` | off | the prefetch worker drops a queued speculative warm **before its disk read** once the forward sweep has moved past its emit stamp. Motivated by measurement: at B=16, 98.6 % of speculative reads (40 352/41 159) arrived too late to be anything but waste. Advisory lane only, so output is untouched by construction |
+| `COLI_PREFETCH_STALE_DROP` | on | the prefetch worker drops a queued speculative warm **before its disk read** once the forward sweep has moved past its emit stamp. Motivated by measurement: at B=16, 98.6 % of speculative reads (40 352/41 159) arrived too late to be anything but waste. Advisory lane only, so output is untouched by construction. Default **on** (`=0` disables) |
 | `COLI_PREFETCH_STALE_SLACK` | 1 | how many layer-steps past the emit stamp a queued warm survives before the drop above takes it. `[prefetch] stale_dropped=/used=` says whether it is cutting waste or fresh work |
 
 > **Prefetch is worth keeping on.** Turning it off measured *slower* (23.8 vs
@@ -549,12 +577,16 @@ finally the one in force. Only takes effect with `COLI_PREDICT_SOURCE=phase-awar
 | `COLI_SPEC_CONF` | 0 | confidence floor for MTP drafting: stop a draft early when the head's top-token probability drops under it — [note](#coli_spec_conf) |
 | `COLI_DRAFT_NGRAM` | 0 | prompt-lookup drafting: match suffixes up to this length — [note](#coli_draft_ngram) |
 | `COLI_SPEC_UNION_MAX` | 0 | ceiling on a tick's projected routed-expert union, in expert-read requests — [note](#coli_spec_union_max) |
+| `COLI_SPEC_BYTEPRICE` | 0 (off) | per-sequence acceptance-priced draft depth: stop drafting when `accept_ema^g` falls below the floor — [note](#coli_spec_byteprice) |
 | `COLI_DRAFT_TREE` | off | verify both draft sources as a token tree instead of choosing one — [note](#coli_draft_tree) |
 | `COLI_MTP_HEAT` | off | let the MTP head's experts accumulate residency heat — [note](#coli_mtp_heat) |
 | `COLI_MTP_PIN_MB` | 0 | hold the MTP head's hottest experts in the warm cache, outside the main stream's eviction order — [note](#coli_mtp_pin_mb--coli_mtp_pin_vram_mb) |
 | `COLI_MTP_PIN_VRAM_MB` | 0 | the same reservation in VRAM — [note](#coli_mtp_pin_mb--coli_mtp_pin_vram_mb) |
 | `X-Peregrine-Priority` | (HTTP header) | `high`/`1`/`true` → drained ahead of normal-priority requests |
 | `COLI_KV_STORE_DIR` | unset | disk-persisted KV sessions: completed prefixes ≥256 tokens checkpoint here (fingerprint + checksum + full-token compare) and a restarted server restores them instead of re-prefilling. The in-memory prefix cache's disk extension |
+| `COLI_KV_STORE_MIN_DEMAND` | 0 (off) | persist a completed prefix only after its prompt head has been **looked up** this many times (0 = historical: save everything) — [note](#coli_kv_store_min_demand) |
+| `COLI_KV_STORE_MAX_LOAD_TOKENS` | 0 (off) | cap a restore at N tokens and let the caller re-prefill the tail (0 = unlimited) — [note](#coli_kv_store_max_load_tokens) |
+| `COLI_DEAD_MEASURE` | off | count exact-zero SwiGLU intermediates and report the fraction in the `calib-capture` sidecar as `dead_intermediate` — [note](#coli_dead_measure) |
 | `COLI_KV_STORE_MB` | unset | byte cap on that store; the LRU trims to fit |
 | `COLI_KV_STORE_TRIM` | unset | how much the store trims past the cap when it evicts, so eviction is not one entry per admission |
 | `COLI_KV_STORE_SYNC` | off | serialize + fsync a checkpoint **on the engine thread** instead of the background writer. The control arm for the async-writer latency A/B, not a production setting: a synchronous checkpoint makes every other live stream's next token wait behind it |
@@ -681,6 +713,8 @@ trying to isolate a regression by turning it off, which is exactly the moment
 that bug costs the most.
 
 ### `COLI_ACT_F32`
+
+**Default:** off.
 
 Compute quantized matmuls against **f32** activations instead of the int8 ones
 `qrow_i8` produces. A quality/throughput trade in the opposite direction from
@@ -1006,7 +1040,10 @@ to say whether the reservation bought the re-reads it was set to stop.
 
 ### `COLI_KV_DTYPE`
 
-`f32` (historical, output-neutral) or `f16`. f16 halves resident KV exactly —
+**Default:** f32.
+
+`f32` (historical, output-neutral), `f16`, or `f8` (OCP FP8-E4M3). f16 halves
+resident KV exactly —
 175.5 KiB/token becomes 87.8 at GLM-5.2 shapes — which under `COLI_KV_BUDGET_MB`
 converts straight into batch slots. Worth doing before any cleverer scheme: every
 published KV-quantization result is measured against an fp16 baseline, so at f32 the
@@ -1020,7 +1057,85 @@ the latent back through `kv_b.apply_vec`, whose per-row int8 activation scale
 f16. An unrecognised value is reported and treated as `f32` rather than silently
 guessed.
 
+`f8` quarters it again — 43.9 KiB/token at GLM-5.2 shapes — the storage half of
+vLLM's FP8-KV work (its *kernel* speedups are large-GPU tensor-core effects and
+do not apply here). The encoder saturates at ±448 rather than producing NaN, so
+a merely-large latent stays a bounded error instead of poisoning every dot it
+touches. **Expect roughly an order of magnitude more error than f16** (3
+mantissa bits against 10): it is a capacity lever for long sessions under a
+byte budget, measured end-to-end by the
+`f8_kv_quarters_the_bytes_and_tracks_f32_closely` gate (cosine > 0.95 absorb /
+0.85 dense at width-6 fixtures), not a free win. Gate it with
+`peregrine flip-rate` on a real checkpoint before serving on it.
+
+### `COLI_DIRECT_AUTO`
+
+**Default:** off (`0`); `COLI_DIRECT_AUTO_RATIO` defaults to **1.2** and an
+invalid, non-finite or negative value falls back to it.
+
+Residency-gated O_DIRECT. llama.cpp's merged pipelined-upload work
+(#33698, see [the cross-read](research-other-systems-2026-12-14.md)) measured
+O_DIRECT winning ~5× when the working set is far larger than RAM and *losing*
+when the page cache already holds it — with the crossover disagreeing between
+bare-metal and VM reports. This knob encodes the **shape** of that result, not
+its constant: the lane engages when `routed_expert_bytes / measured_available_bytes
+>= ratio`, where measured availability is `min(MemAvailable, cgroup limit −
+current)` and routed bytes are the load-time `.mlp.experts.` sum. NaN fails
+closed (off), an explicit `COLI_DIRECT=1` still wins outright, and the decision
+is logged once when it first engages. Telemetry-only until you have measured
+your own crossover cold and warm — the boundary is rig-dependent by
+construction.
+
+### `COLI_SPEC_BYTEPRICE`
+
+**Default:** off (`0`).
+
+The per-sequence, cost-priced gate between `COLI_SPEC_CONF` (one fixed floor
+for every stream) and `COLI_SPEC_UNION_MAX` (one ceiling for the whole tick).
+Each sequence carries an EWMA of the fraction of its drafted tokens the model
+actually accepted (`accept_ema`, 0.7/0.3 blend, seeded at the 0.5 prior), and
+a draft position `g` is spent only while `accept_ema^g` clears the floor. A
+stream whose drafts keep missing stops drafting at depth 1 instead of paying
+verify rows for a run that would have been rejected; a stream that accepts
+everything keeps its full depth. Depth-only, so greedy output stays
+bit-identical (`the_byteprice_gate_is_depth_only_and_changes_no_token`) and
+`/metrics` reports `spec.byteprice_stops` beside `conf_stops`/`union_stops`.
+
+### `COLI_KV_STORE_MIN_DEMAND`
+
+**Default:** 0 — historical behaviour, every completed prefix ≥256 tokens is
+persisted. With `N > 0`, a completed prefix is checkpointed only after its
+prompt head (the first 64 token ids, hashed) has been **looked up** `N` times —
+a second-turn or system-prompt-heavy workload pays the checkpoint; a one-off
+prompt never does, and its write never competes with expert streaming for the
+same NVMe. Seed the demand bookkeeping from `bench-serve-lanes.py` runs first:
+`/metrics` `kvstore.saves_skipped_demand` is the counter that says what the gate
+would have skipped.
+
+### `COLI_KV_STORE_MAX_LOAD_TOKENS`
+
+**Default:** 0 — a restore returns the whole stored prefix. With `N > 0` a
+restore is capped at N tokens and the sequence re-prefills the tail, so a
+huge checkpoint cannot stall admission behind a full restore. Lossless: the
+re-prefilled tail attends the same causal prefix it would have restored, and
+restore content is verified by fingerprint + checksum + full-token compare
+either way.
+
+### `COLI_DEAD_MEASURE`
+
+**Default:** off.
+
+Counts exact-zero SwiGLU intermediates in `silu_mul` and reports the fraction
+in the `calib-capture` sidecar's `dead_intermediate` block. This is the
+measurement the two-phase sub-expert fetch idea (PowerInfer-2's bundle: fetch
+Gate+Up, fetch Down only if the intermediate is live) is waiting on: the
+element dead fraction bounds any such saving from above, and if it reads ~0
+the idea needs no engine change to reject. Runs on the activate-and-capture
+path with no other cost than one comparison per element.
+
 ### `COLI_ROUTE_MIN_SHARE`
+
+**Default:** 0 (off).
 
 Drop trailing routed experts carrying less than this share of a position's gate mass,
 renormalizing the survivors. It removes a real (if small) term from the MoE sum. Size
@@ -1044,6 +1159,8 @@ one position; all three change token values, so size with `COLI_GATE_STATS` /
 
 ### `COLI_DSA`
 
+**Default:** off.
+
 Run the DSA lightning indexer on layers whose checkpoint carries one (`--indexer` at
 conversion). Each query scores every cached key and attends only the top `index_topk`
 — the largest workload reduction available on long context, because attention stops
@@ -1053,10 +1170,9 @@ growing with the cache.
 `index_topk` cached positions the selection is the identity, so the scoring pass is
 skipped and the output is bit-identical (the C engine's activation rule). Above that
 it changes token values. Indexer keys are cached from position 0 whenever this is on,
-because a later selection needs them. **Single-sequence path only**: selection is
-implemented against the dense attention core, and the batched decode engine runs the
-*absorb* core, which has no sparse form — so a batched server sees this only during
-prefill.
+because a later selection needs them. Wired on the single-sequence path **and** the
+batched path (the batched cores carry the `sel` selection; see
+`batched_dsa_rows_get_what_each_sequence_would_get_alone`).
 
 ### `COLI_MLA_ABSORB`
 
@@ -1163,7 +1279,9 @@ on a CPU-only binary.
 | `COLI_GPU_DENSE_HEADROOM_MB` | 1024 | VRAM the dense tier refuses to spend, leaving room for activations and the context |
 | `COLI_GPU_SPILL` | off | act on the lane balancer's `GpuSpill` verdicts by queueing the spilled `(layer, expert)` pairs for the next residency generation. Off = the verdict stays advisory, the historical behaviour |
 | `COLI_CUDA_GEMV` | **on** | decode-shaped GEMV kernel for M=1 (a GEMM wastes M there); `=0` falls back to the general path |
-| `COLI_CUDA_GRAPH` | off | capture/replay `expert_group` launches — [note](#coli_cuda_graph) |
+| `COLI_CUDA_GRAPH` | off | capture/replay `expert_group` launches — [note](#coli_cuda_graph). `COLI_CUDA_GRAPHS` (plural) is accepted as an alias |
+| `COLI_GPU_DEVICES` | `0` | comma-separated device ordinals for the GPU tier (`0,1` = two devices); selection/partitioning lives in `peregrine-model/src/devices.rs` — see [GPU & CUDA](gpu-cuda.md) |
+| `COLI_TOKENIZER_WORKERS` | auto | worker threads for the serve tokenizer encode pool (`peregrine-serve/src/tok.rs`) |
 | `COLI_CUDA_AUTOTUNE` | off | online WMMA tile selection — [note](#coli_cuda_autotune) |
 | `COLI_CUDA_FUSED_REDUCE` | off | device-side gate-weighted reduce — [note](#coli_cuda_fused_reduce) |
 | `COLI_CUDA_PROFILE` | off | per-call H2D/kernel/D2H timings. **Disables `COLI_CUDA_GRAPH`** for the calls it measures — the event records are not part of the work a replay repeats, so a graph captured with them would time itself |

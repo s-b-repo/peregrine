@@ -14,6 +14,7 @@ sidecar artifact the runtime reads or writes.
 | `config.json` | yes | GLM-5.2 / DeepSeek-V3-class config (fields below) |
 | `*.safetensors` (≥ 1) | yes | every file with the `safetensors` extension, loaded in **lexical filename order**; there is no `model.safetensors.index.json` support |
 | `tokenizer.json` | serve only | required by `peregrine-serve` (gigatoken BPE); the stdio engine works on raw token ids without it |
+| `chat_template.jinja` | no | copied verbatim into the container by `peregrine-import-hf` as a provenance sidecar. The engine does **not** execute it — `peregrine-serve`'s built-in prompt builders (GLM `[gMASK]<sop>` / Qwen ChatML in `build_prompt`) mirror its semantics, including the `enable_thinking=false` pre-close. The copy at the repository root is the same reference text. |
 
 Optional sidecars are consumed automatically and best-effort — none of them can
 change what the engine computes, only how fast: `automaton.json`,
@@ -219,14 +220,19 @@ best-effort. Load order is automaton → macrostates → route_stats → tiers �
 |---|---|---|---|
 | `automaton.json` | `peregrine build-automaton`, `galactic` | predictor at load | `{tag, n_layers, edges: [[layer, from, to, count]…]}` |
 | `macrostates.json` | `galactic` | predictor at load | `{tag, n_layers, layers: [[set, dwell, [[exit, count]…]]…]}` |
-| `routes.json` | `galactic`, `dump-routes` (any path) | `peregrine-layout-reorg` only — not the runtime | bare nested array `[forward][layer][expert_id]` |
+| `routes.json` | `galactic`, `dump-routes` (any path) | `peregrine-layout-reorg` only — not the runtime | bare nested array `[forward][layer][expert_id]`; with `dump-routes --weights`, the envelope `{"version":1,"n_experts":E,"frames":[{layer,experts,weights}]}` (the only shape carrying gate mass) |
 | `schedule.json` | `peregrine-layout-reorg`, `galactic` | loader → disk-read ordering | `{version: 1, n_layers, order: [[expert_id…]…]}` |
 | `tiers.json` | `galactic` (with `COLI_TIER_*_MB`) | loader — **only the `ram` list** (prefetch-warm, capped at 256 entries) | `{version: 1, vram: [[layer, expert]…], ram: […]}` |
 | `route_stats.json` | `Model` at Drop (`COLI_ROUTE_STATS_PERSIST`), seeded by `galactic` | loader — warm-start | `{tag, hist, heat, coact, learn}`; `learn` is the bandit/Q policy |
 | `plan.json` | `peregrine compile-plan` | loader, consumed atomically | `{version: 1, automaton?, macrostates?, schedule?, tiers?, learn?}` |
-| `kernel_tuning.json` | *(planned)* — `WmmaTuner` has the (de)serializers but no code path writes/reads the file yet | — | `{version: 1, rows: […]}` |
+| `kernel_tuning.json` | `WmmaTuner` persist (GPU WMMA tile tuning) | loader at load | `{version: 1, rows: […]}` |
+| `topic_profiles.json` | offline/topic tooling | loader — seeds per-`TokenClass` residency steering (`COLI_TOPIC_ROUTING`) | per-class expert profiles |
+| `model_paths.json` | `peregrine-reshard --layer-drive` | loader — shard→device mapping for multi-drive containers | layer→drive directory list |
+| `expert_bounds.json` | `peregrine-skipbound --out` | `peregrine-skipbound --bounds` (measurement only, not the runtime) | per-expert contribution bounds |
 
-**Config-tag guards.** The tag is
+### Config-tag guards
+
+The tag is
 `L{n_layers}E{n_experts}H{hidden}I{moe_inter}D{first_dense}V{vocab}` (e.g.
 `L5E8H128I32D3V256`). `automaton.json`, `macrostates.json`, the `hist` part of
 `route_stats.json`, and the automaton/macrostate parts of `plan.json` are

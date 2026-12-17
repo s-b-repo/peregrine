@@ -36,6 +36,7 @@ corpus pass — see the [CLI reference](cli-peregrine.md#galactic-model-dir-corp
 | `--method <m>` | `cluster` | ordering method: `cluster`/`greedy`, `louvain`/`community`, `spectral`, `hilbert` |
 | `--optimize` | off | refine each layer's order with 2-opt local search |
 | `--apply` | off | physically rewrite `model.safetensors` in schedule order |
+| `--compress zstd` | off | with `--apply`: also re-encode routed-expert payloads as zstd while they pass through memory (loader decompresses per tensor) |
 | `--help` / `-h` | | usage |
 
 There are no tier flags on this binary — tier placement (`tiers.json`) is
@@ -127,6 +128,11 @@ peregrine dump-routes "$COLI_MODEL" routes.json 512 --text corpus.txt  # trace t
 peregrine-prune "$COLI_MODEL" --trace routes.json --dry-run
 peregrine-prune "$COLI_MODEL" /path/glm52_pruned25 --trace routes.json
 ```
+
+Flags: `--frac <f>` fraction of each layer's experts to drop (default 0.25),
+`--keep-min <n>` floor on surviving experts per layer (default: top-k),
+`--shard-gb <f>` output shard size in GiB (default 4), `--force` to proceed
+past the safety warning above 25% dropped.
 
 ### What it buys, and what it does not
 

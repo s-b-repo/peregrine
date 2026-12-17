@@ -37,6 +37,7 @@ use parking_lot::Mutex;
 use peregrine_core::config::Cfg;
 use peregrine_core::{durable, note_advisory_err, Context, Error};
 use peregrine_model::{KvDtype, KvExport, KvLayerExport, Model, SeqKv};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -50,6 +51,19 @@ const VERSION: u32 = 1;
 /// directory scan on every boot, and cap budget, so it must save a prefill
 /// long enough to notice ("after long prefill" in ds4's trigger list).
 const KV_STORE_MIN_TOKENS: usize = 256;
+
+/// Bounded memory for remembered evicted heads (see `IndexState`): 4096
+/// fingerprints are a few tens of KiB, and a head evicted longer ago than
+/// that is cold enough that forgetting it costs at most one uncounted
+/// redemand.
+const EVICTED_HEAD_MAX: usize = 4096;
+
+/// Cap on the demand map, cleared wholesale past this many heads. The map
+/// only feeds the save gate, so losing every count at once is acceptable —
+/// a head must simply re-earn its demand — and bounding it keeps a
+/// long-running server's memory independent of how many distinct prompt
+/// heads it has ever been probed with.
+const DEMAND_MAP_MAX: usize = 65_536;
 
 /// FNV-1a-64 — inline because `peregrine-serve` adds no dependency for eight
 /// lines, and because this is a corruption tripwire and a dedup key, not
@@ -80,6 +94,19 @@ fn save_len(n: usize, trim: usize, align: usize) -> usize {
 /// Longest shared prefix of two token streams.
 fn common_prefix(a: &[i32], b: &[i32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Fingerprint of a prompt head: the first 64 token ids, each hashed in
+/// little-endian via the same `fnv1a64` the container fingerprint uses.
+/// Demand and evicted-head bookkeeping key on this — deliberately a head,
+/// not the whole prompt, because a growing session's later saves extend
+/// the same opening and should inherit the head's demonstrated demand.
+fn head_fp(tokens: &[i32]) -> u64 {
+    let mut h = FNV_OFFSET;
+    for &t in &tokens[..tokens.len().min(64)] {
+        h = fnv1a64(h, &t.to_le_bytes());
+    }
+    h
 }
 
 /// Fingerprint the loaded shard set, including files resolved by model_paths.json.
@@ -116,6 +143,7 @@ fn dtype_tag(dt: KvDtype) -> u32 {
     match dt {
         KvDtype::F32 => 0,
         KvDtype::F16 => 1,
+        KvDtype::F8 => 2,
     }
 }
 
@@ -123,6 +151,7 @@ fn dtype_from_tag(t: u32) -> Option<KvDtype> {
     match t {
         0 => Some(KvDtype::F32),
         1 => Some(KvDtype::F16),
+        2 => Some(KvDtype::F8),
         _ => None,
     }
 }
@@ -221,6 +250,45 @@ struct IndexEntry {
     bytes: u64,
 }
 
+/// The shared index and its selective-promotion bookkeeping, behind the one
+/// lock the writer thread already shares. Demand counts in `best_match_len`
+/// (which takes `&self`, so its mutation needs interior access) and evictions
+/// are recorded in `index_committed` (which runs on the writer thread with
+/// only a `WriterCtx`), so both belong here beside the entries rather than
+/// on `KvSessionStore` — reusing the existing lock instead of adding a
+/// second one whose ordering against the index lock would need care.
+struct IndexState {
+    entries: Vec<IndexEntry>,
+    /// Lookup demand per prompt head (`head_fp`), counting probe and load
+    /// calls — see `note_demand`.
+    demands: HashMap<u64, u32>,
+    /// Heads evicted at the byte cap, oldest first, capped at
+    /// `EVICTED_HEAD_MAX`; `evicted_set` is the same heads for membership.
+    evicted_heads: VecDeque<u64>,
+    evicted_set: HashSet<u64>,
+    /// Cap evictions recorded writer-side. Entries a longer covering save
+    /// supersedes are dedup, not evictions, and are not counted here.
+    evictions: u64,
+}
+
+/// Counters for `/metrics`: the store snapshots this and stays
+/// transport-agnostic. `hits` is the historical `loaded` counter and
+/// `saves` the historical `saved` one, reused rather than duplicated —
+/// see [`KvSessionStore::stats`], which the `/metrics` handler calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvStoreStats {
+    pub lookups: u64,
+    /// Prompt positions actually handed back by restores — the bytes a
+    /// restored prefix did not have to re-prefill.
+    pub tokens_restored: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub saves: u64,
+    pub saves_skipped_demand: u64,
+    pub evictions: u64,
+    pub redemands_after_eviction: u64,
+}
+
 /// The store: a directory of `.pgkv` checkpoints plus an in-memory token
 /// index, LRU-ordered (scan order = mtime at boot, touched entries move to the
 /// back, eviction pops the front). The index is shared with the writer thread
@@ -233,7 +301,7 @@ pub struct KvSessionStore {
     fingerprint: u64,
     dtype: KvDtype,
     cfg: Cfg,
-    entries: Arc<Mutex<Vec<IndexEntry>>>,
+    entries: Arc<Mutex<IndexState>>,
     /// The write path's inputs, kept for the synchronous mode; the writer
     /// thread owns a clone sharing the same `entries`.
     ctx: WriterCtx,
@@ -255,6 +323,26 @@ pub struct KvSessionStore {
     /// Checkpoints declined because the writer was still busy with the previous
     /// one — each was an optimization forgone, never an error.
     pub dropped_busy: u64,
+    /// `COLI_KV_STORE_MIN_DEMAND` (0 = historical always-save): a prefix is
+    /// written only once its head has been looked up at least this many
+    /// times — selective promotion, so one-off long prompts do not spend
+    /// disk writes and cap budget. Set from the environment in `from_env`;
+    /// `open` keeps the 0 default its historical callers rely on.
+    min_demand: usize,
+    /// `COLI_KV_STORE_MAX_LOAD_TOKENS` (0 = unlimited, historical): cap how
+    /// many stored tokens one restore may hand back; the caller re-prefills
+    /// the tail. Bounds restore size per request.
+    max_load_tokens: usize,
+    /// `load_longest` calls and the misses among them (`best_match_len`
+    /// probes count as demand only, not lookups); hits are `loaded` above.
+    lookups: u64,
+    misses: u64,
+    /// Saves the demand gate declined. Distinct from a covered dedup skip:
+    /// the prefix was worth writing, it simply had not been demanded yet.
+    saves_skipped_demand: u64,
+    /// Misses whose head matches a previously evicted entry: evidence the
+    /// cap evicted something still wanted.
+    redemands_after_eviction: u64,
 }
 
 /// Work for the writer thread.
@@ -277,7 +365,7 @@ struct WriterCtx {
     dtype: KvDtype,
     cfg: Cfg,
     cap_bytes: u64,
-    entries: Arc<Mutex<Vec<IndexEntry>>>,
+    entries: Arc<Mutex<IndexState>>,
 }
 
 impl KvSessionStore {
@@ -286,6 +374,10 @@ impl KvSessionStore {
     /// advisory, never a fatal: a broken store must not take serving down).
     /// `COLI_KV_STORE_MB` caps the directory (default 16384); ds4's suffix
     /// trim is `COLI_KV_STORE_TRIM` (default 32 tokens).
+    /// `COLI_KV_STORE_MIN_DEMAND` (default 0 = always save) gates saves on
+    /// demonstrated lookup demand for the prompt head, and
+    /// `COLI_KV_STORE_MAX_LOAD_TOKENS` (default 0 = unlimited) budgets how
+    /// many stored tokens one restore may return.
     pub fn from_env(model: &Model, align: usize) -> Option<KvSessionStore> {
         let dir = std::env::var("COLI_KV_STORE_DIR").ok()?;
         let dir = PathBuf::from(dir.trim());
@@ -304,6 +396,14 @@ impl KvSessionStore {
             std::env::var("COLI_KV_STORE_SYNC").ok().as_deref(),
             Some("1") | Some("true")
         );
+        let min_demand = std::env::var("COLI_KV_STORE_MIN_DEMAND")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let max_load_tokens = std::env::var("COLI_KV_STORE_MAX_LOAD_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         match KvSessionStore::open(
             &dir,
             model,
@@ -312,7 +412,13 @@ impl KvSessionStore {
             align,
             sync,
         ) {
-            Ok(s) => Some(s),
+            Ok(mut s) => {
+                // `open` keeps the historical callers' zero defaults; the
+                // environment knobs land here, where they are read.
+                s.min_demand = min_demand;
+                s.max_load_tokens = max_load_tokens;
+                Some(s)
+            }
             Err(e) => {
                 note_advisory_err("kvstore open (disk KV disabled)", &e);
                 None
@@ -335,7 +441,13 @@ impl KvSessionStore {
             dtype: peregrine_model::kv_dtype(),
             cfg: model.cfg.clone(),
             cap_bytes,
-            entries: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(IndexState {
+                entries: Vec::new(),
+                demands: HashMap::new(),
+                evicted_heads: VecDeque::new(),
+                evicted_set: HashSet::new(),
+                evictions: 0,
+            })),
         };
         let mut s = KvSessionStore {
             dir: dir.to_path_buf(),
@@ -353,6 +465,12 @@ impl KvSessionStore {
             loaded: 0,
             tokens_restored: 0,
             dropped_busy: 0,
+            min_demand: 0,
+            max_load_tokens: 0,
+            lookups: 0,
+            misses: 0,
+            saves_skipped_demand: 0,
+            redemands_after_eviction: 0,
         };
         s.scan()?;
         if !sync {
@@ -392,7 +510,7 @@ impl KvSessionStore {
         found.sort();
         for (_, path) in found {
             match self.read_header(&path) {
-                Ok(Some((tokens, bytes))) => self.entries.lock().push(IndexEntry {
+                Ok(Some((tokens, bytes))) => self.entries.lock().entries.push(IndexEntry {
                     path,
                     tokens,
                     bytes,
@@ -479,33 +597,96 @@ impl KvSessionStore {
     /// I/O — the cheap probe `PrefixStore` uses to decide whether reading a
     /// checkpoint can beat what memory already has.
     pub fn best_match_len(&self, prompt: &[i32]) -> usize {
+        self.note_demand(prompt);
         let cap = prompt.len().saturating_sub(1);
         self.entries
             .lock()
+            .entries
             .iter()
             .map(|e| common_prefix(&e.tokens, prompt).min(cap))
             .max()
             .unwrap_or(0)
     }
 
+    /// Record one lookup demand for `prompt`'s head. Demand counts lookup
+    /// calls: this probe and `load_longest` each count one, so an admission
+    /// that probes then loads records two for the same turn, while a
+    /// probe-only admission records one. The save gate compares with `>=`,
+    /// so the default `COLI_KV_STORE_MIN_DEMAND=0` keeps the historical
+    /// always-save behavior, and `=2` persists only prefixes demonstrated
+    /// repeatedly — for a head not yet on disk that means, in practice, a
+    /// second-turn prefix. Takes `&self` because `best_match_len` does; the
+    /// map lives in the shared `IndexState` lock for that reason.
+    fn note_demand(&self, prompt: &[i32]) {
+        let fp = head_fp(prompt);
+        let mut state = self.entries.lock();
+        // Bounded memory: past the cap the whole map clears. It only feeds
+        // the gate, so a cleared head simply re-earns its demand.
+        if state.demands.len() > DEMAND_MAP_MAX {
+            state.demands.clear();
+        }
+        let demand = state.demands.entry(fp).or_insert(0);
+        *demand = demand.saturating_add(1);
+    }
+
     /// Restore the longest stored prefix of `prompt`, capped (like the
     /// in-memory cache) at `prompt.len() - 1` so prefill still runs for at
     /// least one position. Every failure is an advisory and a `None` — the
     /// request then cold-prefills, which is always correct.
+    ///
+    /// When `COLI_KV_STORE_MAX_LOAD_TOKENS` is set, the restored prefix is
+    /// further truncated to that budget: truncation only narrows the cache
+    /// view handed back, and the caller re-prefills the tail
+    /// (`prompt[n..]`) through the normal prefill path, so a budget below
+    /// the stored length costs prefill work, never correctness.
     pub fn load_longest(&mut self, prompt: &[i32]) -> Option<(SeqKv, usize)> {
+        self.note_demand(prompt);
+        self.lookups += 1;
+        let mut hit = self.load_longest_inner(prompt);
+        if self.max_load_tokens > 0 {
+            if let Some((kv, n)) = hit.as_mut() {
+                if *n > self.max_load_tokens {
+                    kv.truncate(self.max_load_tokens);
+                    *n = self.max_load_tokens;
+                }
+            }
+        }
+        match &hit {
+            // `tokens_restored` counts what was actually handed back, i.e.
+            // after any budget truncation above — not what the file held.
+            Some((_, n)) => self.tokens_restored += *n as u64,
+            None => {
+                self.misses += 1;
+                // A miss for a head the cap evicted is a redemand: still
+                // wanted, no longer served. Hits for that head (a longer
+                // covering entry) do not count — only the miss path does.
+                if self.entries.lock().evicted_set.contains(&head_fp(prompt)) {
+                    self.redemands_after_eviction += 1;
+                }
+            }
+        }
+        hit
+    }
+
+    /// The restore proper: candidate pick, file read, LRU touch. The
+    /// wrapper above owns demand, the load budget, and hit/miss accounting,
+    /// so every exit here — empty prompt, no candidate, short match, torn
+    /// file — is counted exactly once by the caller.
+    fn load_longest_inner(&mut self, prompt: &[i32]) -> Option<(SeqKv, usize)> {
         let cap = prompt.len().checked_sub(1)?;
         // Pick the candidate under the lock, read its file outside it: the writer
         // thread indexes and evicts under the same lock, and a multi-hundred-MB
         // file read must not hold it. The index can shift while the file is read,
         // so the touch/remove below re-finds by path and shrugs if it's gone.
         let (path, n) = {
-            let entries = self.entries.lock();
-            let (idx, n) = entries
+            let state = self.entries.lock();
+            let (idx, n) = state
+                .entries
                 .iter()
                 .enumerate()
                 .map(|(i, e)| (i, common_prefix(&e.tokens, prompt).min(cap)))
                 .max_by_key(|&(_, n)| n)?;
-            (entries[idx].path.clone(), n)
+            (state.entries[idx].path.clone(), n)
         };
         if n < self.align.max(2) {
             return None;
@@ -514,24 +695,21 @@ impl KvSessionStore {
             Ok(hit) => {
                 if hit.is_some() {
                     // LRU touch: survivors of eviction are the ones being used.
-                    let mut entries = self.entries.lock();
-                    if let Some(idx) = entries.iter().position(|e| e.path == path) {
-                        let e = entries.remove(idx);
-                        entries.push(e);
+                    let mut state = self.entries.lock();
+                    if let Some(idx) = state.entries.iter().position(|e| e.path == path) {
+                        let e = state.entries.remove(idx);
+                        state.entries.push(e);
                     }
                     self.loaded += 1;
-                    if let Some((_, n)) = hit {
-                        self.tokens_restored += n as u64;
-                    }
                 }
                 hit
             }
             Err(e) => {
                 note_advisory_err("kvstore load (cold prefill instead)", &e);
                 // Whatever is wrong with the file will be wrong next time too.
-                let mut entries = self.entries.lock();
-                if let Some(idx) = entries.iter().position(|e| e.path == path) {
-                    entries.remove(idx);
+                let mut state = self.entries.lock();
+                if let Some(idx) = state.entries.iter().position(|e| e.path == path) {
+                    state.entries.remove(idx);
                 }
                 None
             }
@@ -654,10 +832,30 @@ impl KvSessionStore {
         if self
             .entries
             .lock()
+            .entries
             .iter()
             .any(|e| e.tokens.len() >= n && e.tokens.starts_with(tokens))
         {
             return;
+        }
+        // Selective promotion, after the dedup checks above so a covered
+        // re-save neither writes nor counts as demand-skipped: a head that
+        // has not been looked up enough times has not demonstrated it will
+        // be reused, so it does not earn a disk write. Checked before the
+        // `export_prefix` copy below so a skip pays no serialize work.
+        // `min_demand == 0` disables the gate entirely (historical).
+        if self.min_demand > 0 {
+            let demand = self
+                .entries
+                .lock()
+                .demands
+                .get(&head_fp(tokens))
+                .copied()
+                .unwrap_or(0);
+            if (demand as usize) < self.min_demand {
+                self.saves_skipped_demand += 1;
+                return;
+            }
         }
         if self.sync_writes {
             // The historical path, kept as the A/B control arm and operator
@@ -816,11 +1014,30 @@ impl KvSessionStore {
 
     /// Bytes currently indexed on disk.
     pub fn resident_bytes(&self) -> u64 {
-        self.entries.lock().iter().map(|e| e.bytes).sum()
+        self.entries.lock().entries.iter().map(|e| e.bytes).sum()
     }
 
     pub fn entry_count(&self) -> usize {
-        self.entries.lock().len()
+        self.entries.lock().entries.len()
+    }
+
+    /// Snapshot of the store counters for `/metrics` wiring. `hits` reuses
+    /// `loaded` and `saves` reuses `saved` — the counters serving already
+    /// logs — so this adds only the genuinely new ones: lookups/misses
+    /// from `load_longest`, demand-gate skips from `save`, cap evictions
+    /// recorded writer-side in the shared index, and post-eviction
+    /// redemands.
+    pub fn stats(&self) -> KvStoreStats {
+        KvStoreStats {
+            tokens_restored: self.tokens_restored,
+            lookups: self.lookups,
+            hits: self.loaded,
+            misses: self.misses,
+            saves: self.saved,
+            saves_skipped_demand: self.saves_skipped_demand,
+            evictions: self.entries.lock().evictions,
+            redemands_after_eviction: self.redemands_after_eviction,
+        }
     }
 }
 
@@ -867,6 +1084,28 @@ fn writer_loop(ctx: WriterCtx, rx: std::sync::mpsc::Receiver<WriterMsg>) {
     }
 }
 
+/// Remember a cap-evicted entry's head so a later miss for it counts as a
+/// redemand. The entry's stored tokens are at hand here, so no fingerprint
+/// needed storing on the entry itself (and the on-disk format is unchanged).
+/// A head already tracked stays tracked once: the set is the authority, and
+/// a duplicate queue entry would let a front-pop remove it from the set
+/// while the duplicate still sat in the queue.
+fn record_evicted_head(state: &mut IndexState, tokens: &[i32]) {
+    state.evictions += 1;
+    let fp = head_fp(tokens);
+    if state.evicted_set.insert(fp) {
+        state.evicted_heads.push_back(fp);
+        while state.evicted_heads.len() > EVICTED_HEAD_MAX {
+            match state.evicted_heads.pop_front() {
+                Some(old) => {
+                    state.evicted_set.remove(&old);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 /// Post-commit index bookkeeping, writer-side: replace any same-path row (a
 /// racing save of the identical prefix commits to the same filename), drop
 /// entries the new one strictly covers, append, and evict LRU-first to the cap
@@ -877,21 +1116,25 @@ fn index_committed(ctx: &WriterCtx, entry: IndexEntry, tokens: &[i32]) {
     let n = tokens.len();
     let mut victims: Vec<PathBuf> = Vec::new();
     {
-        let mut entries = ctx.entries.lock();
-        entries.retain(|e| e.path != entry.path);
+        let mut state = ctx.entries.lock();
+        state.entries.retain(|e| e.path != entry.path);
         let mut i = 0;
-        while i < entries.len() {
-            if entries[i].tokens.len() < n && tokens.starts_with(&entries[i].tokens) {
-                victims.push(entries.remove(i).path);
+        while i < state.entries.len() {
+            // Superseded by a longer entry serving the same head: dedup, not
+            // an eviction — nothing still wanted was lost, so neither the
+            // eviction count nor the evicted-head memory learns from it.
+            if state.entries[i].tokens.len() < n && tokens.starts_with(&state.entries[i].tokens) {
+                victims.push(state.entries.remove(i).path);
             } else {
                 i += 1;
             }
         }
-        entries.push(entry);
-        let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
-        while total > ctx.cap_bytes && entries.len() > 1 {
-            let victim = entries.remove(0);
+        state.entries.push(entry);
+        let mut total: u64 = state.entries.iter().map(|e| e.bytes).sum();
+        while total > ctx.cap_bytes && state.entries.len() > 1 {
+            let victim = state.entries.remove(0);
             total = total.saturating_sub(victim.bytes);
+            record_evicted_head(&mut state, &victim.tokens);
             victims.push(victim.path);
         }
     }
@@ -1049,7 +1292,7 @@ mod tests {
         store.flush();
 
         // Flip one payload byte in the checkpoint on disk.
-        let path = store.entries.lock()[0].path.clone();
+        let path = store.entries.lock().entries[0].path.clone();
         let mut bytes = std::fs::read(&path)?;
         let mid = bytes.len() / 2;
         bytes[mid] ^= 0x40;
@@ -1191,6 +1434,184 @@ mod tests {
             fresh.load_longest(&prompt).is_some(),
             "an async-mode store must read a sync-mode checkpoint (same format, same index rules)"
         );
+        std::fs::remove_dir_all(&mdir)?;
+        std::fs::remove_dir_all(&sdir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn min_demand_gate_skips_until_the_head_is_demanded_twice() -> Result<(), Error> {
+        // Selective promotion: with MIN_DEMAND=2 a long prefix looked up
+        // only once earns no disk write; a second lookup demand admits it.
+        // The first demand here is a `best_match_len` probe (demand counts
+        // lookup calls, probe included), the second a `load_longest`.
+        let mdir = tiny_dir("mindemand")?;
+        let sdir = store_dir("mindemand")?;
+        let model = peregrine_model::Model::load(&mdir)?;
+        let prompt = long_prompt();
+        let mut live = SeqKv::new(&model.cfg);
+        model.forward_prefill_seq(&prompt, &mut live, 0)?;
+
+        let mut store = KvSessionStore::open(&sdir, &model, 1 << 30, 32, 64, false)?;
+        store.min_demand = 2;
+        assert_eq!(
+            store.best_match_len(&prompt),
+            0,
+            "an empty store matches nothing"
+        );
+        store.save(&prompt, &live);
+        store.flush();
+        assert_eq!(
+            store.entry_count(),
+            0,
+            "one lookup demand does not earn a write"
+        );
+        assert_eq!(store.stats().saves_skipped_demand, 1);
+        assert_eq!(store.saved, 0);
+
+        assert!(
+            store.load_longest(&prompt).is_none(),
+            "still nothing stored to restore"
+        );
+        store.save(&prompt, &live);
+        store.flush();
+        assert_eq!(
+            store.entry_count(),
+            1,
+            "the second demand admits the prefix"
+        );
+        assert_eq!(store.stats().saves, 1);
+        assert_eq!(
+            store.stats().saves_skipped_demand,
+            1,
+            "the admitted save is not a skip"
+        );
+        std::fs::remove_dir_all(&mdir)?;
+        std::fs::remove_dir_all(&sdir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn max_load_tokens_truncates_the_restored_prefix() -> Result<(), Error> {
+        // Budgeted restore: a 512-token stored prefix handed back under a
+        // 300-token load budget comes back as exactly 300, the returned
+        // count and the cache view in agreement (the caller re-prefills
+        // the tail through the normal path).
+        let mdir = tiny_dir("maxload")?;
+        let sdir = store_dir("maxload")?;
+        let model = peregrine_model::Model::load(&mdir)?;
+        let prompt: Vec<i32> = (0..512).map(|k| (k * 3 + 1) % 32).collect();
+        let mut live = SeqKv::new(&model.cfg);
+        model.forward_prefill_seq(&prompt, &mut live, 0)?;
+
+        let mut store = KvSessionStore::open(&sdir, &model, 1 << 30, 0, 1, false)?;
+        store.save(&prompt, &live);
+        store.flush();
+        assert_eq!(store.entry_count(), 1, "the 512-token prefix was stored");
+
+        // Extend the prompt so the `len - 1` restore cap does not itself
+        // trim the stored 512 before the budget gets to it.
+        let mut extended = prompt.clone();
+        extended.extend_from_slice(&[7, 8, 9, 10, 11, 12, 13, 14]);
+        store.max_load_tokens = 300;
+        let (kv, n) = store
+            .load_longest(&extended)
+            .ok_or_else(|| Error::Format("expected a disk hit".into()))?;
+        assert_eq!(n, 300);
+        assert_eq!(kv.len(), 300);
+        assert_eq!(
+            store.tokens_restored, 300,
+            "restored counts the truncated hand-back, not the stored length"
+        );
+        std::fs::remove_dir_all(&mdir)?;
+        std::fs::remove_dir_all(&sdir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stats_count_lookups_hits_misses_and_saves() -> Result<(), Error> {
+        let mdir = tiny_dir("stats")?;
+        let sdir = store_dir("stats")?;
+        let model = peregrine_model::Model::load(&mdir)?;
+        let prompt = long_prompt();
+        let mut live = SeqKv::new(&model.cfg);
+        model.forward_prefill_seq(&prompt, &mut live, 0)?;
+
+        let mut store = KvSessionStore::open(&sdir, &model, 1 << 30, 32, 64, false)?;
+        assert!(
+            store.load_longest(&prompt).is_none(),
+            "nothing stored yet: a miss"
+        );
+        let st = store.stats();
+        assert_eq!((st.lookups, st.hits, st.misses, st.saves), (1, 0, 1, 0));
+
+        store.save(&prompt, &live);
+        store.flush();
+        let (kv, n) = store
+            .load_longest(&prompt)
+            .ok_or_else(|| Error::Format("expected a disk hit".into()))?;
+        assert_eq!(kv.len(), n);
+
+        // A prompt sharing no opening token with the stored entry misses.
+        let other: Vec<i32> = (0..400).map(|_| 31).collect();
+        assert!(store.load_longest(&other).is_none());
+        let st = store.stats();
+        assert_eq!((st.lookups, st.hits, st.misses, st.saves), (3, 1, 2, 1));
+        assert_eq!(st.saves_skipped_demand, 0);
+        assert_eq!(st.evictions, 0);
+        assert_eq!(st.redemands_after_eviction, 0);
+        assert_eq!(store.tokens_restored, n as u64);
+        std::fs::remove_dir_all(&mdir)?;
+        std::fs::remove_dir_all(&sdir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_evicted_head_redemands_only_on_a_later_miss() -> Result<(), Error> {
+        // Cap-eviction memory: after `b` evicts `a`, looking `a` up again is
+        // a miss that redemands the evicted head; a never-seen prompt's miss
+        // (and a hit on the survivor) is not a redemand.
+        let mdir = tiny_dir("redemand")?;
+        let sdir = store_dir("redemand")?;
+        let model = peregrine_model::Model::load(&mdir)?;
+        let a = long_prompt();
+        let mut b = long_prompt();
+        b[10] = 0; // a[10] is 31, so the two prompts diverge at position 10
+        let mut kv_a = SeqKv::new(&model.cfg);
+        model.forward_prefill_seq(&a, &mut kv_a, 0)?;
+        let mut kv_b = SeqKv::new(&model.cfg);
+        model.forward_prefill_seq(&b, &mut kv_b, 0)?;
+
+        // Cap below two entries: saving the second evicts the first (LRU).
+        let mut store = KvSessionStore::open(&sdir, &model, 1, 32, 64, false)?;
+        store.save(&a, &kv_a);
+        store.flush();
+        store.save(&b, &kv_b);
+        store.flush();
+        assert_eq!(store.entry_count(), 1, "saving b evicted a");
+        assert_eq!(store.stats().evictions, 1);
+
+        assert!(
+            store.load_longest(&a).is_none(),
+            "a diverges from the survivor at token 10: a miss"
+        );
+        let st = store.stats();
+        assert_eq!(st.misses, 1);
+        assert_eq!(st.redemands_after_eviction, 1);
+
+        let unseen: Vec<i32> = (0..400).map(|_| 31).collect();
+        assert!(store.load_longest(&unseen).is_none());
+        let st = store.stats();
+        assert_eq!(st.misses, 2);
+        assert_eq!(
+            st.redemands_after_eviction, 1,
+            "a never-seen prompt is not a redemand"
+        );
+
+        assert!(store.load_longest(&b).is_some(), "the survivor still hits");
+        let st = store.stats();
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.redemands_after_eviction, 1, "a hit is not a redemand");
         std::fs::remove_dir_all(&mdir)?;
         std::fs::remove_dir_all(&sdir)?;
         Ok(())

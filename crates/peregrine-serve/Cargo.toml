@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-serve"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "peregrine OpenAI-compatible HTTP server (axum/tokio): /v1/chat/completions with SSE streaming"
@@ -24,11 +25,11 @@ peregrine-core = { path = "../peregrine-core" }
 # workspace-path form as every other dependency here.
 peregrine-io = { path = "../peregrine-io" }
 peregrine-token = { path = "../peregrine-token" }
-parking_lot = "0.13"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "net", "process", "io-util", "time"] }
-axum = "0.8"
-tokio-stream = "0.1"
-serde = { version = "1", features = ["derive"] }
+parking_lot.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "sync", "net", "process", "io-util", "time"] }
+axum.workspace = true
+tokio-stream.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 

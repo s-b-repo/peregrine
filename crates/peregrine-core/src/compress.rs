@@ -83,6 +83,21 @@ pub fn decode(
             Ok(payload.to_vec())
         }
         Compression::Zstd => {
+            // Expansion pre-check: `orig_len` sizes the output allocation
+            // below, and it comes from the same header as the payload — a
+            // tiny frame declaring gigabytes must be refused before it is
+            // allocated, not discovered by the OOM killer. The cap is
+            // 1024× payload plus 16 MiB slack: far above any real tensor
+            // ratio (weights are near-incompressible), while still admitting
+            // legitimately RLE-friendly payloads (8 MiB of zeros is a ~200-byte
+            // frame — a >10⁴× ratio the slack absorbs).
+            let cap = payload.len().saturating_mul(1024).saturating_add(16 << 20);
+            if orig_len > cap {
+                return Err(Error::Format(format!(
+                    "zstd decompressed length {orig_len} exceeds the {cap}-byte cap for a {}-byte payload",
+                    payload.len()
+                )));
+            }
             // Bounded decode: the frame header is attacker/corruption-controlled,
             // so a few KB can expand to hundreds of GB. Reading at most
             // `orig_len + 1` caps memory while still detecting an overrun (the

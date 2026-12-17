@@ -101,6 +101,71 @@ pub fn f8e4m3_to_f32(b: u8) -> f32 {
     f32::from_bits(u)
 }
 
+/// f32 → OCP FP8 E4M3: round-to-nearest-even, saturating. The encoder
+/// [`f16_to_f32`]'s sibling needs for anything that *stores* e4m3 (the KV
+/// cache's `COLI_KV_DTYPE=f8`), written to the same IEEE rule as
+/// [`f32_to_f16`]: truncation would bias every stored latent toward zero,
+/// and a KV row is re-read thousands of times, so a systematic bias
+/// compounds where a rounding error cancels.
+///
+/// Saturation, not overflow-to-NaN: e4m3 has no infinity, and the encoding
+/// above ±448 (and the `man == 0b111` code at the top exponent) is NaN in
+/// the OCP FN variant — letting a merely-large latent become NaN would
+/// poison every dot it touches, where clamping to ±448 (`S.1111.110`) keeps
+/// the error bounded. NaN input stays NaN (`S.1111.111`). Subnormals are
+/// encoded exactly on the 2^-9 grid rather than flushed, mirroring
+/// `f32_to_f16`.
+#[inline]
+pub fn f32_to_f8e4m3(v: f32) -> u8 {
+    let x = v.to_bits();
+    let sign = ((x >> 24) & 0x80) as u8;
+    if v.is_nan() {
+        return sign | 0x7F;
+    }
+    let a = v.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    if a > 448.0 {
+        return sign | 0x7E; // saturate to the largest finite e4m3
+    }
+    if a < 2f32.powi(-6) {
+        // Subnormal (or rounds up to the smallest normal): units of 2^-9,
+        // round-to-nearest-even on the exact scaled value. Scaling by a
+        // power of two is exact in f32, so this is the true RNE result.
+        let scaled = a * 512.0;
+        let base = scaled.floor();
+        let frac = scaled - base;
+        let mut units = base as u32;
+        let up = frac > 0.5 || (frac == 0.5 && units % 2 == 1);
+        if up {
+            units += 1;
+        }
+        // units == 8 is exactly the smallest normal (exp 1, man 0 = 0x08).
+        return sign | (units as u8).min(0x08);
+    }
+    // Normal: 3-bit significand, round-to-nearest-even on the dropped bits.
+    let exp32 = ((x >> 23) & 0xFF) as i32 - 127;
+    let mut exp = exp32 + 7; // e4m3 field, bias 7
+    let man7 = (x >> 20) & 0x7;
+    let dropped = x & 0x000F_FFFF;
+    let half = 0x0008_0000;
+    let up = dropped > half || (dropped == half && man7 % 2 == 1);
+    let mut man = man7 + u32::from(up);
+    if man == 8 {
+        man = 0;
+        exp += 1;
+    }
+    if exp >= 0xF && man == 7 {
+        // Would round up into the NaN encoding; saturate instead.
+        return sign | 0x7E;
+    }
+    if exp > 0xF {
+        return sign | 0x7E;
+    }
+    sign | (((exp as u8) & 0xF) << 3) | (man as u8)
+}
+
 /// IEEE float16 → f32. Direct port of `f16_to_f32` in `c/st.h`, including the
 /// subnormal-renormalization loop and inf/nan handling.
 #[inline]
@@ -290,5 +355,37 @@ mod tests {
             assert!(v > prev, "{b:#04x}: {v} not monotone after {prev}");
             prev = v;
         }
+    }
+
+    #[test]
+    fn f32_to_f8e4m3_round_trips_every_finite_encoding() {
+        // The exhaustive inverse property, mirroring the f16 round trip:
+        // encoding a decoded e4m3 value must reproduce its bits exactly.
+        // A spot-check cannot see a rounding-mode error in one binade;
+        // walking all 256 encodings can, and it is cheap.
+        for b in 0u16..=0xFF {
+            let b = b as u8;
+            let v = f8e4m3_to_f32(b);
+            let enc = f32_to_f8e4m3(v);
+            if v.is_nan() {
+                assert_eq!(enc, b, "{b:#04x}: NaN must stay the NaN encoding");
+            } else {
+                assert_eq!(enc, b, "{b:#04x}: {v} re-encoded to {enc:#04x}");
+            }
+        }
+        // Saturation past the top finite value, both signs; NaN stays NaN;
+        // zeros keep their sign; the smallest subnormal drains to zero.
+        assert_eq!(f32_to_f8e4m3(449.0), 0x7E);
+        assert_eq!(f32_to_f8e4m3(1.0e30), 0x7E);
+        assert_eq!(f32_to_f8e4m3(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_f8e4m3(-1.0e30), 0xFE);
+        assert_eq!(f32_to_f8e4m3(f32::NAN), 0x7F);
+        assert_eq!(f32_to_f8e4m3(-0.0), 0x80);
+        assert_eq!(f32_to_f8e4m3(2f32.powi(-10)), 0x00); // half of 2^-9, ties to even (0)
+        assert_eq!(f32_to_f8e4m3(3.0 * 2f32.powi(-10)), 0x02); // 1.5 units, ties to even (2)
+                                                               // Round-to-nearest-even at a normal boundary: 1.0625 is exactly
+                                                               // halfway between e4m3 1.0 (man 0) and 1.125 (man 1) -> even (1.0).
+        assert_eq!(f32_to_f8e4m3(1.0625), f32_to_f8e4m3(1.0));
+        assert_eq!(f32_to_f8e4m3(1.1875), f32_to_f8e4m3(1.25)); // tie -> even man 2
     }
 }

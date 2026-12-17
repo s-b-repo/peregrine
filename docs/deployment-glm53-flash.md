@@ -99,7 +99,9 @@ the same box: 0.064–0.067 tok/s at 11.3 GB/token.)
 For the quality gate, dump a teacher-forcing reference from transformers
 (needs a version carrying `glm5_next`; the pattern is
 `scripts/qwen-parity-reference.py`) and run
-`peregrine flip-rate <container> --reference-json <dump> --text <corpus>`.
+`peregrine flip-rate <container> --reference-json <dump>` (the reference
+carries its own token ids, so `--text` is rejected alongside it — see the
+flip-rate section of [the CLI reference](cli-peregrine.md)).
 **Not runnable on this box**: teacher-forcing the 330B reference needs the
 bf16/FP8 model resident, far beyond 32 GB RAM — it needs a big-RAM host or a
 layer-at-a-time offline comparer (future work).

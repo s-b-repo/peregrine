@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """bump-manifest.py — set the project's version string to match a release tag.
 
-Usage:  python3 scripts/bump-manifest.py 1.2.3   (no leading 'v')
+Usage:  python3 .github/release/bump-manifest.py 1.2.3   (no leading 'v')
 
 Best-effort and language-aware: updates whichever common manifests exist, prints
 each file it changed (one per line), and exits 0 even when nothing matched so a
@@ -96,8 +96,8 @@ if p.is_file():
     if n and out != txt:
         write(p, out)
 
-# --- VERSION / VERSION.txt ------------------------------------------------
-for name in ("VERSION", "VERSION.txt"):
+# --- VERSION / VERSION.txt / version.txt ----------------------------------
+for name in ("VERSION", "VERSION.txt", "version.txt"):
     p = Path(name)
     if p.is_file():
         if p.read_text(encoding="utf-8").strip() != version:
