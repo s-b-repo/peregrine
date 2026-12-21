@@ -108,7 +108,35 @@ impl SubnextBridge {
                 err.trim()
             )));
         }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let planned = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !planned.contains("0 of 0 candidates") {
+            return Ok(planned);
+        }
+        // Episodic fallback: `dcr context-read` lazily materializes matching
+        // raw prose spans (e.g. "Remember that...") without polluting structured
+        // claim nodes in `Namespace::Node`.
+        let mut ev_cmd = Command::new(&self.dcr);
+        ev_cmd
+            .arg("--store")
+            .arg(&self.store)
+            .arg("--budget")
+            .arg(self.budget.to_string())
+            .arg("context-read")
+            .kill_on_drop(true)
+            .env_remove("PEREGRINE_API_KEY");
+        let ev_out = tokio::time::timeout(
+            Duration::from_secs(30),
+            run_worker(&mut ev_cmd, Some(query.as_bytes())),
+        )
+        .await;
+        let Ok(Ok(ev_output)) = ev_out else {
+            return Ok(planned);
+        };
+        if !ev_output.status.success() {
+            return Ok(planned);
+        }
+        let raw = String::from_utf8_lossy(&ev_output.stdout);
+        Ok(format_episodic_evidence(&raw).unwrap_or(planned))
     }
 
     pub(crate) async fn ingest_turn(&self, user: &str, assistant: &str) -> Result<(), Error> {
@@ -1147,6 +1175,43 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
     Ok(())
 }
 
+fn format_episodic_evidence(raw_json: &str) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let items: Vec<Value> = serde_json::from_str(trimmed).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["# ACTIVE CONTEXT (episodic evidence fallback)".to_string()];
+    for item in items {
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if text.is_empty() {
+            continue;
+        }
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("evid");
+        let span = item
+            .get("provenance")
+            .and_then(|p| p.get("path"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        match span {
+            Some(path) => lines.push(format!("[{id}] {text} · span={path}")),
+            None => lines.push(format!("[{id}] {text}")),
+        }
+    }
+    if lines.len() > 1 {
+        Some(lines.join("\n"))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1639,5 +1704,18 @@ mod tests {
         assert!(bad_penalty.is_err());
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn format_episodic_evidence_handles_prose_and_empty() {
+        assert_eq!(format_episodic_evidence(""), None);
+        assert_eq!(format_episodic_evidence("[]"), None);
+        assert_eq!(format_episodic_evidence("not json"), None);
+        let sample = r#"[{"version":1,"id":"evid_1","text":"Remember that codename is Kestrel-42.","score":2.0,"provenance":{"source":"subnext","path":"s_abc"}}]"#;
+        let out = format_episodic_evidence(sample);
+        assert_eq!(
+            out.as_deref(),
+            Some("# ACTIVE CONTEXT (episodic evidence fallback)\n[evid_1] Remember that codename is Kestrel-42. · span=s_abc")
+        );
     }
 }
