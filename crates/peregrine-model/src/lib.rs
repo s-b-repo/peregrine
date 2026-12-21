@@ -32,6 +32,7 @@ pub mod mlp;
 pub mod model;
 pub mod mtp;
 pub mod ngram;
+pub mod nina_stream;
 pub mod pinned;
 pub mod predeval;
 pub mod predict;
