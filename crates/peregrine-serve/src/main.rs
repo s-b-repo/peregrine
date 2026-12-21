@@ -24,6 +24,7 @@ mod memo;
 mod nina_modules;
 mod omni;
 mod parity;
+mod session_memory;
 mod sptc;
 mod status;
 mod tok;
@@ -85,6 +86,14 @@ struct Args {
     /// (the decoder's default, 0.55, when unset).
     #[arg(long, value_name = "P", requires = "nina_modules")]
     nina_threshold: Option<f64>,
+    /// Directory for durable conversation memory: one turn file per session
+    /// id, injectable into later prompts. Without it, each request is a
+    /// single turn and nothing is persisted.
+    #[arg(long, value_name = "DIR", requires = "nina_modules")]
+    nina_sessions: Option<PathBuf>,
+    /// Bytes of a session's history injected into one prompt (default 4096).
+    #[arg(long, value_name = "N", requires = "nina_modules")]
+    nina_session_bytes: Option<usize>,
     /// Bind host (default localhost for safety).
     #[arg(long, default_value = "127.0.0.1")]
     host: String,

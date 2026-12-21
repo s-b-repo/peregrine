@@ -179,3 +179,58 @@ partition is a placement decision, so the output should be reproducible.
 **Persistent CUDA kernels** are unbuilt for a different reason: the hardware is
 present and they are still declined, because they conflict with a shipped
 feature. See `docs/gpu-cuda.md` § "Persistent kernels — declined".
+
+---
+
+## Implementation note (2026-12-16) — §11 multi-GPU core, pure-logic half
+
+Appended, not a rewrite: the sections above describe the seams as they stood
+when this page was written. Since then the tree gained more of §1 than the
+text above records — `crates/peregrine-model/src/devices.rs`
+(`COLI_GPU_DEVICES`, vendor-filtered selection), a single `GpuTier` spanning
+`devices: Vec<i32>` with a `(layer, expert) → device` owner map,
+per-device-owner grouped compute in fixed device order, and a hardware-gated
+two-device bit-equality test. What landed 2026-12-16 in
+`crates/peregrine-model/src/gpu.rs` (unit-tested pure logic; this box has no
+GPU, so none of it has executed on hardware):
+
+1. **Device-count selection** — `parse_cuda_device_count` /
+   `clamp_device_count` / `devices_for_cuda_count`: `COLI_CUDA_DEVICES` is a
+   plain count, clamped to `probe_device_count()` and to the backend's
+   16-context bound (`COLI_CUDA_MAX_DEVICES`). `0` means no tier; malformed
+   degrades to the historical single device and says so. `build_with`
+   resolves devices via `selected_tier_devices`: an explicit
+   `COLI_GPU_DEVICES` wins unchanged; otherwise the count selects
+   `0..count` over the probe; unset is today's `[0]`.
+2. **Heat+byte-balanced ownership** — `plan_multi_device_ownership` /
+   `pick_device_balanced` assign a heat-ordered placement by resulting byte
+   utilization (proportional to per-device budget), then accumulated heat,
+   then PCIe link, then lowest index, stopping at the first non-fit as
+   before. Wired into `build_with` and the re-plan half of `reheat`
+   (the incremental swap path keeps the older most-room `pick_device`).
+   With one device it is exactly the previous placement — asserted in tests
+   against `partition_placement`, which is retained.
+3. **Link-aware scoring** — `DeviceLinks`, `pcie_bandwidth_gbs`
+   (GT/s × lanes, a raw relative score before encoding overhead). `gpu.rs`
+   reads `peregrine_io::topo::gpu_pcie_links()` once per build and uses the
+   numbers only to break placement ties. Positional BDF↔ordinal alignment is
+   an assumption, documented on the struct; it cannot affect capacity.
+   `nvlink_gbs` is represented as `Option<matrix>` and is `None`: no NVLink
+   probe exists in `topo`, and no NVLink benefit is claimed anywhere.
+4. **VRAM replication planner** — `plan_vram_replicas` (+
+   `COLI_VRAM_REPLICATE_K` parsing): hottest experts earn up to K extra
+   copies on other devices within budget; empty for one device or K=0.
+   **Not executed**: `GpuTier` still holds one device-bound `GpuExpert` per
+   key, so replicas need a multi-copy residency map, compute-side copy
+   choice, and an upload/peer-copy path per replica. The planner doc in
+   `gpu.rs` states this boundary; nothing calls it expecting copies to exist.
+
+**Still needs ≥2 GPUs to verify (unchanged in kind):** that a 2-device build
+initializes, partitions, migrates under `reheat`, and produces bit-identical
+output to direct dispatch (a hardware-gated test for the pre-existing tier
+already exists; the new planner's placement on real heterogeneous cards and
+any migration churn it causes are unmeasured); PCIe-link tie-breaking against
+real negotiated links; replica execution per (4); and NVLink placement,
+which additionally needs NVLink-capable cards and the probe in (3). Peer
+(device-to-device) copies remain unimplemented — migration is host-mediated
+evict + re-upload. Distributed inference across hosts (§5) is untouched.

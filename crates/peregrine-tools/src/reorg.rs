@@ -27,6 +27,7 @@ fn run() -> Result<(), Error> {
     let mut optimize = false;
     let mut apply = false;
     let mut compress: Option<peregrine_core::Compression> = None;
+    let mut kblock = false;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -57,6 +58,7 @@ fn run() -> Result<(), Error> {
             }
             "--optimize" => optimize = true,
             "--apply" => apply = true,
+            "--kblock" => kblock = true,
             "--help" | "-h" => {
                 usage();
                 return Ok(());
@@ -82,21 +84,27 @@ fn run() -> Result<(), Error> {
             "--compress only means something with --apply".to_string(),
         ));
     }
+    if kblock && !apply {
+        return Err(Error::Format(
+            "--kblock only means something with --apply".to_string(),
+        ));
+    }
     if apply {
         // Self-reorganizing rewrite: turn the schedule into physical disk
         // adjacency inside model.safetensors (bit-identical reads after).
         // `--compress zstd` additionally re-encodes the routed-expert payloads
         // while they pass through memory (the reader decompresses per-tensor
         // transparently); non-expert tensors keep their scheme.
-        peregrine_tools::apply_layout_with(&out, &ordered, compress)?;
+        peregrine_tools::apply_layout_with_opts(&out, &ordered, compress, kblock)?;
         eprintln!(
-            "applied physical re-layout to {}/model.safetensors{}",
+            "applied physical re-layout to {}/model.safetensors{}{}",
             out.display(),
             if compress.is_some() {
                 " (experts zstd-compressed)"
             } else {
                 ""
-            }
+            },
+            if kblock { " (grouped experts kblock-tiled)" } else { "" }
         );
     }
     eprintln!(
@@ -110,6 +118,6 @@ fn run() -> Result<(), Error> {
 fn usage() {
     eprintln!(
         "usage: peregrine-layout-reorg --routes <routes.json> --out <model_dir> \
-    [--method cluster|greedy|louvain|spectral|hilbert] [--optimize] [--apply] [--compress zstd]"
+    [--method cluster|greedy|louvain|spectral|hilbert] [--optimize] [--apply] [--compress zstd] [--kblock]"
     );
 }

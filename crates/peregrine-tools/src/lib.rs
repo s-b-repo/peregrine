@@ -17,6 +17,7 @@ pub mod requant;
 pub mod reshard;
 pub mod skipbound;
 pub mod stwrite;
+pub mod surrogate;
 
 use peregrine_core::{Context, Error};
 use serde_json::Value;
@@ -1117,6 +1118,24 @@ pub fn format_route_stats(trace: &[Vec<Vec<i32>>], n_experts: usize) -> String {
 /// list), and the output is written to `model.safetensors.tmp` then renamed
 /// over the original. Multi-shard checkpoints are rejected (out of scope for
 /// the rewrite; the loader handles them unmodified).
+/// Logical `[O, I]` of a routed-expert tensor from the config — the same
+/// derivation `requant::expert_dims` uses (the header shape is the packed
+/// byte shape, from which logical `I` cannot be recovered).
+fn kblock_expert_dims(name: &str, cfg: &peregrine_core::config::Cfg) -> Option<(usize, usize)> {
+    if !name.contains(".mlp.experts.") {
+        return None;
+    }
+    let (h, m) = (cfg.hidden as usize, cfg.moe_inter as usize);
+    if h == 0 || m == 0 {
+        return None;
+    }
+    match name {
+        n if n.ends_with(".gate_proj.weight") || n.ends_with(".up_proj.weight") => Some((m, h)),
+        n if n.ends_with(".down_proj.weight") => Some((h, m)),
+        _ => None,
+    }
+}
+
 pub fn apply_layout(model_dir: &Path, ordered: &[Vec<i32>]) -> Result<(), Error> {
     apply_layout_with(model_dir, ordered, None)
 }
@@ -1132,6 +1151,29 @@ pub fn apply_layout_with(
     ordered: &[Vec<i32>],
     compress: Option<peregrine_core::Compression>,
 ) -> Result<(), Error> {
+    apply_layout_with_opts(model_dir, ordered, compress, false)
+}
+
+/// [`apply_layout_with`] plus optional K-block re-tiling of grouped expert
+/// payloads (the writer half of the `kblock` on-disk layout the loader
+/// already reads): grouped-int4 and int2-g64 routed-expert tensors are
+/// permuted from row-major `[o][g]` blocks to group-major `[g][o]` blocks
+/// (`pack::Blob::with_kblock_layout`, gs_bytes = the format's per-group byte
+/// width) while they pass through memory, exactly like the compression arm.
+/// Detection is per-tensor via `QtInfo::detect` against the config's logical
+/// `[O, I]` (the header shape is the packed byte shape, from which logical
+/// dims cannot be recovered). Per-row formats have one group per row, so
+/// there is nothing to re-tile; int3-g64 is excluded because its two-plane
+/// packing is not a plain per-group byte block. Refuses — rather than
+/// silently delivering a native-layout rewrite — when kblock was requested
+/// but no tensor converted, or when a detected grouped payload does not
+/// tile at the config's dims.
+pub fn apply_layout_with_opts(
+    model_dir: &Path,
+    ordered: &[Vec<i32>],
+    compress: Option<peregrine_core::Compression>,
+    kblock: bool,
+) -> Result<(), Error> {
     use peregrine_core::{pack, SafeTensors};
     let st = SafeTensors::open(model_dir).ctx(|| format!("open {}", model_dir.display()))?;
     if st.paths().len() != 1 {
@@ -1139,6 +1181,17 @@ pub fn apply_layout_with(
             "apply_layout supports single-shard checkpoints only".to_string(),
         ));
     }
+    // K-block detection needs the config's logical expert dims (see
+    // `kblock_expert_dims`); load it only when the operator asked, and fail
+    // the rewrite loudly if it is unavailable rather than guessing dims.
+    let cfg = if kblock {
+        Some(
+            peregrine_core::config::Cfg::load(model_dir)
+                .ctx(|| format!("load config for kblock dims {}", model_dir.display()))?,
+        )
+    } else {
+        None
+    };
     // Rank map: (layer, expert) → schedule position; unlisted experts keep
     // their relative position after the listed ones.
     let rank = |layer: usize, e: i64| -> usize {
@@ -1170,6 +1223,7 @@ pub fn apply_layout_with(
     // Copy each tensor's raw on-disk payload into a new blob list, preserving
     // dtype/shape/compression metadata verbatim.
     let mut blobs: Vec<pack::Blob> = Vec::with_capacity(st.len());
+    let mut kblock_converted = 0usize;
     for &(_, _, _, i) in &keys {
         let t = &st.tensors()[i];
         let mut raw = vec![0u8; t.uncompressed_nbytes as usize];
@@ -1192,7 +1246,35 @@ pub fn apply_layout_with(
                 b = b.with_compression(c);
             }
         }
+        if let Some(cfg) = cfg.as_ref() {
+            if let Some((o, i)) = kblock_expert_dims(&t.name, cfg) {
+                let info = peregrine_core::QtInfo::detect(&st, &t.name, o as i64, i as i64);
+                let gs_bytes = match info.fmt {
+                    peregrine_core::QtFmt::Int4Grouped if info.gs > 0 => {
+                        Some((info.gs / 2) as usize)
+                    }
+                    peregrine_core::QtFmt::Int2G64 if info.gs > 0 => Some((info.gs / 4) as usize),
+                    _ => None,
+                };
+                if let Some(gsb) = gs_bytes {
+                    b = b.with_kblock_layout(o, gsb);
+                    if b.layout.is_none() {
+                        return Err(Error::Format(format!(
+                            "kblock layout does not tile '{}' (o={o}, gs_bytes={gsb}, payload {} bytes) — container dims and payload disagree, refusing the rewrite",
+                            t.name, t.uncompressed_nbytes
+                        )));
+                    }
+                    kblock_converted += 1;
+                }
+            }
+        }
         blobs.push(b);
+    }
+    if kblock && kblock_converted == 0 {
+        return Err(Error::Format(
+            "--kblock requested but no grouped-int4/int2-g64 expert tensors were found to convert; refusing a rewrite that claims kblock and delivers none"
+                .to_string(),
+        ));
     }
     // Write to a temp dir entry then swap in.
     let tmp = model_dir.join(".relayout.tmp");

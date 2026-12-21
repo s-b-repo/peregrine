@@ -186,8 +186,12 @@ pub(crate) fn expert_plans(r: &crate::router::Routed, s_n: usize, e_n: usize) ->
     }
     for s in 0..s_n {
         for kk in 0..(r.keff[s].max(0) as usize).min(r.k) {
-            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else {
-                continue;
+            let e = match usize::try_from(r.idx[s * r.k + kk]) {
+                Ok(e) => e,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("expert id conversion (row skipped)", &err);
+                    continue;
+                }
             };
             let Some(&Some(pi)) = slot_of.get(e) else {
                 continue;

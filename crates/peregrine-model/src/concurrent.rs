@@ -615,6 +615,30 @@ struct GPlan {
     xg: Vec<f32>,
 }
 
+/// Partition one expert's routed `(rows, gate weights)` at the deterministic
+/// split point: the first `split.cpu_rows` entries (the ascending-position
+/// prefix its row list already arrives in) go to the CPU lane, the suffix to
+/// the GPU lane. Returns `(cpu_rows, cpu_rw, gpu_rows, gpu_rw)`; weights stay
+/// paired with their row in each half, the halves are disjoint, and their
+/// concatenation is the original lists — so no routed row is computed twice
+/// or dropped; prefix/suffix slicing is the whole mechanism.
+fn partition_expert_rows(
+    rows: &[usize],
+    rw: &[f32],
+    split: crate::lane::RowSplit,
+) -> (Vec<usize>, Vec<f32>, Vec<usize>, Vec<f32>) {
+    // `rows` and `rw` are built paired (`rows_of`), so their lengths agree by
+    // construction; clamping to both keeps a hypothetical mismatch from
+    // slicing one list past the other instead of trusting it blindly.
+    let cpu_n = split.cpu_rows.min(rows.len()).min(rw.len());
+    (
+        rows[..cpu_n].to_vec(),
+        rw[..cpu_n].to_vec(),
+        rows[cpu_n..].to_vec(),
+        rw[cpu_n..].to_vec(),
+    )
+}
+
 /// Fuse the layer-level gate-weighted accumulation for GPU-resident experts
 /// onto the device (`COLI_CUDA_FUSED_REDUCE`). Default **off**.
 ///
@@ -1800,13 +1824,23 @@ pub fn moe_forward_concurrent(
         // `batch_union` only yields ids the router selected, and the router
         // never emits a negative id — a conversion failure would mean corrupt
         // routing, so skip the entry rather than indexing with a wrapped value.
-        let Ok(e) = usize::try_from(e) else { continue };
+        let e = match usize::try_from(e) {
+            Ok(e) => e,
+            Err(err) => {
+                peregrine_io::note_advisory_err("expert id conversion (entry skipped)", &err);
+                continue;
+            }
+        };
         slot_of.entry(e).or_insert(i);
     }
     for s in 0..s_n {
         for kk in 0..(r.keff[s].max(0) as usize).min(r.k) {
-            let Ok(e) = usize::try_from(r.idx[s * r.k + kk]) else {
-                continue;
+            let e = match usize::try_from(r.idx[s * r.k + kk]) {
+                Ok(e) => e,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("expert id conversion (row skipped)", &err);
+                    continue;
+                }
             };
             let Some(&i) = slot_of.get(&e) else { continue };
             if rows_of[i].0.last() == Some(&s) {
@@ -1816,8 +1850,23 @@ pub fn moe_forward_concurrent(
             rows_of[i].1.push(r.w[s * r.k + kk]);
         }
     }
+    // `COLI_SPLIT_FRAC` resolved **once per forward**, not per expert: the
+    // split policy must be one fixed fraction for the whole dispatch (a pure
+    // function of the env and the routing table), never a per-expert or
+    // timing-sampled value. Default `0.0` reproduces the historical
+    // whole-expert routing bit-for-bit. When a [`crate::lane::LaneBalancer`]
+    // is present its own configured fraction (captured from the same env at
+    // its per-forward construction, or set via `with_split_frac`) feeds
+    // `row_split` instead — both sources are the one env knob in production.
+    let split_frac_env = crate::lane::split_frac_from_env();
     for (&e, (rows, rw)) in uniq.iter().zip(rows_of) {
-        let Ok(e) = usize::try_from(e) else { continue };
+        let e = match usize::try_from(e) {
+            Ok(e) => e,
+            Err(err) => {
+                peregrine_io::note_advisory_err("expert id conversion (entry skipped)", &err);
+                continue;
+            }
+        };
         if rows.is_empty() {
             continue;
         }
@@ -1840,23 +1889,119 @@ pub fn moe_forward_concurrent(
                 // forward. What changed (2026-08-13): the verdict is no longer
                 // discarded — with `COLI_GPU_SPILL` it records into `ctx.spill`
                 // and `Model::reheat` uploads the expert for the *next*
-                // generation. Spelling the variant out keeps a future real
-                // mid-forward spill a compile error here rather than a verdict
-                // that silently does nothing.
-                match bal.choose(gpu_resident, heat) {
+                // generation. The exact blocker (plain residency maps on
+                // `GpuTier`, `reheat(&mut self)`, this forward holding only
+                // `Option<&GpuTier>` on a `&self` receiver) is documented on
+                // `Placement::GpuSpill` in `lane.rs`; `resolve_placement` is
+                // the single pure consumption point where that blocker would
+                // be lifted, and today it maps the spill to CPU identically.
+                let placement = bal.choose(gpu_resident, heat);
+                if placement == crate::lane::Placement::GpuSpill {
+                    if let Some(log) = ctx.spill {
+                        log.lock().push((layer, e));
+                    }
+                }
+                match crate::lane::resolve_placement(placement) {
                     crate::lane::Placement::Gpu => true,
                     crate::lane::Placement::Cpu => false,
-                    crate::lane::Placement::GpuSpill => {
-                        if let Some(log) = ctx.spill {
-                            log.lock().push((layer, e));
-                        }
-                        false
-                    }
+                    // Unreachable today (`resolve_placement` never returns a
+                    // spill), kept spelled out so a future real mid-forward
+                    // spill is a compile error to ignore here rather than a
+                    // verdict that silently does nothing.
+                    crate::lane::Placement::GpuSpill => false,
                 }
             }
             _ => gpu_resident,
         };
-        if route_to_gpu {
+        // Deterministic CPU/GPU row split (`COLI_SPLIT_FRAC`): a fixed
+        // fraction of this expert's rows — the prefix of its ascending row
+        // list — computes on the CPU lane, the suffix on the GPU-resident
+        // lane. The fraction comes from the balancer's configured value when
+        // one is present, else the once-per-forward env resolution above;
+        // the plan itself is the pure `lane::plan_row_split`, a function of
+        // (`rows.len()`, fraction, GPU availability) only. Never wall-clock
+        // timing, lane speeds, or arrival order: the same routing table and
+        // configuration always produce the same partition.
+        //
+        // Only an expert already routed GPU-whole (`route_to_gpu`, i.e.
+        // resident and not downgraded by the balancer) can split. Every other
+        // shape — no GPU tier at all (`gpu_resident` false throughout), a
+        // balancer downgrade of a cold resident, a deferred `GpuSpill` — is
+        // `gpu_available = false` here and degrades to whole-CPU, so a
+        // CPU-only run's logits are independent of the fraction. Conversely:
+        //
+        // - fraction `0` → `cpu_rows = 0`: the whole-GPU `GPlan` below is
+        //   exactly the plan this code built before the split existed, at the
+        //   same `pos`, so output is bit-identical to whole-expert routing;
+        // - fraction `1` → `gpu_rows = 0`: one whole-CPU `EPlan` at `pos`,
+        //   the historical streamed shape.
+        //
+        // A genuine split gives the halves **consecutive positions** — CPU
+        // prefix at `this_pos`, GPU suffix at `this_pos + 1` — so the
+        // collector's one-message-per-slot accounting and the `pos`-keyed
+        // reduce need no new case: each half is an ordinary plan whose slot
+        // is fixed by construction before any lane runs. Rows are disjoint
+        // between the halves, so no output row ever accumulates from both
+        // (and the halves' relative position order can never matter to a
+        // row's own sum). With `COLI_CUDA_FUSED_REDUCE` on, the GPU suffix
+        // folds into the device partial exactly like a whole-GPU expert —
+        // that knob's documented opt-in bit shift is unchanged.
+        //
+        // Cost note (the standing objection in `docs/todo.md` §6): a split
+        // resident expert's CPU half streams its int4 weights from disk
+        // where the whole-GPU path read none, so this cuts no bytes — it
+        // trades an extra streamed read for CPU-lane parallelism on hosts
+        // whose CPU lane is idle. That is why the default fraction stays 0.
+        let split = if route_to_gpu {
+            match ctx.balancer {
+                Some(bal) => bal.row_split(gpu_resident, rows.len()),
+                None => crate::lane::plan_row_split(rows.len(), split_frac_env, true),
+            }
+        } else {
+            crate::lane::plan_row_split(rows.len(), split_frac_env, false)
+        };
+        if split.is_split() {
+            let (cpu_rows, cpu_rw, gpu_rows, gpu_rw) = partition_expert_rows(&rows, &rw, split);
+            let entry = entry_for(ctx.expert_index, st, cfg, layer, e)?;
+            plans.push(EPlan {
+                pos: this_pos,
+                expert: e,
+                rows: cpu_rows,
+                rw: cpu_rw,
+                entry,
+            });
+            // The GPU half reuses the existing resident-lane seam unchanged:
+            // same gather, same `expert_group` job shape, just over the
+            // suffix rows — `GpuTier::compute` already takes per-job row
+            // subsets of any size.
+            let mut xg = vec![0f32; gpu_rows.len() * hidden];
+            for (ri, &s) in gpu_rows.iter().enumerate() {
+                xg[ri * hidden..ri * hidden + hidden]
+                    .copy_from_slice(&x[s * hidden..s * hidden + hidden]);
+            }
+            gplans.push(GPlan {
+                pos: this_pos + 1,
+                e,
+                rows: gpu_rows,
+                rw: gpu_rw,
+                xg,
+            });
+            pos += 1; // the GPU half occupies the next batch-union position
+        } else if split.gpu_rows == 0 {
+            // Whole-CPU: non-resident, no GPU tier, downgraded, deferred
+            // spill, or fraction 1 — one streamed plan at `this_pos`, exactly
+            // as before the split existed.
+            let entry = entry_for(ctx.expert_index, st, cfg, layer, e)?;
+            plans.push(EPlan {
+                pos: this_pos,
+                expert: e,
+                rows,
+                rw,
+                entry,
+            });
+        } else {
+            // Whole-GPU (`cpu_rows == 0`, fraction 0): the pre-split resident
+            // plan, unchanged — bit-identical by construction.
             let nr = rows.len();
             let mut xg = vec![0f32; nr * hidden];
             for (ri, &s) in rows.iter().enumerate() {
@@ -1869,15 +2014,6 @@ pub fn moe_forward_concurrent(
                 rows,
                 rw,
                 xg,
-            });
-        } else {
-            let entry = entry_for(ctx.expert_index, st, cfg, layer, e)?;
-            plans.push(EPlan {
-                pos: this_pos,
-                expert: e,
-                rows,
-                rw,
-                entry,
             });
         }
     }
@@ -3669,6 +3805,279 @@ mod tests {
         let want_a = read_expert(Some(&mut reactor), &entry_a, false)?;
         assert_eq!(want_a[0].0.len(), entry_a.plans[0].w_len);
         std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    /// The split seam itself, without a GPU: partitioning an expert's rows at
+    /// the planned point gives the CPU lane the ascending prefix and the GPU
+    /// lane the suffix, gate weights still paired with their row, halves
+    /// disjoint, concatenation exactly the original lists. This is the
+    /// slicing the forward applies before handing each half to the existing
+    /// streamed-CPU and resident-GPU compute calls with row subsets.
+    #[test]
+    fn partition_expert_rows_splits_prefix_suffix_with_weights_paired() {
+        let rows = vec![2usize, 5, 9, 12];
+        let rw = vec![0.1f32, 0.2, 0.3, 0.4];
+
+        let split = crate::lane::plan_row_split(4, 0.5, true);
+        let (cpu_rows, cpu_rw, gpu_rows, gpu_rw) = partition_expert_rows(&rows, &rw, split);
+        assert_eq!(cpu_rows, vec![2, 5]);
+        assert_eq!(cpu_rw, vec![0.1, 0.2]);
+        assert_eq!(gpu_rows, vec![9, 12]);
+        assert_eq!(gpu_rw, vec![0.3, 0.4]);
+        for &r in &cpu_rows {
+            assert!(!gpu_rows.contains(&r), "row {r} computed by both halves");
+        }
+        let mut joined = cpu_rows.clone();
+        joined.extend(gpu_rows.iter().copied());
+        assert_eq!(joined, rows, "halves must reassemble the routed rows");
+        let mut joined_rw = cpu_rw.clone();
+        joined_rw.extend(gpu_rw.iter().copied());
+        assert_eq!(joined_rw, rw);
+
+        // Boundary plans collapse to one whole half, never an empty+full mix
+        // labelled a split.
+        let split = crate::lane::plan_row_split(4, 0.0, true);
+        let (cpu_rows, cpu_rw, gpu_rows, gpu_rw) = partition_expert_rows(&rows, &rw, split);
+        assert!(cpu_rows.is_empty() && cpu_rw.is_empty());
+        assert_eq!(gpu_rows, rows);
+        assert_eq!(gpu_rw, rw);
+
+        let split = crate::lane::plan_row_split(4, 1.0, true);
+        let (cpu_rows, cpu_rw, gpu_rows, gpu_rw) = partition_expert_rows(&rows, &rw, split);
+        assert_eq!(cpu_rows, rows);
+        assert_eq!(cpu_rw, rw);
+        assert!(gpu_rows.is_empty() && gpu_rw.is_empty());
+
+        // Single routed row at frac 0.5: whole-CPU (round half away from
+        // zero), so the GPU half is empty rather than a zero-row job.
+        let split = crate::lane::plan_row_split(1, 0.5, true);
+        let (cpu_rows, _, gpu_rows, _) = partition_expert_rows(&[7], &[1.0], split);
+        assert_eq!(cpu_rows, vec![7]);
+        assert!(gpu_rows.is_empty());
+    }
+
+    /// End-to-end on the tiny fixture: with **no GPU tier** present, any
+    /// `COLI_SPLIT_FRAC` degrades to all-CPU and the logits are bit-identical
+    /// to the unset (fraction-0) baseline. This is the CPU-only half of the
+    /// split contract; the GPU-present half cannot execute on a box without
+    /// a resident tier, and is pinned by the pure plan tests in `lane.rs`
+    /// plus `partition_expert_rows_splits_prefix_suffix_with_weights_paired`
+    /// above (the halves feed the pre-existing per-lane compute calls).
+    ///
+    /// Both arms live in one test and the variable is removed afterwards, the
+    /// same shape as the SSD-aware test above. Races with parallel tests are
+    /// harmless by construction here: every concurrent-lane test runs with
+    /// `gpu: None`, where any fraction is a no-op.
+    #[test]
+    fn split_frac_degrades_to_all_cpu_bit_identical_without_gpu_tier() -> Result<(), Error> {
+        use peregrine_core::Cfg;
+
+        let dir = std::env::temp_dir().join(format!("peregrine_splitfrac_{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+        }
+        crate::testkit::build_tiny_model_seeded(&dir, 0xA17F)?;
+        let cfg = Cfg::load(&dir)?;
+        let st = SafeTensors::open(&dir)?;
+
+        let reactors = match Reactor::new(32) {
+            Ok(a) => vec![Mutex::new(a)],
+            Err(e) => {
+                eprintln!("skipping: io_uring unavailable: {e}");
+                std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+                return Ok(());
+            }
+        };
+
+        let (hidden, e_n) = (cfg.hidden as usize, cfg.n_experts as usize);
+        let s_n = 4usize;
+        let layer = cfg.first_dense as usize;
+        let mut state = 0x5EED_5111u64;
+        let mut f = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let x: Vec<f32> = (0..s_n * hidden).map(|_| f()).collect();
+        let router_w: Vec<f32> = (0..e_n * hidden).map(|_| f()).collect();
+        let router_bias: Vec<f32> = (0..e_n).map(|_| f() * 0.1).collect();
+
+        let ctx_of = || ForwardCtx {
+            gate_trace: None,
+            st: &st,
+            absorb: false,
+            dsa: false,
+            reactors: &reactors,
+            gpu: None,
+            gpu_dense: None,
+            workers: 2,
+            cfg: &cfg,
+            stream_experts: true,
+            demand_experts: false,
+            ecache: None,
+            route_log: None,
+            calib: None,
+            route_log_multi: None,
+            direct: false,
+            heat: None,
+            pins: None,
+            spill: None,
+            timings: None,
+            balancer: None,
+            heat_counts: None,
+            layout_schedule: None,
+            affinity: None,
+            expert_index: None,
+            fd_devices: None,
+        };
+
+        std::env::remove_var("COLI_SPLIT_FRAC");
+        let baseline =
+            moe_forward_concurrent(&ctx_of(), layer, &x, &router_w, &router_bias, None, s_n);
+
+        std::env::set_var("COLI_SPLIT_FRAC", "0.5");
+        let half = moe_forward_concurrent(&ctx_of(), layer, &x, &router_w, &router_bias, None, s_n);
+        std::env::set_var("COLI_SPLIT_FRAC", "1");
+        let full_cpu =
+            moe_forward_concurrent(&ctx_of(), layer, &x, &router_w, &router_bias, None, s_n);
+        std::env::set_var("COLI_SPLIT_FRAC", "0");
+        let zero = moe_forward_concurrent(&ctx_of(), layer, &x, &router_w, &router_bias, None, s_n);
+        std::env::remove_var("COLI_SPLIT_FRAC");
+
+        let baseline = baseline?;
+        for (name, got) in [("half", half?), ("full_cpu", full_cpu?), ("zero", zero?)] {
+            assert_eq!(baseline.len(), got.len(), "{name}: length diverged");
+            for (i, (a, b)) in baseline.iter().zip(&got).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "COLI_SPLIT_FRAC {name} diverged at f32 index {i} without a GPU tier"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+        Ok(())
+    }
+
+    /// The `GpuSpill` consumption point end-to-end (CPU-only arm): a balancer
+    /// that wants to spill every hot non-resident expert must produce
+    /// **bit-identical** output to no balancer at all — the verdict resolves
+    /// to the CPU lane this forward — while recording each spill in the
+    /// deferred log that `Model::reheat` drains between forwards. This pins
+    /// both halves of the contract: output-neutral today, demand registered
+    /// for the next residency generation.
+    #[test]
+    fn gpu_spill_verdict_is_cpu_neutral_and_deferred_to_the_spill_log() -> Result<(), Error> {
+        use peregrine_core::Cfg;
+
+        let dir = std::env::temp_dir().join(format!("peregrine_spilllog_{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+        }
+        crate::testkit::build_tiny_model_seeded(&dir, 0x59111)?;
+        let cfg = Cfg::load(&dir)?;
+        let st = SafeTensors::open(&dir)?;
+
+        let reactors = match Reactor::new(32) {
+            Ok(a) => vec![Mutex::new(a)],
+            Err(e) => {
+                eprintln!("skipping: io_uring unavailable: {e}");
+                std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
+                return Ok(());
+            }
+        };
+
+        let (hidden, e_n) = (cfg.hidden as usize, cfg.n_experts as usize);
+        let s_n = 3usize;
+        let layer = cfg.first_dense as usize;
+        let mut state = 0x5EED_5911u64;
+        let mut f = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 0.5
+        };
+        let x: Vec<f32> = (0..s_n * hidden).map(|_| f()).collect();
+        let router_w: Vec<f32> = (0..e_n * hidden).map(|_| f()).collect();
+        let router_bias: Vec<f32> = (0..e_n).map(|_| f() * 0.1).collect();
+
+        // CPU-bound balancer with threshold 1 and a uniformly hot heat table:
+        // every non-resident expert (all of them — there is no GPU tier)
+        // earns a `GpuSpill` verdict.
+        let balancer = crate::lane::LaneBalancer::new(crate::lane::Bias::TowardCpu, 1);
+        let heat_counts = vec![100u32; (cfg.n_layers as usize + 1) * e_n];
+        let spill_log: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+        let ctx_of = |with_balancer: bool| ForwardCtx {
+            gate_trace: None,
+            st: &st,
+            absorb: false,
+            dsa: false,
+            reactors: &reactors,
+            gpu: None,
+            gpu_dense: None,
+            workers: 2,
+            cfg: &cfg,
+            stream_experts: true,
+            demand_experts: false,
+            ecache: None,
+            route_log: None,
+            calib: None,
+            route_log_multi: None,
+            direct: false,
+            heat: None,
+            pins: None,
+            spill: if with_balancer {
+                Some(&spill_log)
+            } else {
+                None
+            },
+            timings: None,
+            balancer: if with_balancer { Some(&balancer) } else { None },
+            heat_counts: if with_balancer {
+                Some(heat_counts.as_slice())
+            } else {
+                None
+            },
+            layout_schedule: None,
+            affinity: None,
+            expert_index: None,
+            fd_devices: None,
+        };
+
+        let plain = moe_forward_concurrent(
+            &ctx_of(false),
+            layer,
+            &x,
+            &router_w,
+            &router_bias,
+            None,
+            s_n,
+        )?;
+        let spilled =
+            moe_forward_concurrent(&ctx_of(true), layer, &x, &router_w, &router_bias, None, s_n)?;
+        assert_eq!(plain.len(), spilled.len());
+        for (i, (a, b)) in plain.iter().zip(&spilled).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "deferred spill diverged at f32 index {i}"
+            );
+        }
+
+        let log = spill_log.lock();
+        assert!(
+            !log.is_empty(),
+            "every routed expert earned a spill verdict; the log must record them"
+        );
+        for &(l, e) in log.iter() {
+            assert_eq!(l, layer, "spill logged for the wrong layer");
+            assert!(e < e_n, "spill logged for out-of-range expert {e}");
+        }
+        drop(log);
+        std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
         Ok(())
     }
 }

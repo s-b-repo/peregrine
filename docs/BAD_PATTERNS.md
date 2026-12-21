@@ -130,7 +130,12 @@ reported through `note_advisory_err`) has landed at the sites where a
 non-`NotFound` failure would otherwise be indistinguishable from "not present" —
 `topo::pcie_link_by_bdf` via `read_sysfs_opt`, and the artifact readers in
 `engine/main.rs` (`compile-plan` now separates a corrupt artifact from a missing
-one). The remaining sites are genuine either-way probes.
+one). As of 2026-12-16 the upgrade covers every remaining site, and **L=0**:
+filesystem probes use the `NotFound`-silent / otherwise-noted match (or
+`read_sysfs_opt` itself), and the parse / `try_from` sites bind the error and
+report it through `note_advisory_err` before taking the same
+skip/abort branch as before — control flow is unchanged at every site, only
+the previously-discarded error is now visible under `COLI_DEBUG`.
 
 ## [R] Shipped but unreachable — informational, and the one grep cannot see
 
@@ -219,6 +224,24 @@ because the code under test is genuinely correct — it simply runs nowhere. Nor
 does clippy: `pub` items are reachable by definition from outside the crate, so
 `dead_code` stays quiet. The audit's other sections are all "this line is
 dangerous"; this one is "this line never runs."
+
+**2026-12-16 scanner fix.** The reference scan tracked block comments by
+substring: a `/*` anywhere on a line opened a block comment. A doc comment in
+`peregrine-serve/src/main.rs` mentioning the `/v1/*` routes therefore put the
+scanner "inside a block comment" for the rest of the file, hiding every
+production reference below it — eight live serve functions were reported dead
+(`to_manifest`, `uses_chatml_prompt`, `attach_envelope`, …). The scan now runs
+a small lexer (`strip_comments` in `scripts/audit-reachability.py`) that
+consumes line/block comments, string and raw-string literals, and char
+literals before matching names. The same pass stopped counting references
+that existed only in comments or string literals, which surfaced seven
+genuinely test-only or uncalled symbols the old scan had vouched for
+(`capture`, `launch`, `read_fixed`, `fdatasync`, `hit_rate`,
+`largest_free_block`, `apply_layout`). Net R count barely moved (51 → 50);
+the composition is now honest. The two `module_store` entries
+(`index_of`, `read_parts`) are public `peregrine-core` library API for
+downstream/in-process consumers — no binary or doc claims a shipped path
+calls them yet, which is the distinction this section exists to police.
 
 ## [K] A device kernel without an accuracy test — informational, and grep cannot see it either
 
@@ -341,8 +364,8 @@ swallows; the ignored-closure form `…or_else(|_e|` *is* gated).
 
 ## Current status
 
-`--strict` is green: **P=0, B=0, U=0, C=0, Q=0, I=0** (informational: L=23
-let-else sites, R=21 unreferenced `pub fn`s; 62 files; `peregrine-token` excluded
+`--strict` is green: **P=0, B=0, U=0, C=0, Q=0, I=0, L=0** (informational:
+R=60 unreferenced `pub fn`s; 106 files; `peregrine-token` excluded
 as vendored).
 
 *These counts had drifted — this block read `L=16, R=50, 55 files` while the gate

@@ -99,3 +99,101 @@ fn apply_layout_with_zstd_compresses_experts_and_stays_bit_identical(
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }
+
+/// Minimal config the kblock dims derivation can read (logical expert dims
+/// come from here, never from the packed header shape).
+fn kblock_fixture_config() -> serde_json::Value {
+    serde_json::json!({
+        "hidden_size": 256, "num_hidden_layers": 2, "num_attention_heads": 8,
+        "n_routed_experts": 2, "num_experts_per_tok": 2, "moe_intermediate_size": 128,
+        "intermediate_size": 256, "first_k_dense_replace": 0, "n_shared_experts": 0,
+        "vocab_size": 256, "q_lora_rank": 64, "kv_lora_rank": 32,
+        "qk_nope_head_dim": 24, "qk_rope_head_dim": 8, "v_head_dim": 32,
+        "n_group": 1, "topk_group": 1, "norm_topk_prob": true,
+        "routed_scaling_factor": 2.5, "rms_norm_eps": 1e-5, "eos_token_id": [1],
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+    })
+}
+
+#[test]
+fn kblock_rewrite_tiles_grouped_experts_and_reads_back_identical() -> Result<(), peregrine_core::Error> {
+    use peregrine_core::pack::{write_safetensors, Blob};
+
+    let dir = std::env::temp_dir().join(format!("peregrine_apply_kblock_{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&kblock_fixture_config())?,
+    )?;
+    // One grouped-int4 expert: gate_proj logical [o=128, i=256], gs=16 →
+    // 16 groups/row, payload 128*16*8 bytes, scales 128*16 f32.
+    let (o, ng, gsb) = (128usize, 16usize, 8usize);
+    let payload: Vec<u8> = (0..o * ng * gsb).map(|k| ((k * 7) % 251) as u8).collect();
+    let scales: Vec<u8> = (0..o * ng).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    let name = "model.layers.0.mlp.experts.0.gate_proj.weight";
+    let blobs = vec![
+        Blob::new(name.to_string(), "U8", vec![o as i64, (o * ng * gsb) as i64 / o as i64], payload.clone()),
+        Blob::new(format!("{name}.qs"), "F32", vec![(o * ng) as i64], scales),
+    ];
+    write_safetensors(&dir, &blobs)?;
+    drop(blobs);
+
+    let ordered = vec![vec![0i32]];
+    peregrine_tools::apply_layout_with_opts(&dir, &ordered, None, true)?;
+
+    let st = peregrine_core::SafeTensors::open(&dir)?;
+    let t = st
+        .find(name)
+        .ok_or_else(|| peregrine_core::Error::Format(format!("{name} missing after rewrite")))?;
+    assert_eq!(
+        t.layout,
+        Some(("kblock".to_string(), gsb)),
+        "grouped expert must carry the kblock layout tag at the detected group width"
+    );
+    let mut back = vec![0u8; payload.len()];
+    st.read_raw(name, &mut back)?;
+    assert_eq!(back, payload, "loader must invert the kblock permutation exactly");
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn kblock_rewrite_refuses_when_nothing_is_grouped() -> Result<(), peregrine_core::Error> {
+    use peregrine_core::pack::{write_safetensors, Blob};
+
+    let dir = std::env::temp_dir().join(format!("peregrine_apply_kblock_none_{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&kblock_fixture_config())?,
+    )?;
+    // Per-row int4: payload o*(i/2) bytes, one scale per row — detection
+    // yields Int4 (not grouped), so there is nothing to tile.
+    let (o, i) = (128usize, 256usize);
+    let payload = vec![0x11u8; o * (i / 2)];
+    let scales: Vec<u8> = (0..o).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+    let name = "model.layers.0.mlp.experts.0.gate_proj.weight";
+    let blobs = vec![
+        Blob::new(name.to_string(), "U8", vec![o as i64, (i / 2) as i64], payload),
+        Blob::new(format!("{name}.qs"), "F32", vec![o as i64], scales),
+    ];
+    write_safetensors(&dir, &blobs)?;
+    drop(blobs);
+
+    let ordered = vec![vec![0i32]];
+    let err = peregrine_tools::apply_layout_with_opts(&dir, &ordered, None, true)
+        .err()
+        .ok_or_else(|| peregrine_core::Error::Format("per-row container must be refused".into()))?;
+    assert!(
+        format!("{err}").contains("no grouped-int4/int2-g64"),
+        "refusal must name the cause: {err}"
+    );
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}

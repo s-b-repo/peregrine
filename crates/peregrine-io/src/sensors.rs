@@ -20,11 +20,20 @@ pub fn max_temp_c() -> Option<i32> {
             if !name.starts_with("thermal_zone") {
                 continue;
             }
-            let Ok(text) = crate::read_proc_string(e.path().join("temp")) else {
-                continue;
+            let text = match crate::read_proc_string(e.path().join("temp")) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    crate::note_advisory_err("read thermal zone temp", &err);
+                    continue;
+                }
             };
-            let Ok(mdeg) = text.trim().parse::<i64>() else {
-                continue;
+            let mdeg = match text.trim().parse::<i64>() {
+                Ok(mdeg) => mdeg,
+                Err(err) => {
+                    crate::note_advisory_err("parse thermal zone temp", &err);
+                    continue;
+                }
             };
             max_mdeg = Some(max_mdeg.map_or(mdeg, |m: i64| m.max(mdeg)));
         }
@@ -58,17 +67,31 @@ pub fn energy_uj() -> Option<u64> {
             // `intel-rapl:1` is `psys`, a whole-platform domain that already
             // includes package-0 — summing both roughly doubles the reported
             // energy and silently skews every watt-derived decision.
-            let Ok(domain) = crate::read_proc_string(e.path().join("name")) else {
-                continue;
+            let domain = match crate::read_proc_string(e.path().join("name")) {
+                Ok(domain) => domain,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    crate::note_advisory_err("read RAPL domain name", &err);
+                    continue;
+                }
             };
             if !domain.trim().starts_with("package") {
                 continue;
             }
-            let Ok(text) = crate::read_proc_string(e.path().join("energy_uj")) else {
-                continue;
+            let text = match crate::read_proc_string(e.path().join("energy_uj")) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    crate::note_advisory_err("read RAPL energy_uj", &err);
+                    continue;
+                }
             };
-            let Ok(uj) = text.trim().parse::<u64>() else {
-                continue;
+            let uj = match text.trim().parse::<u64>() {
+                Ok(uj) => uj,
+                Err(err) => {
+                    crate::note_advisory_err("parse RAPL energy_uj", &err);
+                    continue;
+                }
             };
             sum = Some(sum.unwrap_or(0).saturating_add(uj));
         }

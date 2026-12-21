@@ -14,6 +14,7 @@ pub mod config;
 pub mod dtype;
 pub mod durable;
 pub mod lifecycle;
+pub mod module_store;
 pub mod pack;
 pub mod provenance;
 pub mod qt;

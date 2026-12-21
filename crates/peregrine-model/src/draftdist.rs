@@ -152,7 +152,13 @@ impl DraftDist {
         match &self.idx {
             None => self.p.get(t).copied().unwrap_or(0.0),
             Some(idx) => {
-                let Ok(t) = u32::try_from(t) else { return 0.0 };
+                let t = match u32::try_from(t) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        peregrine_io::note_advisory_err("draft token id conversion", &err);
+                        return 0.0;
+                    }
+                };
                 idx.iter()
                     .position(|&i| i == t)
                     .and_then(|j| self.p.get(j).copied())

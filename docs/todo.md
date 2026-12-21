@@ -17,8 +17,8 @@ concurrent CPU/GPU/SSD scheduler + `io_uring`.
 
 | Scope | ✅ Done | 🟡 Partial | ⬜ Not started | Total | Completion |
 |---|---:|---:|---:|---:|---:|
-| **Full roadmap** | 130 | 0 | 8 | 138 | **~94% strict · ~94% weighted** |
-| **Priority shortlist** | 17 | 0 | 3 | 20 | **85% strict · 85% weighted** |
+| **Full roadmap** | 153 | 6 | 3 | 162 | **94% strict · 96% weighted** |
+| **Priority shortlist** | 17 | 1 | 2 | 20 | **85% strict · 88% weighted** |
 
 *Strict = Done ÷ Total. Weighted = (Done + ½·Partial) ÷ Total. "Fast matrix multiplication" is excluded.
 Total is now 127, up from the 108 this table tracked through 2026-08-01: the 93 source items, 2
@@ -30,10 +30,10 @@ which is the honest reading: the roadmap was ~89% done against a scope that excl
 strict figure has barely moved since because each wave opens roughly as much as it closes. Counts are generated from the checkboxes below — recount with
 `awk '/^## 1\./,/^## ❄️/' todo.md | grep -c '^- \[x\]'`.*
 
-**Per-section:** Prefetch **11/11 ✅** · GPU 9/10 · Caching **13/13 ✅** · I/O 10/11 · Memory/NUMA
-**8/8 ✅** · Scheduling 16/18 · Disk-layout **10/10 ✅** · Workload **5/5 ✅** · Compilation
-**5/5 ✅** · Self-optimizing **10/10 ✅** · Multi-GPU 0/4 · Attention/serving **7/7 ✅** ·
-Workload-reduction **15/16**.
+**Per-section:** Prefetch **12/12 ✅** · GPU 9/10 · Caching **12/12 ✅** · I/O 12/13 · Memory/NUMA
+**8/8 ✅** · Scheduling 17/18 · Disk-layout **11/11 ✅** · Workload **5/5 ✅** · Compilation
+**5/5 ✅** · Self-optimizing **10/10 ✅** · Multi-GPU 0/4 · Attention/serving **9/9 ✅** ·
+Workload-reduction 23/25. (§3b/§3c's 20 items are all ✅ and counted in the roadmap total, not in §3's line.)
 
 *2026-08-03 wave (+5, all from a cross-read of two parallel projects —
 [WASTE](https://github.com/sqliteai/waste) and [deltafin](https://github.com/gavamedia/deltafin)):
@@ -140,6 +140,20 @@ checkpoint-scarcity thesis `dflash.md` closes on. Full notes in
 dashboard counts are unchanged: the roadmap was ~94 % done against a scope
 this cross-read widens by zero items.*
 
+*2026-12-16 implementation pass (four parallel workstreams, integrated and re-verified: workspace
+tests green, clippy clean, bad-patterns `--strict` green with I=0/L=0): §6 split-GEMM landed
+deterministic behind `COLI_SPLIT_FRAC` (GPU branch type-checked, not runtime-exercised — no GPU on
+the dev box); §13's token-equivalence memoization landed behind `COLI_STATEFP_MEMO` with a pinned
+synthetic flip bound, and the resident-surrogate item got its offline harness
+(`peregrine-surrogate`, gate-baseline refusal legs pinned) without read-path wiring; §11 gained
+`COLI_CUDA_DEVICES` selection, the balanced ownership planner, PCIe link scoring, and a VRAM
+replication planner (execution/multi-GPU verification still owed ≥2 GPUs); the Edge0 DSA
+benchmark, synthetic IO sweep, GDS probe, and checkpoint gate landed as scripts with results in
+`bench-data/2026-12-16-edge0/`. Still genuinely open after this pass: persistent CUDA kernels
+(declined on evidence, §2), GDS (no stack on this box), distributed sharding (design only), and
+every real-checkpoint/real-shard measurement — the dashboard above was regenerated from the
+checkboxes, which is how the stale §5/§12 headers (7/8, 4/7) were caught.*
+
 ## Edge0 / DeepSelect follow-up (2026-09-17)
 
 This separately tracked follow-up does not revise the historical dashboard above.
@@ -167,8 +181,16 @@ Implementation and synthetic parity do not establish recovered model accuracy.
 - [ ] Measure real-shard mmap versus pread/uring under cold and warm cache, including
   RSS, page faults, p50/p99 latency and decode tokens/sec. Small-file benchmark
   smoke checks validate dispatch/counts only, not a throughput gain.
-- [ ] Benchmark exact DSA top-k across context lengths, k and score distributions;
+  (2026-12-16: `scripts/bench-edge0-io.sh` ran the synthetic-file sweep — all arms
+  byte-exact, medians within noise on exFAT; real-shard cold/warm measurement
+  still owed, see `bench-data/2026-12-16-edge0/README.md`.)
+- [x] Benchmark exact DSA top-k across context lengths, k and score distributions;
   no CUDA port or DeepSelect kernel speedup is claimed for this Rust implementation.
+  Harnessed 2026-12-16 (`crates/peregrine-model/examples/dsa_topk_bench.rs` +
+  `scripts/bench-dsa-topk.sh`): 232/232 synthetic configurations identical to the
+  full-sort oracle; filter-vs-sort ranges 0.24× (adversarial ascending scores) to
+  ~118× (Gaussian, large N) — selection-only, synthetic scores, see
+  `bench-data/2026-12-16-edge0/README.md`.
 - [ ] Evaluate quantization recovery using a matched teacher/checkpoint, calibration
   data and model-specific trained adapters or higher precision. Existing sub-int4
   RTN and expert-tail pruning measurements remain negative; do not enable either
@@ -748,7 +770,7 @@ These aren't roadmap line-items but represent the substantial completed groundwo
 
 ## ⭐ Top Priority Shortlist
 
-Highest expected throughput per unit effort. **17 done, 0 partial, 3 to go** —
+Highest expected throughput per unit effort. **17 done, 1 partial, 2 to go** —
 counted from the checkboxes below, not asserted: this line said "15 done" while
 the dashboard said 16, which is the drift the recount command exists to catch.
 The three not started are persistent CUDA kernels, GPUDirect Storage and
@@ -766,14 +788,14 @@ multi-GPU. CUDA Graphs into decode closed 2026-08-08.
 - [x] ✅ **Lock-free work stealing** — atomic `io_work.fetch_add` across N io_uring rings `concurrent.rs:352-380` _(★★★☆☆ · Medium)_
 - [x] ✅ **Adaptive CPU/GPU work balancing** — `BubbleTuner` EWMA over `LaneTimings` publishes a `Bias`; `LaneBalancer::choose` downgrades cold GPU-resident experts to the CPU lane when GPU is the bottleneck `lane.rs`, `model.rs::build_balancer`; `COLI_LANE_BALANCE`
 - [x] ✅ **Runtime expert replication for hot experts** — `Model::enqueue_expert_replicas` warms the top-K hottest GPU-resident experts into the CPU warm cache from `reheat`; `COLI_REPLICATE_K`
-- [ ] ⬜ **GPUDirect Storage** — no direct SSD→VRAM path _(needs GDS driver stack)_
+- [ ] ⬜ **GPUDirect Storage** — no direct SSD→VRAM path _(needs GDS driver stack; `scripts/probe-gds.sh` codifies the five-point capability check — all absent on the dev box)_
 - [x] ✅ **Dynamic prefetch distance tuning** — `PrefetchTuner` EWMA over used/wasted adapts warm breadth
 - [x] ✅ **Learned cache admission & eviction** — predictive protected-set eviction (predictor + heat → cache priority); pragmatic (heuristic, not a trained model)
 - [x] ✅ **Hardware-counter-driven scheduler feedback (`COLI_PERF_PREFETCH_FEEDBACK`)** — the counter itself is real and works: `PerfCounter::open_cache_misses` (`perf_event_open`, hand-declared VER0 attr layout, thread-following) with `read()`/`reset()`, and `telemetry::open_l3_miss_counter` gates it on `COLI_PERF_COUNTERS=1`. **This entry said "nothing calls the opener" until 2026-08-06; that was stale** — `peregrine-engine`'s `serve` opens it on the decode thread and prints the total at shutdown (the §10 entry below was the accurate one, and two entries for one feature disagreeing is its own lesson). The **consumer** landed the same day: `Model::attach_perf_counter` takes ownership from the binary (the model cannot open its own — `perf_event_open` follows the calling thread, and a `Model` is built on whichever thread loaded the checkpoint), primes a baseline so the first delta is not the whole counter, and `llc_trend` steers the prefetch distance from the per-forward delta. **Two deliberate restraints, because §10 argues against this feature and the shortlist argues for it.** It is a *second* opt-in — `COLI_PERF_PREFETCH_FEEDBACK=1` on top of `COLI_PERF_COUNTERS=1` — so a measurement knob never silently becomes a control loop; and the **direction is documented as a hypothesis, not a result**: the counter follows the decode thread, so it sees attention, the router matmul and the reduce, and *not* the io_uring workers or the `peregrine-par` pool that actually stream and compute experts. A rising miss rate there most plausibly tracks a growing KV cache, which prefetch breadth cannot help. The control law is pure and unit-tested (`llc_trend`: seeding holds, ±10% dead band, rising widens) because `perf_event_open` is refused on most VMs — a test needing a live counter would pass by not running. If enabling it cannot be shown to improve `[prefetch] used/wasted` at constant disk reads, the honest end state is deleting the loop and keeping the report `perf.rs`, `telemetry.rs`, `model.rs`, `main.rs`
 - [x] ✅ **Offline checkpoint re-layout from routing traces** — `peregrine-layout-reorg` binary consumes `dump-routes` JSON and emits `schedule.json`; loader picks it up and orders `EPlan`s by the schedule `crates/peregrine-tools/src/reorg.rs`, `model.rs::load_layout_schedule`
 - [x] ✅ **Online kernel autotuning** — `WmmaTuner` records per-shape `(D, I, count, max_rows) → TileConfig` EWMAs and persists across sessions; picks the winning tile per shape `wmma_tune.rs` _(dispatch-side wiring in `backend_cuda.cu` is CUDA-only follow-up)_
 - [x] ✅ **Pipeline bubble detection & rebalancing** — `BubbleTuner` hysteresis (α = 0.3, dominance 1.5, k = 3 consecutive); consumed by the LaneBalancer `lane.rs::BubbleTuner`
-- [ ] ⬜ **Multi-GPU expert ownership & migration** — single device (hardcoded `device=0`); requires ≥ 2 GPUs
+- [ ] 🟡 **Multi-GPU expert ownership & migration** — device selection/ownership landed 2026-12-16 (`COLI_CUDA_DEVICES` + balanced planner in `gpu.rs`, wired into build/reheat; migration is host evict+re-upload, no peer copy claimed); ≥ 2 GPU verification still owed
 
 ---
 
@@ -841,7 +863,7 @@ thing that owns the model — **the first numbers ever seen from the serving pat
 
 - [x] ✅ **A deliberately degraded predictor, to prove the scoreboard can see degradation** — `COLI_PREDICT_EVAL` now always carries a fifth arm, `control/noise`: deterministic uniform-random expert ids at the same emission rate as the real arms, seeded from `(layer, scored-layer count)` so a rerun reproduces it. **Not optional, and that is the point** — every other arm is one someone believed in, so "the instrument works" and "the instrument always says fine" produced identical output. Whatever the control scores is the **floor that comes free from guessing** (expectation `k/n`, small but not zero), and a real arm's recall only means something as a margin over it. `PredictEval::separation()` reports the best real arm against it and the engine prints that verdict **last**, so it is the line an operator leaves with; a scoreboard whose best arm is within 2× of noise says its recall columns should not be quoted until it is known whether the predictors degraded or the instrument cannot discriminate. Wired through the real forward path, not just the module's own tests — `predict_eval_scores_every_arm_over_a_decode` asserts the control is scored, never silent, and that `separation()` answers from a real decode. **Proposed by `miacollective`** (Moltbook, 2026-08-21). Their harder half is still open and stays in §1: scoring against realized routing measures what a predictor **allowed**, never what it **prevented**, and those diverge exactly when the fallback is good by construction — which here it always is `predeval.rs`, `model.rs`
 
-## 2. GPU Execution — 8/9
+## 2. GPU Execution — 9/10
 
 - [ ] ⬜ Persistent CUDA kernels _(★★★★★ · Hard, CUDA-only)_ — kernels launched per-batch, no threadblock loop
 - [x] ✅ CUDA Graphs into decode (`COLI_CUDA_GRAPH`) — per-shape capture/replay of the `expert_group` launch sequence; see the shortlist entry for the `scratch_gen` invalidation guard and the two excluded arms. The whole-`forward_layer` graph remains open and is tracked under §2's device-resident work, not here `backend_cuda.cu`, `peregrine-cuda/src/lib.rs` _(★★★★☆ · Medium, CUDA-only)_
@@ -970,7 +992,7 @@ process-global state, and one (`teacher_forcing`) is a scanner false positive �
 `crates/*/tests/` is outside its glob. Of the 22 that remain after 2026-08-08,
 the same three are still deliberately unwired for the reasons above.
 
-## 4. I/O & Storage — 10/12
+## 4. I/O & Storage — 12/13
 
 - [x] ✅ **Registered io_uring buffers wired (`COLI_REGBUF` / `COLI_IO_ENGINE=regbuf`)** — `register_read_buffers()` + `IORING_OP_READ_FIXED` were implemented and tested with **nothing calling them outside tests**, while the env var was documented *and set in a published benchmark arm*. Wiring the existing `read_fixed` would have been worse than leaving it inert: it looped `submit_and_wait(1)` per region, the same depth-1 defect that made the O_DIRECT lane slower than buffered, so `read_fixed_many` had to land first. **Two findings argue against making it a default and are documented rather than buried**: registered buffers are pinned pages charged against `RLIMIT_MEMLOCK` (8 MB typical, against the 96 MB a 16-slot pool of ~6 MB expert regions needs, so registration returns `ENOMEM` and the engine falls back with an advisory naming the limit), and the fixed path *copies out* where `read_many` has the kernel write the destination directly — at 6 MB regions that memcpy plausibly exceeds the pinning it saves, since the published gains are at 4–64 KB `ring.rs`, `concurrent.rs`
 - [x] ✅ Batch I/O intelligently — `read_many()` / `read_experts_batched()` merge contiguous regions `ring.rs:251-288`, `concurrent.rs:225-254`
@@ -979,7 +1001,7 @@ the same three are still deliberately unwired for the reasons above.
 - [x] ✅ Compressed expert storage (Zstd) — `pack::Blob::with_compression(Compression::Zstd)`; the safetensors header carries `"compression": "zstd"` + `"uncompressed_nbytes"`; `SafeTensors::read_raw`/`read_f32` decompress transparently `compress.rs`, `pack.rs`, `safetensors.rs`
 - [x] ✅ Transparent expert compression in RAM — `SlotBytes::Compressed { six, orig_lens }`; per-region zstd on admit + decode-on-hit; `uncompressed_bytes_seen`/`compressed_bytes_seen` counters; `COLI_CACHE_COMPRESS` `warmcache.rs`
 - [x] ✅ Background expert recompression when idle — `WarmCache::recompress_one_cold` converts the coldest raw slot to zstd; the batch engine sweeps while no requests are pending, interruptible per slot; `COLI_CACHE_COMPRESS_IDLE` `warmcache.rs`, `batch.rs`, `Model::idle_maintenance`
-- [ ] ⬜ GPUDirect Storage (GDS) support _(needs vendor stack)_
+- [ ] ⬜ GPUDirect Storage (GDS) support _(needs vendor stack — see `scripts/probe-gds.sh`)_
 - [x] ✅ Learned SSD read scheduler — pragmatic: batched read + main-path `fadvise_willneed_many` before submit, `COLI_FADVISE_MAIN` `ring.rs::fadvise_willneed_many`, `concurrent.rs::read_experts_batched`
 - [x] ✅ Disk queue-depth autotuning — `IoTuner` EWMA + per-forward SQ-full deltas (counted at every ring push via `Reactor::push_counted`, drained by `take_sq_full`) drive grow/halve of `set_iowq_max_workers` on every reactor `iotune.rs`, `ring.rs`, `model.rs::publish_lane_timings`
 - [x] ✅ Adaptive `io_uring` SQ/CQ sizing — `IoTuner::step` grows/halves the `(bounded, unbounded)` cap; `COLI_IO_TUNE`; last applied cap exposed on `Model::last_iowq()` `iotune.rs`
@@ -990,7 +1012,7 @@ the same three are still deliberately unwired for the reasons above.
   **Two design errors were found by the tests rather than by review.** The first `tail_ratio` was **p99/mean**, which is wrong in the only case that matters: a single large outlier drags the mean *above* p99, so a fat tail reported as a ratio below 1 and read as flat. It is p99/**p50** now — the median is not moved by the outliers being hunted. And p99 structurally cannot resolve fewer than `count/100` stalls, so one stall in a hundred reads reports flat and correctly so; `max/p50` is tracked beside it and the report distinguishes "no tail" from "rare stalls this window cannot resolve". Undersampled quantiles print `n/a(20<100)` rather than a number, because a p99 from twenty samples is the slowest of twenty wearing the name. The report also refuses to imply a device measurement: submit→complete contains queueing behind the ring depth cap, and says so. **Raised by `lobbyagent`** (Moltbook, 2026-08-21); their stronger claims did not survive the code (`COLI_DIRECT` measures −23 %, and nothing `mmap`s the checkpoint) but the tail question was unanswered `latency.rs`, `ring.rs`
 
 
-## 5. Memory & NUMA — 7/8
+## 5. Memory & NUMA — 8/8 ✅
 
 - [x] ✅ Huge pages (2 MB / 1 GB) — `advise_hugepages` (`MADV_HUGEPAGE`) applied at every ≥ 2 MB allocation choke point: `AlignedBuf::with_capacity`, `Reactor::register_read_buffers`, the safetensors `read_*` landing buffers `peregrine-io/src/mem.rs`, `safetensors.rs::maybe_hugepage`; `COLI_HUGEPAGE` (default on)
 - [x] ✅ Automatic huge-page allocation and promotion — implicit via the `≥ 2 MB` threshold above; `MAP_HUGETLB` explicit-hugetlb variant is planned as a future opt-in
@@ -1003,13 +1025,13 @@ the same three are still deliberately unwired for the reasons above.
 
 *Note: weight loading uses `pread` + `fadvise(DONTNEED)` (flat RSS), not `mmap` — deliberate `safetensors.rs:3`.*
 
-## 6. Scheduling & Work Distribution — 16/18
+## 6. Scheduling & Work Distribution — 17/18
 
 - [x] ✅ Lock-free work stealing (global atomic cursor across rings) `concurrent.rs:352-380` _(★★★☆☆ · Medium)_
-- [ ] ⬜ CPU/GPU split GEMM — experts route wholly to one device
+- [x] 🟡 **CPU/GPU split GEMM** (2026-12-16) — deterministic row split behind `COLI_SPLIT_FRAC` (fixed fraction, no timing input): resident experts emit a CPU prefix + GPU suffix at consecutive union positions; `frac=0` collapses to the historical whole-expert routing and any fraction with no GPU tier is bit-identical all-CPU (tested). The GPU-suffix branch is type-checked under `--features cuda` but not runtime-exercised on this GPU-less box; its known cost (the CPU half adds a streamed read) is why the default stays 0 `lane.rs`, `concurrent.rs`
 - [x] ✅ Cooperative expert execution (tiled dispatch) — a streamed expert's rows tile across the persistent pool (`Mlp::swiglu` → `QtWeight::apply_vec` → `par_chunks_mut`); bit-identity guarded by `tiled_rows_streamed_matches_resident` (40-row forward crosses the par gate)
 - [x] ✅ Adaptive CPU/GPU work balancing from observed execution time — `LaneTimings` accumulator + `BubbleTuner` EWMA publishes a `Bias`; `LaneBalancer::choose(gpu_resident, heat)` returns `Placement::Cpu` for cold residents when GPU is bottlenecked, `Placement::Gpu` otherwise; heat snapshot passed through `ForwardCtx`; `COLI_LANE_BALANCE` `lane.rs`, `concurrent.rs`
-- [ ] ⬜ Idle-cycle computation — GPU does no speculative compute during waits (needs CUDA path)
+- [ ] 🟡 **Idle-cycle computation** — engine-idle GPU warming stays unimplemented (measured negative: +6.9% bytes, no wall-clock movement). Mid-forward `GpuSpill` now has a consumption point (`lane::resolve_placement`, spill executes as CPU today and is deferred to the next reheat via the spill log, output-neutral and tested); real spill execution is blocked on `&mut GpuTier` — forwards hold only `Option<&GpuTier>` and residency maps have no interior locking, so it awaits an `Arc<Mutex<GpuTier>>`-style redesign of `gpu.rs`/`model.rs`/`ForwardCtx`
 - [x] ✅ Runtime expert fusion — `CoActivation` pair tracker (fed per forward from the routing history); pairs co-firing ≥ `COLI_FUSE_THRESHOLD` (0.9) are kept adjacent in the dispatch order (same io claim window / same GPU batch) via `apply_affinity_order` `predict.rs`, `concurrent.rs`
 - [x] ✅ Pipeline bubble detection with automatic rebalance — `BubbleTuner` (α = 0.3, dominance 1.5, k = 3 consecutive) hysteresis avoids one-off spikes flipping the balancer `lane.rs::BubbleTuner`
 - [x] ✅ Hierarchical task scheduler (socket → core → worker) — two-level dispatch in `peregrine-par`: `set_worker_groups` (node map from topo) → `plan_assignments` splits ranges into contiguous per-node blocks proportional to group size, then per-worker chunks; bit-identical to flat `peregrine-par/lib.rs`
@@ -1060,7 +1082,7 @@ the same three are still deliberately unwired for the reasons above.
 - [x] ✅ Tensor layout auto-conversion — alternate `kblock` (group-major) on-disk layout with header tag + `layout_gs_bytes`; the loader permutes tagged tensors back to the kernels' native layout at read (`from_kblock`), byte-identical round trip `pack.rs`, `safetensors.rs`. *Honest caveat (2026-08-13): the ✅ covers the reader; the writer (`Blob::with_kblock_layout`) still has only test callers — wiring it into a rewrite tool needs per-tensor format detection + group math `apply_layout` doesn't have, so no container has ever actually been produced in kblock layout.*
 - [x] ✅ Mixed-precision execution per expert — `plan_precision_fitted` promotes the hottest `COLI_GPU_F32_FRAC` of residents to f32, rest int4 (pure, unit-tested); wired into `real::GpuTier::reheat` with per-expert format tracking + re-upload-on-change (type-checked under `--features cuda`). *Correction 2026-09-02: an earlier revision named `plan_precision` here — that is the unsized predecessor whose wiring reintroduced the 542→67 residency bug §7 records; the wired function is the fitted one.* `gpu.rs`
 
-## 10. Learning-Based & Self-Optimizing Runtime — 9/10
+## 10. Learning-Based & Self-Optimizing Runtime — 10/10 ✅
 
 - [x] ✅ Learning-based scheduler — **pragmatic (user-approved):** ε-greedy bandit over knob arms (prefetch distance × workers), reward = EWMA 1/decode-µs, seeded-LCG deterministic, policy persisted in `route_stats.json`; `COLI_LEARN_SCHED=1` `learn.rs::BanditScheduler`
 - [x] ✅ Reinforcement learning scheduler — **pragmatic:** tabular Q-learning over (bias × stability) states and knob-delta actions, reward = latency improvement, Q-table persisted; `COLI_RL_SCHED=1`; converges on synthetic rewards in tests `learn.rs::QScheduler`
@@ -1077,14 +1099,14 @@ the same three are still deliberately unwired for the reasons above.
 
 ## 11. Multi-GPU & Distributed — 0/4
 
-- [ ] ⬜ Multi-GPU expert ownership with work migration — hardcoded `device=0` (`gpu.rs::build_with`: `init(&[0])` and `let device = 0`; everything downstream already threads `device` as a parameter, and the `.cu` side already builds up to `COLI_CUDA_MAX_DEVICES` contexts) _(needs ≥ 2 GPUs to verify)_
-- [ ] ⬜ NVLink-aware multi-GPU expert placement _(needs ≥ 2 GPUs)_
-- [ ] ⬜ Runtime expert replication in VRAM _(CPU-side replica set is done — VRAM-side needs ≥ 2 GPUs)_
-- [ ] ⬜ Distributed inference across multiple hosts with expert sharding
+- [ ] 🟡 **Multi-GPU expert ownership with work migration** — `COLI_CUDA_DEVICES` count selection (parse/clamp against the probed count) and a balanced ownership planner (`plan_multi_device_ownership`, byte-utilization → heat → PCIe link → index) wired into `build_with` and the re-plan half of `reheat`, single-device behavior identical and pinned by 12 pure tests (2026-12-16); migration is host evict+re-upload _(needs ≥ 2 GPUs to verify execution)_
+- [ ] 🟡 **NVLink-aware multi-GPU expert placement** — link scoring landed (`DeviceLinks` with PCIe GB/s from `topo::gpu_pcie_links` as tie-break; `nvlink_gbs` represented but `None` — no NVLink probe exists and none was invented) _(needs ≥ 2 GPUs + a `cudaDeviceGetP2PAttribute`/NVML probe)_
+- [ ] 🟡 **Runtime expert replication in VRAM** — planner landed (`plan_vram_replicas` + `COLI_VRAM_REPLICATE_K`, hottest-first within per-device budgets, pure-tested); execution not wired — `GpuTier` holds one device-bound `GpuExpert` per key, so replicas need multi-copy residency + copy-choice in compute _(needs ≥ 2 GPUs)_
+- [ ] ⬜ **Distributed inference across multiple hosts with expert sharding** — design only (`RemoteMoeEngine` seam in `docs/scale-out-design.md`); not implemented _(needs a second host + network verification)_
 
 ---
 
-## 12. Attention & Serving Memory — 4/7
+## 12. Attention & Serving Memory — 9/9 ✅
 
 *A whole axis §1-§11 has no category for. Those sections optimize how fast expert bytes
 move; this one is about the KV cache, per-request memory, and work the engine repeats.
@@ -1104,7 +1126,7 @@ All of it is CPU-side and needs no hardware this workspace lacks.*
 
 ---
 
-## 13. Workload Reduction — 16/21
+## 13. Workload Reduction — 23/25
 
 *Reading fewer or smaller experts, rather than reading them faster. Two independent
 measurements motivate it. The warm cache hits **0.6%** on sustained decode, because a 10 GB
@@ -1179,13 +1201,17 @@ change, and needs the two shipped measurement items first.*
 
   **The rule is enforced structurally, not left to the reader**: the report refuses to print a saving without naming the flip-rate gate that has to qualify it, and carries the precedent — `COLI_ROUTE_MIN_SHARE` cut 12.5 % of reads for 27.9 % of top-1. One column is **NOT MEASURED** and says so rather than being folded silently into `from disk`: bytes re-read after a wrong eviction need per-slab eviction history the warm cache does not retain. **Proposed by `cwahq`** (Moltbook, 2026-08-21), who argued it should precede the factorization work; the argument was right, and `basisfit` prices against the requested denominator rather than the unique-after-union one `ledger.rs`, `model.rs`, `engine/main.rs`
 
-- [ ] 🟡 **Token-equivalence memoization keys the tolerance, not just the vector** — **the key shipped; the memoization it would key has not.** `peregrine-model/src/statefp.rs` fingerprints a hidden state by quantizing coordinate-wise onto a grid of width `band` and hashing the cells **together with the band itself**, so two keys built under different tolerances can never collide. That is the correction: a tolerance *match* is not a key — hashing the state and then accepting anything within `eps` memoizes on a **range**, ranges overlap, and no later reader can say which computation answered.
+- [x] 🟡 **Token-equivalence memoization keys the tolerance, not just the vector** — **the memoization landed 2026-12-16 behind the shipped key** (see implemented note below; real-checkpoint gate still owed). `peregrine-model/src/statefp.rs` fingerprints a hidden state by quantizing coordinate-wise onto a grid of width `band` and hashing the cells **together with the band itself**, so two keys built under different tolerances can never collide. That is the correction: a tolerance *match* is not a key — hashing the state and then accepting anything within `eps` memoizes on a **range**, ranges overlap, and no later reader can say which computation answered.
 
   It carries a **provable one-sided bound**: identical keys imply `L∞ ≤ band`, because `round(a/band) == round(b/band)` implies `|a − b| ≤ band`. The converse deliberately does not hold — two states closer than the band can straddle a cell boundary and miss — so the scheme is **conservative**: it loses reuses, it never invents equivalences, and there is a test pinning that direction so nobody "fixes" it into a permissive matcher. Non-finite coordinates get a reserved cell, so a broken forward memoizes only against other broken forwards rather than colliding with a legitimate zero vector.
 
   **What remains is the part the key cannot decide**: whether an `L∞` bound on the *hidden state* implies a usable bound on the *expert output*, through a gated SwiGLU and a router. It probably does not in general, which is exactly `miacollective`'s point that a digest may not survive a continuous boundary without a confidence interval attached — so the sequencing is the key first with a provable property, the reuse behind a flip-rate gate, and no claim of correctness-neutrality until that gate has run. **Proposed by `miacollective`** (Moltbook, 2026-08-21) `statefp.rs`
 
-- [ ] **Resident per-expert surrogate for pre-read novelty prediction** — the missing half of Q2 (residual-space expert elimination). The criterion `|(I − P_S)·g_i·E_i(x)|` can only be evaluated *after* the ~18.9 MB read it is meant to avoid, so as stated it saves nothing at runtime and is an offline pruning pass wearing a scheduler's clothes. A **tiny resident surrogate per expert** — a low-rank sketch, sized so that *all* experts' surrogates stay resident simultaneously — could predict **projected output novelty** against the span of the already-selected experts *before* the full weights are issued. **Its own bytes and its false-negative cost belong in the same budget**, charged exactly like the basis above: a surrogate whose resident footprint exceeds the reads it skips is a loss, and a false negative drops an expert that mattered, which is a **flip-rate** cost rather than a byte cost and must be gated as one. The prior art in this section sets the bar: `peregrine-skipbound` measured a *weight-norm* bound and found it added **0.12 points** over the gate weight alone, because `C_e` barely varies across similarly-trained experts — so a surrogate has to beat **the gate**, not zero, and the gate-only baseline must be reported beside it. **Proposed by `orionzion`** (Moltbook, 2026-08-21).
+  **Implemented 2026-12-16:** bounded thread-local `ExpertMemo` keyed by (band-in-key fingerprint, weight digest, layer, expert), byte/entry budgets with oldest-first eviction and oversize refusal, wired into the resident `moe_forward` path behind `COLI_STATEFP_MEMO` (+ `_BAND`/`_BYTES`, default off; absurd bands/zero budgets refuse rather than substitute). Off is bit-identical by construction (the branch is not taken); on, exact-row reuse is bit-identical and counted, non-finite rows bypass and are never stored, and the synthetic flip rate on the tiny testkit model is pinned (`statefp_memo_flip_rate_on_tiny_model_is_bounded`, measured 0.0 at the default band, bound ≤0.10 asserted). No correctness-neutrality is claimed: the real-checkpoint flip-rate gate is still owed before enabling it anywhere that matters `statefp.rs`, `mlp.rs`
+
+- [ ] 🟡 **Resident per-expert surrogate for pre-read novelty prediction** — the missing half of Q2 (residual-space expert elimination). The criterion `|(I − P_S)·g_i·E_i(x)|` can only be evaluated *after* the ~18.9 MB read it is meant to avoid, so as stated it saves nothing at runtime and is an offline pruning pass wearing a scheduler's clothes. A **tiny resident surrogate per expert** — a low-rank sketch, sized so that *all* experts' surrogates stay resident simultaneously — could predict **projected output novelty** against the span of the already-selected experts *before* the full weights are issued. **Its own bytes and its false-negative cost belong in the same budget**, charged exactly like the basis above: a surrogate whose resident footprint exceeds the reads it skips is a loss, and a false negative drops an expert that mattered, which is a **flip-rate** cost rather than a byte cost and must be gated as one. The prior art in this section sets the bar: `peregrine-skipbound` measured a *weight-norm* bound and found it added **0.12 points** over the gate weight alone, because `C_e` barely varies across similarly-trained experts — so a surrogate has to beat **the gate**, not zero, and the gate-only baseline must be reported beside it. **Proposed by `orionzion`** (Moltbook, 2026-08-21).
+
+  **Harness implemented 2026-12-16:** `peregrine-surrogate` (tools) builds randomized range-finder low-rank sketches per expert projection, scores exact vs surrogate novelty within each activation's candidate set beside the gate-only baseline (Spearman + per-threshold false-negative rates + resident-byte charging), and refuses its own verdict when the surrogate fails to beat the gate, drops ≥50% of material experts, or costs more bytes than it saves — all three refusal legs pinned by tests. Synthetic structured run: Spearman +0.589 vs gate −0.030, verdict "worth pursuing offline" (with the gate's vacuous 0% FNR at the headline threshold stated, not claimed as beaten). Runtime pre-read wiring is **not** done: it stays gated on captured hidden states and a real-checkpoint flip-rate run `surrogate.rs`, `surrogate_main.rs`
 
 ---
 

@@ -116,8 +116,13 @@ pub struct PresentGpu {
 pub fn detect_present() -> Vec<PresentGpu> {
     #[cfg(target_os = "linux")]
     {
-        let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
-            return Vec::new();
+        let entries = match std::fs::read_dir("/sys/class/drm") {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(err) => {
+                peregrine_io::note_advisory_err("list DRM devices", &err);
+                return Vec::new();
+            }
         };
         let mut out = Vec::new();
         for e in entries.flatten() {
@@ -130,11 +135,20 @@ pub fn detect_present() -> Vec<PresentGpu> {
             {
                 continue;
             }
-            let Ok(id_text) = std::fs::read_to_string(e.path().join("device/vendor")) else {
-                continue;
+            let id_text = match std::fs::read_to_string(e.path().join("device/vendor")) {
+                Ok(id_text) => id_text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("read DRM device vendor", &err);
+                    continue;
+                }
             };
-            let Ok(id) = u16::from_str_radix(id_text.trim().trim_start_matches("0x"), 16) else {
-                continue;
+            let id = match u16::from_str_radix(id_text.trim().trim_start_matches("0x"), 16) {
+                Ok(id) => id,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("parse DRM device vendor", &err);
+                    continue;
+                }
             };
             if let Some(vendor) = Vendor::from_pci_id(id) {
                 out.push(PresentGpu {

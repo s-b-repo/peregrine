@@ -709,8 +709,7 @@ pub unsafe fn unpin_host(ptr: *mut u8, len: usize) -> bool {
 /// Register the CUDA callbacks with the aligned buffer allocator.
 #[cfg(feature = "cuda")]
 pub fn install_host_pinning() -> bool {
-    // SAFETY: both callbacks check or forward the sizes of live allocations.
-    unsafe { peregrine_io::set_pin_hook(pin_host, unpin_host) };
+    peregrine_io::set_pin_hook(pin_host, unpin_host);
     peregrine_io::pin_hook_installed()
 }
 
@@ -2492,8 +2491,12 @@ mod gpu_tests {
             return Ok(());
         }
         const LEN: usize = 4 << 20; // over MIN_PIN_BYTES, and page-aligned below
-        let Ok(layout) = std::alloc::Layout::from_size_align(LEN, 4096) else {
-            return Ok(());
+        let layout = match std::alloc::Layout::from_size_align(LEN, 4096) {
+            Ok(layout) => layout,
+            Err(err) => {
+                peregrine_core::note_advisory_err("aligned test layout", &err);
+                return Ok(());
+            }
         };
         // SAFETY: non-zero size, power-of-two alignment; freed exactly once below.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };

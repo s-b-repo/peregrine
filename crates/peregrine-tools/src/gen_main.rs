@@ -454,8 +454,15 @@ fn main() -> std::process::ExitCode {
         if payload == "[DONE]" {
             break;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
-            continue;
+        let v = match serde_json::from_str::<serde_json::Value>(payload) {
+            Ok(v) => v,
+            Err(err) => {
+                peregrine_core::note_advisory_err(
+                    "peregrine-gen stream payload parse (line skipped)",
+                    &err,
+                );
+                continue;
+            }
         };
         let choice = &v["choices"][0];
         if let Some(fr) = choice["finish_reason"].as_str() {

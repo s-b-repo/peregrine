@@ -7,9 +7,11 @@
 //!
 //! **Devices and vendors.** The tier spans every device
 //! [`crate::devices::selected_devices`] returns (`COLI_GPU_DEVICES`, default one
-//! CUDA device): residency is *partitioned* across them via an owner map, and a
-//! forward dispatches each device's group on its own thread in parallel, folding
-//! partials in fixed device order so output never depends on completion order.
+//! CUDA device) — or, when that list is unset, the first `COLI_CUDA_DEVICES`
+//! devices the driver probe reports: residency is *partitioned* across them
+//! via an owner map, and a forward dispatches each device's group on its own
+//! thread in parallel, folding partials in fixed device order so output never
+//! depends on completion order.
 //! The kernels themselves are vendor-neutral C ABI — NVIDIA today, AMD/ROCm via
 //! hipcc of the same source (see `docs/gpu-vendors.md`).
 //!
@@ -547,8 +549,10 @@ pub fn partition_placement(
 }
 
 /// The device index with the most room for `bytes`, ties to the lowest index —
-/// the one-expert form of [`partition_placement`]'s rule, so build and reheat
-/// target devices identically. `None` when no device fits it.
+/// the one-expert form of [`partition_placement`]'s byte-only rule (still what
+/// the incremental swap policy in `reheat` targets with). `build` and the
+/// re-plan in `reheat` use [`pick_device_balanced`], which generalizes this
+/// with heat and link tie-breaks. `None` when no device fits it.
 pub fn pick_device(remaining: &[usize], bytes: usize) -> Option<usize> {
     remaining
         .iter()
@@ -556,6 +560,466 @@ pub fn pick_device(remaining: &[usize], bytes: usize) -> Option<usize> {
         .max_by_key(|&(i, &r)| (r, std::cmp::Reverse(i)))
         .filter(|&(_, &r)| r >= bytes)
         .map(|(i, _)| i)
+}
+
+// ---------------------------------------------------------------------------
+// §11 multi-GPU core (`docs/todo.md` §11, `docs/scale-out-design.md` §1/§3/§4):
+// device-count selection, a heat+byte-balanced ownership planner, link-aware
+// placement scoring, and the VRAM replication planner. Everything here is
+// pure except the two `COLI_*` env wrappers and [`DeviceLinks::from_topo`],
+// so the policy is unit-testable on a one-GPU box; `build_with` and the
+// re-plan half of `reheat` are the only hardware consumers. What execution on
+// ≥2 GPUs still has to prove is stated per item rather than implied.
+// ---------------------------------------------------------------------------
+
+/// Backend context-array bound: `COLI_CUDA_MAX_DEVICES` (`cuda/backend_cuda.h:21`).
+/// `coli_cuda_init` rejects a device list longer than this **all-or-nothing**,
+/// so a requested count is clamped to it before the probed count is consulted.
+pub const MAX_TIER_DEVICES: i32 = 16;
+
+/// Parse a `COLI_CUDA_DEVICES` value: a plain non-negative device **count**
+/// (`"2"`), whitespace tolerated. This is deliberately not `COLI_GPU_DEVICES`
+/// ([`crate::devices::parse_device_list`]'s vendor-prefixed ordinal list): the
+/// count answers "how many of the probed devices, from device 0", the list
+/// answers "exactly which". Negative, fractional, list-shaped, empty and
+/// overflowing values are all errors — the fallback for an error is the
+/// caller's decision (see [`devices_for_cuda_count`]), not this function's.
+pub fn parse_cuda_device_count(spec: &str) -> Result<i32, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err("COLI_CUDA_DEVICES: empty value (expected a device count)".to_string());
+    }
+    let n: i32 = spec.parse().map_err(|e| {
+        format!("COLI_CUDA_DEVICES: bad count {spec:?} (expected a non-negative integer): {e}")
+    })?;
+    if n < 0 {
+        return Err(format!(
+            "COLI_CUDA_DEVICES: negative count {n} (expected a non-negative integer)"
+        ));
+    }
+    Ok(n)
+}
+
+/// Clamp a requested device count to what exists: at most `probed` (the
+/// driver's report, [`peregrine_cuda::probe_device_count`] at the call site),
+/// at most [`MAX_TIER_DEVICES`], never below zero. A non-positive probe means
+/// "no usable device was reported", which clamps every request to zero —
+/// asking harder cannot conjure a card.
+pub fn clamp_device_count(requested: i32, probed: i32) -> i32 {
+    let probed = probed.clamp(0, MAX_TIER_DEVICES);
+    requested.clamp(0, probed)
+}
+
+/// The device ordinals for a `COLI_CUDA_DEVICES` count, given the probed count.
+///
+/// - unset (`None`) → the historical default: device 0 alone when the probe
+///   saw at least one device, nothing otherwise;
+/// - `"0"` → no devices (an explicit "no VRAM tier", not a fallback);
+/// - `"1"` → `[0]`, bit-identical to the unset case;
+/// - `"n"` → `[0, …, n−1]` clamped by [`clamp_device_count`] (`n` above the
+///   probed count asks for every device that exists, never for a missing one);
+/// - malformed → the historical default above. The env-reading caller reports
+///   the parse error first, so a typo degrades to one device *loudly* rather
+///   than to a tier of a size nobody chose silently.
+pub fn devices_for_cuda_count(spec: Option<&str>, probed: i32) -> Vec<i32> {
+    match spec {
+        None => {
+            if probed >= 1 {
+                vec![0]
+            } else {
+                Vec::new()
+            }
+        }
+        Some(s) => match parse_cuda_device_count(s) {
+            Ok(n) => (0..clamp_device_count(n, probed)).collect(),
+            Err(err) => {
+                peregrine_io::note_advisory_err(
+                    "COLI_CUDA_DEVICES parse (defaulting to device 0)",
+                    &err,
+                );
+                if probed >= 1 {
+                    vec![0]
+                } else {
+                    Vec::new()
+                }
+            }
+        },
+    }
+}
+
+/// Per-device link bandwidths for placement scoring.
+///
+/// `pcie_gbs[d]` is device *d*'s raw PCIe signalling product (GT/s × lanes,
+/// see [`pcie_bandwidth_gbs`]) in the order `peregrine_io::topo::gpu_pcie_links`
+/// enumerates (BDF-sorted sysfs order). Aligning that order with backend
+/// device ordinals by position is an **assumption, not a probe**: no existing
+/// API maps a CUDA ordinal to a PCI BDF, and ordinals follow driver
+/// enumeration, which usually but not provably agrees with BDF order. The
+/// consequence is bounded by construction — links only break ties between
+/// equally balanced devices in [`pick_device_balanced`], they never change
+/// what fits — so a mismatched alignment degrades placement quality, never
+/// residency capacity or correctness.
+///
+/// `nvlink_gbs` is the future input, represented now so the planner's shape
+/// does not have to change when a probe exists. It is `None` today because no
+/// NVLink probe exists: `peregrine-io`'s topology discovery covers PCIe link
+/// speed/width and NUMA, and NVLink topology needs
+/// `cudaDeviceGetP2PAttribute`/NVML (scale-out-design §3), which nothing here
+/// calls. When it lands it is a pairwise `[from][to]` matrix in GB/s; scoring
+/// must then use it for co-activation affinity, not as a per-device upload
+/// speed, and must not claim a benefit this code cannot measure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceLinks {
+    pub pcie_gbs: Vec<f64>,
+    pub nvlink_gbs: Option<Vec<Vec<f64>>>,
+}
+
+impl DeviceLinks {
+    /// Links aligned to device indices by position, padded with 0.0 (unknown,
+    /// ties with other unknowns) or truncated to `n_devices`. `nvlink_gbs` is
+    /// `None` — see the struct doc.
+    pub fn from_pcie_links(
+        links: &[peregrine_io::topo::PcieLink],
+        n_devices: usize,
+    ) -> DeviceLinks {
+        let mut pcie_gbs: Vec<f64> = links
+            .iter()
+            .take(n_devices)
+            .map(pcie_bandwidth_gbs)
+            .collect();
+        pcie_gbs.resize(n_devices, 0.0);
+        DeviceLinks {
+            pcie_gbs,
+            nvlink_gbs: None,
+        }
+    }
+
+    /// [`Self::from_pcie_links`] over the live topology probe. One sysfs sweep
+    /// per tier build; the result only ever breaks placement ties.
+    pub fn from_topo(n_devices: usize) -> DeviceLinks {
+        let links: Vec<peregrine_io::topo::PcieLink> = peregrine_io::topo::gpu_pcie_links()
+            .into_iter()
+            .map(|(_, link)| link)
+            .collect();
+        Self::from_pcie_links(&links, n_devices)
+    }
+
+    /// Device `d`'s PCIe bandwidth (0.0 when unknown/out of range).
+    pub fn pcie(&self, device: usize) -> f64 {
+        self.pcie_gbs.get(device).copied().unwrap_or(0.0)
+    }
+}
+
+/// The GT/s figure out of a kernel `current_link_speed` string (`"16 GT/s
+/// PCIe"`, `"8 GT/s"`): the leading numeric token, or 0.0 when the string
+/// carries none. Sysfs spelling is the kernel's, so this parses the one shape
+/// the kernel actually emits and treats everything else as unknown.
+pub fn parse_pcie_speed_gts(speed: &str) -> f64 {
+    speed
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// Raw PCIe signalling bandwidth of one link: GT/s × lane width.
+///
+/// Stated as what it is and no more: the product is proportional to the raw
+/// signalling rate, **before** encoding overhead (8b/10b on Gen 1/2 versus
+/// 128b/130b from Gen 3), so it is a *relative* score across devices on one
+/// host, not an effective-throughput measurement and not a number to quote
+/// as achievable GB/s. Unparseable speed or zero width scores 0.0 (unknown).
+pub fn pcie_bandwidth_gbs(link: &peregrine_io::topo::PcieLink) -> f64 {
+    parse_pcie_speed_gts(&link.speed) * link.width as f64
+}
+
+/// Choose the device for one expert: among devices whose remaining room fits
+/// `bytes`, the one that stays most balanced after taking it.
+///
+/// Comparing in order, each step only consulted on an exact tie above it:
+/// 1. **byte utilization** after admission — `(used + bytes) / budget`,
+///    compared as cross-multiplied `u128`s so no float rounding decides a
+///    tie. This is [`partition_placement`]'s most-room rule made proportional
+///    (a 600-unit card should carry more than a 200-unit one, not merely win
+///    while its absolute remainder is larger);
+/// 2. **accumulated heat** (`used_heat`, plus this candidate's) — the hotter
+///    work spreads instead of piling onto whichever card was emptiest when
+///    the two hottest experts were placed;
+/// 3. **PCIe link bandwidth** ([`DeviceLinks::pcie`]) — reheat migrations
+///    re-upload from the host, so a tie goes to the wider/faster link;
+/// 4. **lowest index**, by scanning ascending and replacing only on a
+///    strictly-better candidate.
+///
+/// `None` when nothing fits. With one device this is exactly [`pick_device`]
+/// (sole candidate, fits or not), which is the single-device identity the
+/// §11 work is held to.
+pub fn pick_device_balanced(pick: &BalancedPick<'_>) -> Option<usize> {
+    fn is_better(a: usize, b: usize, pick: &BalancedPick<'_>) -> bool {
+        let (remaining, budgets, used_heat, cand_heat, bytes, links) = (
+            pick.remaining,
+            pick.budgets,
+            pick.used_heat,
+            pick.cand_heat,
+            pick.bytes,
+            pick.links,
+        );
+        // (1) Byte utilization after admission, cross-multiplied.
+        let budget_a = budgets.get(a).copied().unwrap_or(0).max(1) as u128;
+        let budget_b = budgets.get(b).copied().unwrap_or(0).max(1) as u128;
+        let used_a = budgets
+            .get(a)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(remaining.get(a).copied().unwrap_or(0)) as u128;
+        let used_b = budgets
+            .get(b)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(remaining.get(b).copied().unwrap_or(0)) as u128;
+        let lhs = (used_a + bytes as u128) * budget_b;
+        let rhs = (used_b + bytes as u128) * budget_a;
+        if lhs != rhs {
+            return lhs < rhs;
+        }
+        // (2) Accumulated heat after admission.
+        let heat_a = used_heat
+            .get(a)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(cand_heat);
+        let heat_b = used_heat
+            .get(b)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(cand_heat);
+        if heat_a != heat_b {
+            return heat_a < heat_b;
+        }
+        // (3) Wider/faster PCIe link.
+        let link_a = links.pcie(a);
+        let link_b = links.pcie(b);
+        if link_a.total_cmp(&link_b) != std::cmp::Ordering::Equal {
+            return link_a > link_b;
+        }
+        // (4) Lowest index — ascending scan means `a` (challenger) only ever
+        // wins above; an exact tie keeps the incumbent `b`.
+        false
+    }
+    let mut best: Option<usize> = None;
+    for d in 0..pick.remaining.len() {
+        if pick.remaining[d] < pick.bytes {
+            continue;
+        }
+        match best {
+            None => best = Some(d),
+            Some(b) => {
+                if is_better(d, b, pick) {
+                    best = Some(d);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The inputs of one [`pick_device_balanced`] decision, bundled (the same
+/// reason `ReduceArgs` exists in `mod real`): eight loose parameters would
+/// invite transposed `remaining`/`budgets` at a call site, and a transposed
+/// balance ledger picks the *fullest* card with no symptom but slow placement.
+pub struct BalancedPick<'a> {
+    /// Room left per device, same order as `budgets`.
+    pub remaining: &'a [usize],
+    /// Per-device byte budgets, same order as `remaining`.
+    pub budgets: &'a [usize],
+    /// Routing heat already resident per device, same order again.
+    pub used_heat: &'a [u64],
+    /// This candidate expert's heat (`counts` lookup at the call site).
+    pub cand_heat: u64,
+    /// This candidate's byte size.
+    pub bytes: usize,
+    /// Per-device link scores, tie-break only.
+    pub links: &'a DeviceLinks,
+}
+
+/// Assign a heat-ordered placement to devices, balancing bytes and heat.
+///
+/// `placement` arrives in heat order (what [`solve_residency_sized`] /
+/// [`rank_by_heat`] emit); each expert goes to [`pick_device_balanced`]'s
+/// choice for its real byte size. The walk **stops at the first expert that
+/// fits no device** — everything after it is colder, which is the same
+/// truncation rule [`partition_placement`] and the single-device upload loop
+/// always had, generalized unchanged.
+///
+/// Single-device identity is the contract this is held to: with one budget it
+/// returns exactly [`partition_placement`]'s prefix (asserted in tests for
+/// fitting and first-non-fit placements), so enabling this planner cannot
+/// reshuffle a one-card tier. Empty budgets assign nothing.
+///
+/// Execution note, so the boundary is explicit: build uploads each expert
+/// from the host to its owner, and `reheat` migrates by evict + host
+/// re-upload to the balanced target. There is **no device-to-device peer
+/// copy** in this tier; that (and any NVLink use, [`DeviceLinks::nvlink_gbs`])
+/// remains ≥2-GPU hardware work, and nothing here claims otherwise.
+pub fn plan_multi_device_ownership(
+    placement: &[(usize, usize)],
+    heat_of: impl Fn(&(usize, usize)) -> u32,
+    budgets: &[usize],
+    bytes_of: impl Fn(&(usize, usize)) -> usize,
+    links: &DeviceLinks,
+) -> Vec<((usize, usize), usize)> {
+    let mut remaining = budgets.to_vec();
+    let mut used_heat = vec![0u64; budgets.len()];
+    let mut out = Vec::with_capacity(placement.len());
+    for key in placement {
+        let bytes = bytes_of(key);
+        let heat = heat_of(key) as u64;
+        let Some(dev) = pick_device_balanced(&BalancedPick {
+            remaining: &remaining,
+            budgets,
+            used_heat: &used_heat,
+            cand_heat: heat,
+            bytes,
+            links,
+        }) else {
+            break;
+        };
+        remaining[dev] = remaining[dev].saturating_sub(bytes);
+        used_heat[dev] = used_heat[dev].saturating_add(heat);
+        out.push((*key, dev));
+    }
+    out
+}
+
+/// Parse `COLI_VRAM_REPLICATE_K`: extra VRAM copies per expert beyond its
+/// owner copy. `0` (and every malformed value the env wrapper turns into 0)
+/// is off — the historical single-copy tier.
+pub fn parse_vram_replicate_k(spec: &str) -> Result<usize, String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(
+            "COLI_VRAM_REPLICATE_K: empty value (expected a non-negative integer)".to_string(),
+        );
+    }
+    let k: usize = spec.parse().map_err(|e| {
+        format!("COLI_VRAM_REPLICATE_K: bad count {spec:?} (expected a non-negative integer): {e}")
+    })?;
+    Ok(k)
+}
+
+/// `COLI_VRAM_REPLICATE_K`, read once per plan. Unset → 0 (off, the
+/// bit-identical default); malformed → advisory + 0, never a guessed count.
+pub fn vram_replicate_k() -> usize {
+    match std::env::var("COLI_VRAM_REPLICATE_K") {
+        Ok(v) => match parse_vram_replicate_k(&v) {
+            Ok(k) => k,
+            Err(msg) => {
+                eprintln!("peregrine: {msg}; VRAM replication off");
+                0
+            }
+        },
+        Err(std::env::VarError::NotPresent) | Err(std::env::VarError::NotUnicode(_)) => 0,
+    }
+}
+
+/// One expert's replica placements beyond its owner copy: the devices that
+/// should additionally hold it. Produced by [`plan_vram_replicas`]; consumed
+/// by **nothing yet** — see the honesty note there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaPlan {
+    pub key: (usize, usize),
+    pub owner: usize,
+    pub extra_devices: Vec<usize>,
+}
+
+/// Choose VRAM replica placements for a primary assignment.
+///
+/// The hottest assigned experts earn up to `max_extra` additional copies on
+/// other devices, so a routed token need not wait on the owner's card. Pure
+/// and deterministic: candidates are ordered by heat descending, ties by
+/// ascending `(layer, expert)`; each copy goes to the fitting device (never
+/// the owner, never a device already chosen for this expert) with the most
+/// budget remaining after primary assignment and earlier replicas, ties to
+/// the lowest index. An expert that fits no extra copy gets no entry rather
+/// than a partial promise.
+///
+/// Hard boundaries, both asserted in tests:
+/// - **one device (`budgets.len() < 2`) or `max_extra == 0` → no replicas**,
+///   which is the single-device identity: today's tier is single-copy;
+/// - per-device bytes (primary + replicas) never exceed that device's
+///   budget, given a primary assignment that itself fits.
+///
+/// **What is deliberately not wired.** Executing a plan needs residency to
+/// hold *several* `GpuExpert`s per `(layer, expert)` — today `GpuTier`'s map
+/// holds exactly one, device-bound handle per key — plus compute choosing a
+/// local copy and a peer-copy/upload path per replica (the host upload at
+/// build/reheat is the candidate mechanism). That restructure is unverifiable
+/// without ≥2 GPUs, so this planner lands alone, documented, rather than
+/// behind a hardware check that can never fire here. The CPU-side replica set
+/// (`COLI_REPLICATE_K`) is unaffected and remains the shipped half.
+pub fn plan_vram_replicas(
+    assignment: &[((usize, usize), usize)],
+    counts: &[u32],
+    n_experts: usize,
+    budgets: &[usize],
+    bytes_of: impl Fn(&(usize, usize)) -> usize,
+    max_extra: usize,
+) -> Vec<ReplicaPlan> {
+    if budgets.len() < 2 || max_extra == 0 || assignment.is_empty() {
+        return Vec::new();
+    }
+    // Room each device has left after the primary assignment.
+    let mut remaining = budgets.to_vec();
+    for (key, dev) in assignment {
+        if let Some(slot) = remaining.get_mut(*dev) {
+            *slot = slot.saturating_sub(bytes_of(key));
+        }
+    }
+    let heat_of = |key: &(usize, usize)| -> u32 {
+        key.0
+            .checked_mul(n_experts)
+            .and_then(|base| base.checked_add(key.1))
+            .and_then(|i| counts.get(i))
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut order: Vec<((usize, usize), usize)> = assignment.to_vec();
+    order.sort_by(|a, b| heat_of(&b.0).cmp(&heat_of(&a.0)).then(a.0.cmp(&b.0)));
+    let mut out = Vec::new();
+    for (key, owner) in order {
+        let bytes = bytes_of(&key);
+        let mut extra_devices: Vec<usize> = Vec::new();
+        while extra_devices.len() < max_extra {
+            // Most remaining room among devices that fit and are not already
+            // chosen for this expert; ties to the lowest index (ascending
+            // index-scan, strictly-greater replacement only).
+            let mut best: Option<usize> = None;
+            for d in 0..remaining.len() {
+                if d == owner || extra_devices.contains(&d) || remaining[d] < bytes {
+                    continue;
+                }
+                match best {
+                    None => best = Some(d),
+                    Some(b) => {
+                        if remaining[d] > remaining[b] {
+                            best = Some(d);
+                        }
+                    }
+                }
+            }
+            let Some(dev) = best else { break };
+            remaining[dev] = remaining[dev].saturating_sub(bytes);
+            extra_devices.push(dev);
+        }
+        if !extra_devices.is_empty() {
+            out.push(ReplicaPlan {
+                key,
+                owner,
+                extra_devices,
+            });
+        }
+    }
+    out
 }
 
 /// One line describing an owner map: per-device resident counts in ascending
@@ -1860,6 +2324,326 @@ mod placement_tests {
     }
 }
 
+#[cfg(test)]
+mod multigpu_tests {
+    use super::{
+        clamp_device_count, devices_for_cuda_count, parse_cuda_device_count, parse_pcie_speed_gts,
+        parse_vram_replicate_k, partition_placement, pcie_bandwidth_gbs, pick_device,
+        pick_device_balanced, plan_multi_device_ownership, plan_vram_replicas, BalancedPick,
+        DeviceLinks, ReplicaPlan,
+    };
+
+    fn links(pcie_gbs: &[f64]) -> DeviceLinks {
+        DeviceLinks {
+            pcie_gbs: pcie_gbs.to_vec(),
+            nvlink_gbs: None,
+        }
+    }
+
+    #[test]
+    fn cuda_device_count_parses_plain_counts_only() {
+        assert_eq!(parse_cuda_device_count("2"), Ok(2));
+        assert_eq!(parse_cuda_device_count(" 3 "), Ok(3));
+        assert_eq!(parse_cuda_device_count("0"), Ok(0));
+        for bad in [
+            "",
+            " ",
+            "x",
+            "-1",
+            "1.5",
+            "2,3",
+            "cuda:1",
+            "9999999999999999999",
+        ] {
+            assert!(
+                parse_cuda_device_count(bad).is_err(),
+                "{bad:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn cuda_device_count_clamps_to_probed_and_backend_max() {
+        assert_eq!(clamp_device_count(5, 2), 2, "above probed clamps down");
+        assert_eq!(clamp_device_count(20, 32), 16, "backend context bound wins");
+        assert_eq!(clamp_device_count(3, 0), 0, "no probed device, no devices");
+        assert_eq!(clamp_device_count(3, -2), 0, "a negative probe is no probe");
+        assert_eq!(clamp_device_count(0, 4), 0, "explicit zero stays zero");
+        assert_eq!(clamp_device_count(1, 1), 1);
+    }
+
+    #[test]
+    fn devices_for_cuda_count_defaults_fallbacks_and_singleton_identity() {
+        // Unset is the historical one-device default, gated on the probe.
+        assert_eq!(devices_for_cuda_count(None, 1), vec![0]);
+        assert_eq!(devices_for_cuda_count(None, 4), vec![0]);
+        assert!(devices_for_cuda_count(None, 0).is_empty());
+        // "1" must be indistinguishable from unset: the single-device tier.
+        assert_eq!(devices_for_cuda_count(Some("1"), 1), vec![0]);
+        assert_eq!(devices_for_cuda_count(Some("1"), 4), vec![0]);
+        // Real multi-device counts, clamped to what the probe reported.
+        assert_eq!(devices_for_cuda_count(Some("2"), 4), vec![0, 1]);
+        assert_eq!(devices_for_cuda_count(Some("9"), 2), vec![0, 1]);
+        // Explicit zero is "no tier", not a fallback.
+        assert!(devices_for_cuda_count(Some("0"), 4).is_empty());
+        // Malformed (the caller reports it) degrades to the one-device default.
+        assert_eq!(devices_for_cuda_count(Some("bad"), 3), vec![0]);
+        assert!(devices_for_cuda_count(Some("bad"), 0).is_empty());
+    }
+
+    #[test]
+    fn single_device_ownership_matches_partition_placement() {
+        // The §11 identity contract: one budget through the new planner is
+        // exactly the old planner's prefix, including stopping at the first
+        // expert that does not fit.
+        let placement = [(0usize, 0usize), (0, 1), (1, 0), (1, 1), (1, 2)];
+        let sizes = |&(_, e): &(usize, usize)| if e == 0 { 100 } else { 60 };
+        let heats = |&(_, e): &(usize, usize)| (10 - e) as u32;
+        for budget in [1000usize, 260, 220, 159] {
+            let new =
+                plan_multi_device_ownership(&placement, heats, &[budget], sizes, &links(&[0.0]));
+            let old = partition_placement(&placement, &[budget], sizes);
+            assert_eq!(
+                new, old,
+                "budget {budget}: single device must not reshuffle"
+            );
+        }
+        // First-non-fit stop, explicitly: the 900-unit expert ends the walk.
+        let placement = [(0usize, 0usize), (0, 1), (0, 2), (0, 3)];
+        let size = |&(_, e): &(usize, usize)| if e == 2 { 900 } else { 100 };
+        let heat = |_: &(usize, usize)| 1u32;
+        let got = plan_multi_device_ownership(&placement, heat, &[1000], size, &links(&[0.0]));
+        assert_eq!(got, vec![((0, 0), 0), ((0, 1), 0)]);
+    }
+
+    #[test]
+    fn balanced_ownership_spreads_bytes_and_heat() {
+        // Eight uniform experts, hottest first, equal budgets: byte
+        // utilization spreads them 400/400 and 4/4, and where utilization
+        // ties the heat term pairs placements so total heat balances too
+        // (180/180 below — plain alternation would pile e0+e2+… on dev0).
+        let placement: Vec<(usize, usize)> = (0..8).map(|e| (0, e)).collect();
+        let heat_of = |&(_, e): &(usize, usize)| (80 - 10 * e) as u32;
+        let got = plan_multi_device_ownership(
+            &placement,
+            heat_of,
+            &[400, 400],
+            |_| 100,
+            &links(&[0.0, 0.0]),
+        );
+        let devices: Vec<usize> = got.iter().map(|&(_, d)| d).collect();
+        assert_eq!(devices, vec![0, 1, 1, 0, 0, 1, 1, 0]);
+        for dev in [0usize, 1] {
+            let bytes: usize = got.iter().filter(|&&(_, d)| d == dev).count() * 100;
+            assert_eq!(
+                bytes, 400,
+                "device {dev} filled exactly to budget, not past it"
+            );
+            let heat: u32 = got
+                .iter()
+                .filter(|&&(_, d)| d == dev)
+                .map(|&(k, _)| heat_of(&k))
+                .sum();
+            assert_eq!(heat, 180, "device {dev} carries half the total heat");
+        }
+        // Unequal budgets: the larger card carries more, and nothing overruns.
+        let got = plan_multi_device_ownership(
+            &placement,
+            heat_of,
+            &[600, 200],
+            |_| 100,
+            &links(&[0.0, 0.0]),
+        );
+        let on = |dev: usize| got.iter().filter(|&&(_, d)| d == dev).count();
+        assert!(on(0) > on(1), "bigger budget absorbs more: {got:?}");
+        assert!(
+            on(0) * 100 <= 600 && on(1) * 100 <= 200,
+            "budgets respected: {got:?}"
+        );
+        // Determinism: same inputs, same owner map.
+        let again = plan_multi_device_ownership(
+            &placement,
+            heat_of,
+            &[600, 200],
+            |_| 100,
+            &links(&[0.0, 0.0]),
+        );
+        assert_eq!(got, again);
+        // Degenerate shapes assign nothing rather than guessing.
+        assert!(
+            plan_multi_device_ownership(&placement, heat_of, &[], |_| 100, &links(&[])).is_empty()
+        );
+        assert!(
+            plan_multi_device_ownership(&[], heat_of, &[100], |_| 100, &links(&[0.0])).is_empty()
+        );
+    }
+
+    #[test]
+    fn link_bandwidth_breaks_placement_ties_wider_first() {
+        // Equal budgets, equal (zero) accumulated heat: the first expert goes
+        // to the wider-link device; the second then balances to the other.
+        let placement = [(0usize, 0usize), (0, 1)];
+        let got = plan_multi_device_ownership(
+            &placement,
+            |_| 0,
+            &[200, 200],
+            |_| 100,
+            &links(&[32.0, 256.0]),
+        );
+        assert_eq!(got, vec![((0, 0), 1), ((0, 1), 0)]);
+    }
+
+    #[test]
+    fn pick_device_balanced_is_pick_device_on_one_device() {
+        let l = links(&[0.0]);
+        let pick = |remaining: &'static [usize]| BalancedPick {
+            remaining,
+            budgets: &[100],
+            used_heat: &[0],
+            cand_heat: 7,
+            bytes: 100,
+            links: &l,
+        };
+        assert_eq!(
+            pick_device_balanced(&pick(&[100])),
+            pick_device(&[100], 100)
+        );
+        assert_eq!(pick_device_balanced(&pick(&[99])), pick_device(&[99], 100));
+        let empty = BalancedPick {
+            remaining: &[],
+            budgets: &[],
+            used_heat: &[],
+            cand_heat: 0,
+            bytes: 0,
+            links: &links(&[]),
+        };
+        assert_eq!(pick_device_balanced(&empty), None);
+    }
+
+    #[test]
+    fn pcie_bandwidth_is_gt_per_second_times_width() {
+        let link = |speed: &str, width: u32| peregrine_io::topo::PcieLink {
+            speed: speed.to_string(),
+            width,
+        };
+        assert_eq!(pcie_bandwidth_gbs(&link("16 GT/s PCIe", 16)), 256.0);
+        assert_eq!(pcie_bandwidth_gbs(&link("8 GT/s", 4)), 32.0);
+        assert_eq!(pcie_bandwidth_gbs(&link("2.5 GT/s PCIe", 1)), 2.5);
+        assert_eq!(pcie_bandwidth_gbs(&link("garbage", 16)), 0.0);
+        assert_eq!(pcie_bandwidth_gbs(&link("", 16)), 0.0);
+        assert_eq!(pcie_bandwidth_gbs(&link("16 GT/s PCIe", 0)), 0.0);
+        assert_eq!(parse_pcie_speed_gts("32 GT/s PCIe"), 32.0);
+        assert_eq!(parse_pcie_speed_gts("GT/s"), 0.0);
+    }
+
+    #[test]
+    fn device_links_pad_truncate_and_leave_nvlink_absent() {
+        let one = vec![peregrine_io::topo::PcieLink {
+            speed: "16 GT/s PCIe".to_string(),
+            width: 16,
+        }];
+        let padded = DeviceLinks::from_pcie_links(&one, 3);
+        assert_eq!(padded.pcie_gbs, vec![256.0, 0.0, 0.0]);
+        assert_eq!(padded.nvlink_gbs, None, "no NVLink probe exists yet");
+        assert_eq!(
+            padded.pcie(99),
+            0.0,
+            "out-of-range reads are unknown, not a panic"
+        );
+        let three: Vec<peregrine_io::topo::PcieLink> = (0..3)
+            .map(|_| peregrine_io::topo::PcieLink {
+                speed: "8 GT/s".to_string(),
+                width: 8,
+            })
+            .collect();
+        assert_eq!(DeviceLinks::from_pcie_links(&three, 2).pcie_gbs.len(), 2);
+    }
+
+    #[test]
+    fn vram_replicate_k_parses_or_is_off() {
+        assert_eq!(parse_vram_replicate_k("2"), Ok(2));
+        assert_eq!(parse_vram_replicate_k(" 1 "), Ok(1));
+        assert_eq!(parse_vram_replicate_k("0"), Ok(0));
+        for bad in ["", "x", "-1", "1.5"] {
+            assert!(
+                parse_vram_replicate_k(bad).is_err(),
+                "{bad:?} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn vram_replicas_are_empty_on_one_device_or_when_off() {
+        // The single-device identity: no replicas exist to plan.
+        let assignment = vec![((0usize, 0usize), 0usize), ((0, 1), 0)];
+        let counts = vec![10u32, 5];
+        assert!(
+            plan_vram_replicas(&assignment, &counts, 2, &[10_000], |_| 100, 2).is_empty(),
+            "one device cannot replicate within itself"
+        );
+        assert!(
+            plan_vram_replicas(&assignment, &counts, 2, &[1000, 1000], |_| 100, 0).is_empty(),
+            "K=0 is off"
+        );
+        assert!(plan_vram_replicas(&[], &counts, 2, &[1000, 1000], |_| 100, 1).is_empty());
+    }
+
+    #[test]
+    fn vram_replicas_go_to_the_hottest_that_fit_and_respect_budgets() {
+        // Primary: dev0 {e0, e1}, dev1 {e2} at 100 each; remaining 100/100.
+        // Heat: e1 hottest, e2 next, e0 coldest. K=1: replicas land e1->dev1
+        // then e2->dev0, filling both cards exactly; e0 gets none (no room).
+        let assignment = vec![((0usize, 0usize), 0usize), ((0, 1), 0), ((0, 2), 1)];
+        let counts = vec![1u32, 100, 50];
+        let got = plan_vram_replicas(&assignment, &counts, 3, &[300, 200], |_| 100, 1);
+        assert_eq!(
+            got,
+            vec![
+                ReplicaPlan {
+                    key: (0, 1),
+                    owner: 0,
+                    extra_devices: vec![1]
+                },
+                ReplicaPlan {
+                    key: (0, 2),
+                    owner: 1,
+                    extra_devices: vec![0]
+                },
+            ]
+        );
+        // Invariants over the whole plan: owner excluded, devices distinct,
+        // per-device primary+replica bytes within budget, deterministic.
+        let mut held = [200usize, 100];
+        for plan in &got {
+            assert!(!plan.extra_devices.contains(&plan.owner));
+            for &d in &plan.extra_devices {
+                held[d] += 100;
+            }
+        }
+        assert!(
+            held[0] <= 300 && held[1] <= 200,
+            "replicas cannot overrun a budget: {held:?}"
+        );
+        let again = plan_vram_replicas(&assignment, &counts, 3, &[300, 200], |_| 100, 1);
+        assert_eq!(got, again);
+        // K caps copies per expert even with room to spare.
+        let roomy = plan_vram_replicas(
+            &assignment,
+            &counts,
+            3,
+            &[10_000, 10_000, 10_000],
+            |_| 100,
+            1,
+        );
+        assert!(roomy.iter().all(|p| p.extra_devices.len() == 1));
+        assert_eq!(
+            roomy.len(),
+            3,
+            "with room everywhere, every expert replicates once"
+        );
+    }
+}
+
 #[cfg(feature = "cuda")]
 mod real {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2002,6 +2786,11 @@ mod real {
         /// The sum is the aggregate a placement is solved against; the split is
         /// what keeps it honest.
         budgets: Vec<usize>,
+        /// Per-device PCIe link bandwidths (same order as `devices`), used only
+        /// to break placement ties in [`super::pick_device_balanced`] — never
+        /// to decide what fits. `nvlink_gbs` inside is `None`: no NVLink probe
+        /// exists yet (see [`super::DeviceLinks`]).
+        links: super::DeviceLinks,
         /// Per-expert footprint in each residency format, `(int4, f32)`.
         expert_bytes: (usize, usize),
         int4: bool,
@@ -2269,6 +3058,46 @@ mod real {
         .all(|(name, o, i)| QtInfo::detect(st, name, *o, *i).fmt == peregrine_core::QtFmt::Int4)
     }
 
+    /// Which devices this tier initializes, in order.
+    ///
+    /// Precedence, most specific first:
+    /// 1. `COLI_GPU_DEVICES` set (even to `auto`/empty) →
+    ///    [`crate::devices::selected_devices`] exactly as before, including its
+    ///    vendor filtering and its empty-means-no-tier outcome. An operator who
+    ///    named devices explicitly keeps that meaning untouched by the count.
+    /// 2. `COLI_CUDA_DEVICES` set → [`super::devices_for_cuda_count`] over the
+    ///    driver probe (`probe_device_count`, not `device_count` — the latter
+    ///    counts contexts this process has already built and is 0 before init).
+    ///    Malformed values are reported here and degrade to the single
+    ///    default device.
+    /// 3. Neither set → [`crate::devices::selected_devices`]'s default `[0]`
+    ///    (or empty when its filters drop everything, as today).
+    ///
+    /// With one device the result is `[0]` on every path that yields a tier,
+    /// so single-device behavior is bit-identical to before this existed.
+    fn selected_tier_devices() -> Vec<i32> {
+        if std::env::var_os("COLI_GPU_DEVICES").is_some() {
+            return crate::devices::selected_devices();
+        }
+        let probed = peregrine_cuda::probe_device_count();
+        match std::env::var("COLI_CUDA_DEVICES") {
+            Ok(spec) => {
+                if let Err(msg) = super::parse_cuda_device_count(&spec) {
+                    eprintln!("peregrine: {msg}; using the default single device");
+                }
+                super::devices_for_cuda_count(Some(&spec), probed)
+            }
+            Err(std::env::VarError::NotPresent) => super::devices_for_cuda_count(None, probed),
+            Err(e @ std::env::VarError::NotUnicode(_)) => {
+                peregrine_io::note_advisory_err(
+                    "COLI_CUDA_DEVICES is not valid Unicode; using the default single device",
+                    &e,
+                );
+                super::devices_for_cuda_count(None, probed)
+            }
+        }
+    }
+
     impl GpuTier {
         /// Build the tier by uploading as many routed experts as fit within
         /// `free VRAM - headroom`, choosing int4-resident (8× denser) vs f32
@@ -2305,10 +3134,10 @@ mod real {
             int4: bool,
             counts: &[u32],
         ) -> Result<Option<GpuTier>, Error> {
-            let devices = crate::devices::selected_devices();
+            let devices = selected_tier_devices();
             if devices.is_empty() {
                 eprintln!(
-                    "peregrine: COLI_GPU_DEVICES names no usable GPU — building without a VRAM tier \
+                    "peregrine: COLI_GPU_DEVICES/COLI_CUDA_DEVICES names no usable GPU — building without a VRAM tier \
                      (see docs/gpu-vendors.md)"
                 );
                 return Ok(None);
@@ -2354,13 +3183,17 @@ mod real {
                 budgets.push(free.saturating_sub(headroom_bytes));
             }
             let budget: usize = budgets.iter().sum();
+            // PCIe links per device, for placement tie-breaks only (see
+            // `DeviceLinks`): one sysfs sweep, positionally aligned with
+            // `devices`. A mismatch degrades tie-breaking, never capacity.
+            let links = super::DeviceLinks::from_topo(devices.len());
 
             // Heat-density knapsack over the persisted routing counts. On a cold
             // table (no `route_stats.json`, or a fingerprint mismatch) this falls
             // back internally to the same round-robin `plan_residency` placement,
             // so a first run is byte-for-byte what it always was. Solved over the
             // AGGREGATE budget; the device split happens next, in
-            // `partition_placement`.
+            // `plan_multi_device_ownership`.
             let placement = super::solve_residency_sized(
                 counts,
                 cfg.n_layers as usize,
@@ -2382,18 +3215,35 @@ mod real {
                 },
             );
             // Split the heat-ordered placement across devices: hottest first,
-            // each to the device with the most room left. Pure and deterministic
-            // (ties break to the lowest index), so the same heat table and the
-            // same budgets always produce the same owner map — and when something
+            // each to the device that stays most balanced in bytes and heat
+            // (`plan_multi_device_ownership`; PCIe link breaks remaining ties).
+            // Pure and deterministic, so the same heat table and the same
+            // budgets always produce the same owner map — and when something
             // stops fitting, truncation matches the single-device loop it
             // replaces: everything after the first non-fit is colder anyway.
-            let assigned = super::partition_placement(&placement, &budgets, |(layer, e)| {
-                if int4 && expert_is_per_row_int4(st, cfg, *layer, *e) {
-                    int4_bytes
-                } else {
-                    f32_bytes
-                }
-            });
+            // On one device this is exactly `partition_placement`'s prefix
+            // (unit-tested), so this swap cannot reshuffle a one-card tier.
+            let heat_of = |&(layer, e): &(usize, usize)| -> u32 {
+                layer
+                    .checked_mul(cfg.n_experts as usize)
+                    .and_then(|base| base.checked_add(e))
+                    .and_then(|i| counts.get(i))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let assigned = super::plan_multi_device_ownership(
+                &placement,
+                heat_of,
+                &budgets,
+                |(layer, e)| {
+                    if int4 && expert_is_per_row_int4(st, cfg, *layer, *e) {
+                        int4_bytes
+                    } else {
+                        f32_bytes
+                    }
+                },
+                &links,
+            );
             let mut capacity = assigned.len(); // expert-count view of the budget
             let mut experts = HashMap::new();
             let mut precision: HashMap<(usize, usize), bool> = HashMap::new();
@@ -2490,6 +3340,7 @@ mod real {
                     owner,
                     capacity,
                     budgets,
+                    links,
                     expert_bytes: (int4_bytes, f32_bytes),
                     int4,
                     adaptive_f32_frac,
@@ -2709,11 +3560,28 @@ mod real {
                 (0..self.devices.len()).map(|_| Vec::new()).collect();
             // Where each device's remaining room stood after the eviction pass:
             // the upload target for every admission this generation, hottest
-            // expert first, each to the card with the most space left (the same
-            // rule `partition_placement` used at build, so residency migrates
-            // toward the split a cold rebuild would have chosen rather than
-            // drifting away from it).
+            // expert first, each to the card `pick_device_balanced` chooses —
+            // the same balanced rule `plan_multi_device_ownership` used at
+            // build, so residency migrates toward the split a cold rebuild
+            // would have chosen rather than drifting away from it. On one
+            // device the balanced pick is the historical most-room pick.
             let mut remaining: Vec<usize> = self.devices.iter().map(|&d| self.free_on(d)).collect();
+            // Heat already resident per device (post-eviction), the balance
+            // ledger the pick above keeps current across admissions.
+            let heat_of_key = |key: &(usize, usize)| -> u64 {
+                key.0
+                    .checked_mul(cfg.n_experts as usize)
+                    .and_then(|base| base.checked_add(key.1))
+                    .and_then(|i| counts.get(i))
+                    .copied()
+                    .unwrap_or(0) as u64
+            };
+            let mut used_heat = vec![0u64; self.devices.len()];
+            for (key, dev) in self.owner.iter() {
+                if let Some(idx) = self.devices.iter().position(|d| d == dev) {
+                    used_heat[idx] = used_heat[idx].saturating_add(heat_of_key(key));
+                }
+            }
             for (layer, e) in want {
                 let key = (layer, e);
                 let want_int4 = precision_of.get(&key).copied().unwrap_or(self.int4);
@@ -2737,8 +3605,18 @@ mod real {
                     break;
                 }
                 let bytes = if want_int4 { int4_bytes } else { f32_bytes };
-                // Most-room-first targeting; ties to the lowest device index.
-                let Some(dev_idx) = super::pick_device(&remaining, bytes) else {
+                let cand_heat = heat_of_key(&key);
+                // Balanced targeting (bytes, then heat, then PCIe link, then
+                // lowest index); identical to the old most-room pick on one
+                // device.
+                let Some(dev_idx) = super::pick_device_balanced(&super::BalancedPick {
+                    remaining: &remaining,
+                    budgets: &self.budgets,
+                    used_heat: &used_heat,
+                    cand_heat,
+                    bytes,
+                    links: &self.links,
+                }) else {
                     // Nowhere left at this expert's real size. Same stop rule as
                     // the byte budget above: later candidates are colder.
                     break;
@@ -2754,6 +3632,15 @@ mod real {
                 if let Err(e_s) = drain_uploads(device, &mut pending[dev_idx]) {
                     peregrine_io::note_advisory_err("gpu reheat upload drain", &e_s);
                 }
+                // Where this expert's heat currently sits in the ledger, for a
+                // format-change re-upload that lands on a different card.
+                let old_idx = if resident {
+                    self.owner
+                        .get(&key)
+                        .and_then(|d| self.devices.iter().position(|&x| x == *d))
+                } else {
+                    None
+                };
                 self.experts.remove(&key);
                 match upload_expert(st, cfg, layer, e, device, want_int4) {
                     // Record the format that actually landed, not the one asked for.
@@ -2766,6 +3653,19 @@ mod real {
                             self.forced_f32.insert(key);
                         }
                         remaining[dev_idx] = remaining[dev_idx].saturating_sub(bytes);
+                        // Move this expert's heat in the balance ledger: add
+                        // for a new admission, transfer for a format-change
+                        // re-upload that landed on another card.
+                        match old_idx {
+                            Some(old) if old != dev_idx => {
+                                used_heat[old] = used_heat[old].saturating_sub(cand_heat);
+                                used_heat[dev_idx] = used_heat[dev_idx].saturating_add(cand_heat);
+                            }
+                            Some(_) => {}
+                            None => {
+                                used_heat[dev_idx] = used_heat[dev_idx].saturating_add(cand_heat);
+                            }
+                        }
                     }
                     // Keep the generation that did upload instead of bailing with
                     // the tier holding fewer experts than it thinks and no record

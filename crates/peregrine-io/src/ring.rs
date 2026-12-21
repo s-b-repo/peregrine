@@ -842,11 +842,14 @@ mod uring {
                 let mut push_err = None;
                 for (bi, req) in reqs[i..end].iter().enumerate() {
                     let j = i + bi; // absolute request index; `bi` is the buffer slot
-                    let Ok(len32) = u32::try_from(req.buf.len()) else {
-                        push_err = Some(io::Error::other(format!(
-                            "read request {j} exceeds u32 bytes"
-                        )));
-                        break;
+                    let len32 = match u32::try_from(req.buf.len()) {
+                        Ok(len32) => len32,
+                        Err(err) => {
+                            push_err = Some(io::Error::other(format!(
+                                "read request {j} exceeds u32 bytes: {err}"
+                            )));
+                            break;
+                        }
                     };
                     let base = self.registered_bufs[bi].as_mut_ptr();
                     let e = opcode::ReadFixed::new(types::Fd(req.fd), base, len32, bi as u16)
@@ -1089,13 +1092,16 @@ mod uring {
                 for (j, req) in reqs.iter_mut().enumerate().take(end).skip(i) {
                     // A single op cannot carry more than u32 bytes; truncating
                     // would silently issue a short (or zero-length) read.
-                    let Ok(len32) = u32::try_from(req.buf.len()) else {
-                        push_err = Some(io::Error::other(format!(
-                            "read request {j} is {} bytes; io_uring reads are limited to {} per op",
-                            req.buf.len(),
-                            u32::MAX
-                        )));
-                        break;
+                    let len32 = match u32::try_from(req.buf.len()) {
+                        Ok(len32) => len32,
+                        Err(err) => {
+                            push_err = Some(io::Error::other(format!(
+                                "read request {j} is {} bytes; io_uring reads are limited to {} per op: {err}",
+                                req.buf.len(),
+                                u32::MAX
+                            )));
+                            break;
+                        }
                     };
                     let ptr = req.buf.as_mut_ptr();
                     let off = req.offset;
@@ -1233,13 +1239,16 @@ mod uring {
                     // A single op cannot carry more than u32 bytes; truncating
                     // would silently issue a short write and report success for
                     // bytes that never reached the file.
-                    let Ok(len32) = u32::try_from(req.buf.len()) else {
-                        push_err = Some(io::Error::other(format!(
-                            "write request {j} is {} bytes; io_uring writes are limited to {} per op",
-                            req.buf.len(),
-                            u32::MAX
-                        )));
-                        break;
+                    let len32 = match u32::try_from(req.buf.len()) {
+                        Ok(len32) => len32,
+                        Err(err) => {
+                            push_err = Some(io::Error::other(format!(
+                                "write request {j} is {} bytes; io_uring writes are limited to {} per op: {err}",
+                                req.buf.len(),
+                                u32::MAX
+                            )));
+                            break;
+                        }
                     };
                     let ptr = req.buf.as_ptr();
                     let off = req.offset;

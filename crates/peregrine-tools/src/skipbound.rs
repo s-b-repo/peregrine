@@ -719,8 +719,15 @@ mod tests {
     /// otherwise — a test that wrote to a fixed path would race the suite.
     #[test]
     fn emit_fixture_for_manual_runs() -> Result<(), Error> {
-        let Ok(dir) = std::env::var("PEREGRINE_FIXTURE_DIR") else {
-            return Ok(());
+        let dir = match std::env::var("PEREGRINE_FIXTURE_DIR") {
+            Ok(dir) => dir,
+            // Unset is the designed inert path; a non-Unicode value is a
+            // misconfiguration worth surfacing under COLI_DEBUG.
+            Err(std::env::VarError::NotPresent) => return Ok(()),
+            Err(err) => {
+                peregrine_core::note_advisory_err("PEREGRINE_FIXTURE_DIR read", &err);
+                return Ok(());
+            }
         };
         peregrine_model::testkit::build_tiny_model(std::path::Path::new(&dir))?;
         Ok(())

@@ -1099,8 +1099,13 @@ pub struct Verified {
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes (0 if unreadable). The host's view.
 fn host_mem_available_bytes() -> u64 {
-    let Ok(s) = peregrine_io::read_proc_string("/proc/meminfo") else {
-        return 0;
+    let s = match peregrine_io::read_proc_string("/proc/meminfo") {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(err) => {
+            peregrine_io::note_advisory_err("read /proc/meminfo", &err);
+            return 0;
+        }
     };
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("MemAvailable:") {
@@ -2714,7 +2719,13 @@ impl LookaheadCtx<'_> {
         }
         let mut warms = Vec::new();
         for e in self.rank(l, next, x, width) {
-            let Ok(eu) = usize::try_from(e) else { continue };
+            let eu = match usize::try_from(e) {
+                Ok(eu) => eu,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("expert id conversion (entry skipped)", &err);
+                    continue;
+                }
+            };
             match crate::concurrent::prefetch_item(self.expert_index, self.st, self.cfg, next, eu) {
                 Ok(item) => warms.push(item),
                 Err(err) => peregrine_io::note_advisory_err("lookahead item resolve", &err),
@@ -2764,7 +2775,13 @@ impl LookaheadCtx<'_> {
             if out.len() >= width {
                 break;
             }
-            let Ok(eu) = usize::try_from(e) else { continue };
+            let eu = match usize::try_from(e) {
+                Ok(eu) => eu,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("expert id conversion (entry skipped)", &err);
+                    continue;
+                }
+            };
             if cache.contains((next as u32, e as u32)) {
                 continue; // already warm — the look-ahead's job is done for it
             }
@@ -8304,6 +8321,29 @@ impl Model {
             expert_index: self.expert_index.as_ref(),
             fd_devices: self.fd_device_table.as_ref(),
         }
+    }
+
+    /// The single-stream forward context, for the remote MoE server
+    /// (`crate::remote`): serving a remote layer call is exactly one
+    /// `moe_forward_concurrent` under this model's own context, so the
+    /// server path and the local path cannot drift apart.
+    pub(crate) fn remote_ctx(&self) -> ForwardCtx<'_> {
+        self.forward_ctx()
+    }
+
+    /// `(router, router_bias, shared)` for a sparse layer, for the remote
+    /// MoE server: the weights a remote call is computed with are the
+    /// serving host's own, which is why the wire protocol carries a config
+    /// fingerprint instead of weights (see `crate::remote`).
+    pub(crate) fn remote_layer(
+        &self,
+        layer: usize,
+    ) -> Option<(&[f32], &[f32], Option<&crate::mlp::Mlp>)> {
+        let l = self.layers.get(layer)?;
+        if !l.sparse {
+            return None;
+        }
+        Some((&l.router, &l.router_bias, l.shared.as_ref()))
     }
 
     /// Prefill one sequence's prompt into an **external** per-sequence KV (`seq`),

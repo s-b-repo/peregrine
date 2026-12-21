@@ -36,6 +36,90 @@ from pathlib import Path
 DEF_RE = re.compile(r"^\s*pub(?:\(crate\))?\s+(?:unsafe\s+)?(?:async\s+)?fn\s+([a-z_][a-z0-9_]*)\s*[(<]")
 
 
+def strip_comments(lines):
+    """Each line with comments and literal contents removed, line-aligned.
+
+    A substring search for `/*` cannot tell a block-comment opener from one
+    inside a `//` doc comment (`/v1/*` routes) or a string literal: main.rs
+    carried exactly that, and the scan stayed "inside a block comment" for
+    the remaining ~1800 lines, blinding itself to every production reference
+    below it (eight false R hits). This is a small lexer instead: block and
+    line comments, `"..."` strings ( escapes, may span lines), `r#"..."#`
+    raw strings, and char literals are consumed; lifetimes (`'a`) are not
+    mistaken for char literals.
+    """
+    out: list[str] = []
+    in_block = False
+    in_string = False
+    raw_hashes: str | None = None  # "" for r"..."
+    i_line = 0
+    while i_line < len(lines):
+        ln = lines[i_line]
+        buf: list[str] = []
+        i = 0
+        while i < len(ln):
+            if raw_hashes is not None:
+                end = '"' + raw_hashes
+                at = ln.find(end, i)
+                if at == -1:
+                    i = len(ln)
+                else:
+                    raw_hashes = None
+                    i = at + len(end)
+                continue
+            if in_block:
+                at = ln.find("*/", i)
+                if at == -1:
+                    i = len(ln)
+                else:
+                    in_block = False
+                    i = at + 2
+                continue
+            if in_string:
+                if ln[i] == "\\":
+                    i += 2
+                    continue
+                if ln[i] == '"':
+                    in_string = False
+                i += 1
+                continue
+            two = ln[i : i + 2]
+            if two == "//":
+                break
+            if two == "/*":
+                in_block = True
+                i += 2
+                continue
+            # Raw string opener: r" or r#*" (not the tail of an identifier).
+            m = re.match(r'r(#+)"', ln[i:]) if ln[i] == "r" else None
+            if ln[i] == "r" and (i == 0 or not (ln[i - 1].isalnum() or ln[i - 1] == "_")):
+                bare = re.match(r'r"', ln[i:])
+                if m:
+                    raw_hashes = m.group(1)
+                    buf.append('""')
+                    i += m.end()
+                    continue
+                if bare:
+                    raw_hashes = ""
+                    buf.append('""')
+                    i += bare.end()
+                    continue
+            if ln[i] == '"':
+                in_string = True
+                buf.append('""')
+                i += 1
+                continue
+            if ln[i] == "'" and re.match(r"'(\\.|[^'\\])'", ln[i:]):
+                buf.append("''")
+                i += re.match(r"'(\\.|[^'\\])'", ln[i:]).end()
+                continue
+            buf.append(ln[i])
+            i += 1
+        out.append("".join(buf))
+        i_line += 1
+    return out
+
+
 def test_mask(lines):
     """True for lines inside a `#[cfg(test)]` item, tracked by brace depth."""
     mask = [False] * len(lines)
@@ -72,20 +156,14 @@ def main() -> int:
     for f in files:
         lines = f.read_text(errors="replace").splitlines()
         mask = test_mask(lines)
-        in_block = False
-        for i, ln in enumerate(lines):
-            stripped = ln.strip()
-            # Track block comments properly instead of treating every line that
-            # starts with `*` as a comment continuation. That shortcut also ate
-            # dereference assignments, and `*o = f16_to_f32(...)`
-            # (safetensors.rs) was this scan's only reference to a live
-            # production function — so a reachable symbol was reported dead.
-            was_in_block = in_block
-            if "/*" in stripped and "*/" not in stripped:
-                in_block = True
-            elif "*/" in stripped:
-                in_block = False
-            if was_in_block or stripped.startswith(("//", "///", "#!")):
+        # Comments and literal contents stripped by a lexer (see
+        # strip_comments): a line that was only a comment becomes empty, and
+        # a `/*` inside a doc comment or string no longer poisons the rest
+        # of the file. Dereference assignments (`*o = f16_to_f32(...)`) keep
+        # their `*` — the old line-starts-with-`*` shortcut ate them and hid
+        # the only reference to a live production function.
+        for i, ln in enumerate(strip_comments(lines)):
+            if not ln.strip():
                 continue
             if not mask[i]:
                 prod.append((f, i + 1, ln))

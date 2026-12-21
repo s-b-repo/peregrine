@@ -138,9 +138,13 @@ pub fn route(x: &[f32], router_w: &[f32], router_bias: &[f32], cfg: RouterCfg) -
                     best = e as i32;
                 }
             }
-            let Ok(bi) = usize::try_from(best) else {
-                kept = kk;
-                break;
+            let bi = match usize::try_from(best) {
+                Ok(bi) => bi,
+                Err(err) => {
+                    peregrine_io::note_advisory_err("router best-expert conversion", &err);
+                    kept = kk;
+                    break;
+                }
             };
             ib[kk] = best;
             wb[kk] = logit[bi]; // weight is the sigmoid, not choice

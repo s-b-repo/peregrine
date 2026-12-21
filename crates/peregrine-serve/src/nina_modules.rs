@@ -51,6 +51,10 @@ const DEADLINE: Duration = Duration::from_secs(115);
 /// The model-id prefix of this mode.
 pub(crate) const PREFIX: &str = "nina";
 
+fn default_model() -> String {
+    format!("{PREFIX}/auto")
+}
+
 /// The store and the decoder this server hands requests to.
 pub(crate) struct NinaModules {
     store: PathBuf,
@@ -66,6 +70,10 @@ pub(crate) struct NinaModules {
     context: usize,
     max_tokens: usize,
     permits: Semaphore,
+    /// Durable conversation memory, when `--nina-sessions` names a directory.
+    /// `None` is single-turn serving: the historical behaviour, and the only
+    /// mode a store without a sessions directory runs in.
+    sessions: Option<crate::session_memory::SessionMemory>,
 }
 
 /// What a request resolved to: the `--domain` the decoder receives.
@@ -83,6 +91,7 @@ impl NinaModules {
         threshold: Option<f64>,
         max_tokens: usize,
         max_batch: usize,
+        sessions: Option<crate::session_memory::SessionMemory>,
     ) -> Result<Self, Error> {
         let store = canonical_path(store, "Nina module store")?;
         let decoder = canonical_path(decoder, "Nina decoder (dblocks)")?;
@@ -154,12 +163,13 @@ impl NinaModules {
             context,
             max_tokens,
             permits: Semaphore::new(max_batch),
+            sessions,
         })
     }
 
     /// `/v1/models` ids: `nina/auto`, then one per stored expert.
     pub(crate) fn model_ids(&self) -> Vec<String> {
-        std::iter::once(format!("{PREFIX}/auto"))
+        std::iter::once(default_model())
             .chain(self.experts.keys().map(|d| format!("{PREFIX}/{d}")))
             .collect()
     }
@@ -263,26 +273,38 @@ impl NinaModules {
     }
 
     /// Run the decoder and check its report against the pinned store.
+    ///
+    /// `history` is the session's bounded active context, injected ahead of
+    /// the current prompt (empty for a first turn or a server with no sessions
+    /// directory, which is the single-turn shape unchanged).
     async fn complete(
         &self,
         resolved: &Resolved,
         files: &[String],
         prompt: &str,
         requested: Option<usize>,
+        history: &str,
     ) -> Result<Value, ApiError> {
+        let full = if history.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{history}\n{prompt}")
+        };
         let limit = requested
             .unwrap_or(self.max_tokens)
             .min(self.max_tokens)
             .min(DECODER_MAX_NEW);
-        // BOS + the prompt bytes + the generated tokens must fit the window.
-        if prompt.len() + 1 + limit > self.context {
+        // BOS + the whole prompt (history included) + the generated tokens
+        // must fit the window. A session whose history no longer fits is a
+        // 413 naming the assembled size, not a silently shortened context.
+        if full.len() + 1 + limit > self.context {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
                 format!(
                     "the prompt is {} bytes; with {limit} new tokens it needs {} of the store's {}-token window",
-                    prompt.len(),
-                    prompt.len() + 1 + limit,
+                    full.len(),
+                    full.len() + 1 + limit,
                     self.context
                 ),
             ));
@@ -297,7 +319,7 @@ impl NinaModules {
         })?;
         let mut decoder = Command::new(&self.decoder);
         decoder
-            .args(self.decoder_args(resolved, files, prompt, limit))
+            .args(self.decoder_args(resolved, files, &full, limit))
             .kill_on_drop(true)
             .env_remove("PEREGRINE_API_KEY");
         let output = tokio::time::timeout(DEADLINE, run_worker(&mut decoder, None))
@@ -399,6 +421,7 @@ fn valid_domain_part(text: &str) -> bool {
 
 #[derive(Deserialize)]
 struct Request {
+    #[serde(default = "default_model")]
     model: String,
     /// Extension: `box/key[,box/key...]` or `auto`.
     #[serde(default)]
@@ -406,13 +429,25 @@ struct Request {
     /// Extension: file names the request is about (routing evidence).
     #[serde(default)]
     domain_files: Vec<String>,
+    /// Extension: the conversation this turn belongs to. Without one, a
+    /// request is a single turn and nothing is persisted — the historical
+    /// behaviour. With one, the session's bounded history is injected into
+    /// the prompt and the turn is appended to it afterwards.
+    #[serde(default)]
+    session: Option<String>,
     #[serde(flatten)]
     chat: ChatRequest,
 }
 
 impl Request {
-    /// One user message, optionally after one system message (prepended).
-    fn prompt(&self) -> Result<String, ApiError> {
+    /// The current prompt: an optional `system` message, the conversation's
+    /// history as the client sent it, and one trailing `user` message.
+    ///
+    /// A conversation is `[system]?, (user|assistant)*, user`: any number of
+    /// prior turns are accepted, and the earlier ones become the session's
+    /// durable history rather than part of this prompt. The single-turn shape
+    /// (`[user]`, or `[system, user]`) is the same request, unchanged.
+    fn prompt(&self) -> Result<(String, Option<String>), ApiError> {
         if self
             .chat
             .tools
@@ -424,12 +459,15 @@ impl Request {
             ));
         }
         let messages = self.chat.messages.as_slice();
-        let (system, user) = match messages {
-            [user] => (None, user),
-            [system, user] if system.role == "system" => (Some(system.text()), user),
-            _ => return Err(ApiError::bad_request(
+        let (head, user) = match messages.split_last() {
+            Some((user, head)) => (head, user),
+            None => return Err(ApiError::bad_request(
                 "Nina module serving takes one user message, optionally after one system message",
             )),
+        };
+        let (system, turns) = match head.split_first() {
+            Some((first, rest)) if first.role == "system" => (Some(first), rest),
+            _ => (None, head),
         };
         if user.role != "user"
             || user
@@ -441,18 +479,52 @@ impl Request {
                 "the last message must be a plain user message",
             ));
         }
-        let text = match system {
-            Some(system) if !system.trim().is_empty() => {
-                format!("{}\n\n{}", system.trim(), user.text())
+        for message in turns {
+            if message.role != "user" && message.role != "assistant" {
+                return Err(ApiError::bad_request(
+                    "a conversation's earlier messages must be user or assistant messages",
+                ));
             }
-            _ => user.text(),
-        };
+        }
+        let mut text = String::new();
+        if let Some(system) = system {
+            let system = system.text();
+            if !system.trim().is_empty() {
+                text.push_str(system.trim());
+                text.push_str("\n\n");
+            }
+        }
+        // Earlier turns the client sent are folded into the session, not into
+        // this prompt: the durable store already holds the ones it held.
+        text.push_str(&user.text());
         if text.trim().is_empty() || text.len() > MAX_INPUT_BYTES || text.contains('\0') {
             return Err(ApiError::bad_request(format!(
                 "the prompt must be nonempty UTF-8 of at most {MAX_INPUT_BYTES} bytes without NUL"
             )));
         }
-        Ok(text)
+        Ok((text, self.session.clone()))
+    }
+
+    /// The turns the client sent *before* its question, oldest first.
+    fn client_history(&self) -> Vec<(crate::session_memory::Role, String)> {
+        self.chat
+            .messages
+            .iter()
+            .rev()
+            .skip(1)
+            .filter(|m| m.role == "user" || m.role == "assistant")
+            .map(|m| {
+                let role = if m.role == "assistant" {
+                    crate::session_memory::Role::Assistant
+                } else {
+                    crate::session_memory::Role::User
+                };
+                (role, m.text())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
     }
 
     fn files(&self) -> Result<Vec<String>, ApiError> {
@@ -467,6 +539,14 @@ impl Request {
         }
         Ok(self.domain_files.clone())
     }
+}
+
+/// Unix seconds now, for a recorded turn.
+fn created_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The OpenAI response, with the serving record in `nina_modules`.
@@ -506,10 +586,91 @@ async fn completions(
 ) -> Result<Response, ApiError> {
     let request = http::json_body(body)?;
     let resolved = nina.resolve(&request.model, request.domain.as_deref())?;
-    let prompt = request.prompt()?;
+    let (prompt, session) = request.prompt()?;
     let files = request.files()?;
     let requested = request.chat.token_limit()?;
-    let report = nina.complete(&resolved, &files, &prompt, requested).await?;
+    // The session's bounded history, injected ahead of the prompt. A server
+    // with no sessions directory, a request with no session id, and a session
+    // with no history all inject nothing — so a first turn is exactly the
+    // single-turn prompt of before.
+    let history = match session
+        .as_deref()
+        .and_then(|id| nina.sessions.as_ref().map(|s| (s, id)))
+    {
+        Some((memory, id)) if crate::session_memory::SessionMemory::valid_session(id) => {
+            memory.history(id).map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("reading session '{id}': {e}"),
+                )
+            })?
+        }
+        _ => crate::session_memory::History {
+            turns: Vec::new(),
+            dropped: 0,
+            bytes: 0,
+        },
+    };
+    let rendered = history.render();
+    let report = nina
+        .complete(&resolved, &files, &prompt, requested, &rendered)
+        .await?;
+    // The turn is appended after the answer, so a crash mid-turn never
+    // records a question whose answer was lost.
+    if let (Some(memory), Some(id)) = (nina.sessions.as_ref(), session.as_deref()) {
+        for (role, text) in request.client_history() {
+            memory
+                .record(
+                    id,
+                    crate::session_memory::Turn {
+                        role,
+                        text,
+                        ts: created_now(),
+                    },
+                )
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("writing session '{id}': {e}"),
+                    )
+                })?;
+        }
+        let answer = report["answer"].as_str().unwrap_or("").to_string();
+        memory
+            .record(
+                id,
+                crate::session_memory::Turn {
+                    role: crate::session_memory::Role::User,
+                    text: prompt.clone(),
+                    ts: created_now(),
+                },
+            )
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("writing session '{id}': {e}"),
+                )
+            })?;
+        memory
+            .record(
+                id,
+                crate::session_memory::Turn {
+                    role: crate::session_memory::Role::Assistant,
+                    text: answer,
+                    ts: created_now(),
+                },
+            )
+            .map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    format!("writing session '{id}': {e}"),
+                )
+            })?;
+    }
     let id = format!("chatcmpl-{}", seed());
     let created = unix_seconds();
     if request.chat.stream {
@@ -569,6 +730,19 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
         .nina_root
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join(format!("peregrine-nina-{}", args.port)));
+    let sessions = args.nina_sessions.as_ref().map(|dir| {
+        crate::session_memory::SessionMemory::new(
+            dir.clone(),
+            args.nina_session_bytes.unwrap_or(4096),
+        )
+    });
+    if let Some(memory) = sessions.as_ref() {
+        eprintln!(
+            "peregrine-serve: Nina sessions {} (at most {} bytes of history per prompt)",
+            memory.dir().display(),
+            args.nina_session_bytes.unwrap_or(4096)
+        );
+    }
     let nina = NinaModules::load(
         store,
         decoder,
@@ -576,6 +750,7 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
         args.nina_threshold,
         args.max_tokens,
         args.max_batch,
+        sessions,
     )?;
     eprintln!(
         "peregrine-serve: Nina module store {} (manifest sha256 {}, {} expert(s))",
@@ -641,6 +816,7 @@ mod tests {
             Some(0.6),
             16,
             2,
+            None,
         )?;
         Ok((dir, nina))
     }
@@ -712,6 +888,29 @@ mod tests {
     }
 
     #[test]
+    fn omni_request_without_model_defaults_to_auto() -> Result<(), Box<dyn std::error::Error>> {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
+            "max_tokens": 16, "temperature": 0.0, "top_p": 0.95, "tool_choice": "none"
+        });
+        let request: Request = serde_json::from_value(body.clone())?;
+        assert_eq!(request.model, "nina/auto");
+        assert_eq!(
+            request.prompt().map_err(|e| e.message)?.0,
+            "Reply with exactly: ok"
+        );
+
+        body["model"] = json!("nina/coding/rust");
+        assert_eq!(
+            serde_json::from_value::<Request>(body.clone())?.model,
+            "nina/coding/rust"
+        );
+        body["model"] = Value::Null;
+        assert!(serde_json::from_value::<Request>(body).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn requests_take_one_user_message_and_bounded_file_hints(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let request: Request = serde_json::from_value(json!({
@@ -719,16 +918,19 @@ mod tests {
             "domain_files": ["src/main.rs"],
             "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "fix it"}],
         }))?;
-        assert_eq!(
-            request.prompt().ok().as_deref(),
-            Some("Be brief.\n\nfix it")
-        );
+        let (prompt, session) = request.prompt().map_err(|e| e.message)?;
+        assert_eq!(prompt, "Be brief.\n\nfix it");
+        assert!(session.is_none(), "no session field is no session");
         assert_eq!(request.files().ok(), Some(vec!["src/main.rs".to_string()]));
         let history: Request = serde_json::from_value(json!({
             "model": "nina/auto",
             "messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}],
         }))?;
-        assert!(history.prompt().is_err());
+        // A real conversation is now accepted: the earlier turns are folded
+        // into the session, and the prompt is the trailing question alone.
+        let (prompt, _) = history.prompt().map_err(|e| e.message)?;
+        assert_eq!(prompt, "c");
+        assert_eq!(history.client_history().len(), 2);
         let control: Request = serde_json::from_value(json!({
             "model": "nina/auto", "domain_files": ["a\nb"], "messages": [{"role": "user", "content": "x"}],
         }))?;
@@ -830,22 +1032,190 @@ mod tests {
             .arg(&script)
             .status()?;
         assert!(chmod.success());
-        let nina = NinaModules::load(&dir.join("store"), &script, dir.join("root"), None, 16, 1)?;
+        let nina = NinaModules::load(
+            &dir.join("store"),
+            &script,
+            dir.join("root"),
+            None,
+            16,
+            1,
+            None,
+        )?;
         let resolved = nina
             .resolve("nina/coding/rust", None)
             .map_err(|e| e.message)?;
         let report = nina
-            .complete(&resolved, &[], "hello", Some(4))
+            .complete(&resolved, &[], "hello", Some(4), "")
             .await
             .map_err(|e| e.message)?;
         assert_eq!(report["answer"], "--domain=coding/rust");
         let too_long = nina
-            .complete(&resolved, &[], &"x".repeat(60), Some(8))
+            .complete(&resolved, &[], &"x".repeat(60), Some(8), "")
             .await;
         assert_eq!(
             too_long.err().map(|e| e.status),
             Some(StatusCode::PAYLOAD_TOO_LARGE)
         );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// The same store, with a window wide enough for an injected
+    /// transcript (the default fixture's 64-byte window is deliberately
+    /// narrow, which is what the oversized-prompt test measures).
+    fn wide_store(dir: &Path, context: usize) -> Result<(), Box<dyn std::error::Error>> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({
+                "format_version": 1,
+                "base_digest": "b".repeat(64),
+                "student_config": {"context": context},
+                "domains": [
+                    {"module": {"group": "coding", "key": "rust"}, "contract_domain": "coding/rust", "module_digest": "2".repeat(64)},
+                ],
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// A fake decoder that echoes the assembled `--prompt` argument, so a
+    /// test can see exactly what the server handed the model.
+    fn echo_prompt_decoder(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let manifest_sha = {
+            wide_store(&dir.join("store"), 64 * 1024)?;
+            peregrine_core::sha256::sha256_hex(&std::fs::read(dir.join("store/manifest.json"))?)
+        };
+        let script = dir.join("dblocks");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '{{\"schema\":\"nina-chat/1\",\"answer\":\"%s\",                 \"answer_tokens\":1,\"prompt_tokens\":3,\"finish\":\"stop\",                 \"served_by\":{{\"manifest_sha256\":\"{manifest_sha}\",\
+                 \"base_digest\":\"{}\",\"experts\":[]}}}}' \"$8\" | tr -d '\\n'\n",
+                "b".repeat(64)
+            ),
+        )?;
+        let chmod = std::process::Command::new("chmod")
+            .arg("+x")
+            .arg(&script)
+            .status()?;
+        assert!(chmod.success());
+        Ok(script)
+    }
+
+    /// The same fixture, but with a durable session store attached.
+    fn loaded_with_sessions(
+        budget: usize,
+        tag: &str,
+    ) -> Result<(PathBuf, NinaModules), Box<dyn std::error::Error>> {
+        let dir = scratch(tag);
+        let script = echo_prompt_decoder(&dir)?;
+        let nina = NinaModules::load(
+            &dir.join("store"),
+            &script,
+            dir.join("root"),
+            None,
+            1024,
+            1,
+            Some(crate::session_memory::SessionMemory::new(
+                dir.join("sessions"),
+                budget,
+            )),
+        )?;
+        Ok((dir, nina))
+    }
+
+    /// A request with a session id gets the session's bounded history
+    /// injected ahead of its prompt, and the turn is appended afterwards — the
+    /// multi-turn contract the single-turn mode did not have.
+    #[tokio::test]
+    async fn a_session_injects_history_ahead_of_the_question(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, nina) = loaded_with_sessions(4096, "session-history")?;
+        let sessions = nina.sessions.as_ref().ok_or("no sessions attached")?;
+        for (role, text) in [
+            (crate::session_memory::Role::User, "what is the server ip?"),
+            (crate::session_memory::Role::Assistant, "10.0.4.12"),
+        ] {
+            sessions.record(
+                "chat",
+                crate::session_memory::Turn {
+                    role,
+                    text: text.into(),
+                    ts: 1,
+                },
+            )?;
+        }
+        let resolved = nina.resolve("nina/auto", None).map_err(|e| e.message)?;
+        let history = sessions.history("chat")?.render();
+        let report = nina
+            .complete(&resolved, &[], "and the gateway?", Some(8), &history)
+            .await
+            .map_err(|e| e.message)?;
+        let prompt = report["answer"]
+            .as_str()
+            .ok_or("the decoder reported no prompt")?;
+        assert!(prompt.contains("what is the server ip?"), "{prompt}");
+        assert!(prompt.contains("10.0.4.12"), "{prompt}");
+        assert!(prompt.contains("and the gateway?"), "{prompt}");
+        // The history comes first: a prefix, not a suffix.
+        let history_at = prompt
+            .find("what is the server ip?")
+            .ok_or("no history in the prompt")?;
+        let question_at = prompt
+            .find("and the gateway?")
+            .ok_or("no question in the prompt")?;
+        assert!(
+            history_at < question_at,
+            "history must precede the question"
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A server with sessions still serves a single turn with nothing
+    /// injected: the first request of a conversation is unchanged.
+    #[tokio::test]
+    async fn a_first_turn_injects_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, nina) = loaded_with_sessions(4096, "session-first")?;
+        let resolved = nina
+            .resolve("nina/coding/rust", None)
+            .map_err(|e| e.message)?;
+        let report = nina
+            .complete(&resolved, &[], "hello", Some(4), "")
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(report["answer"], "--prompt=hello");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// The session turns are durable: what a request recorded is what the
+    /// next request's history holds, after the server is gone.
+    #[test]
+    fn recorded_turns_survive_the_server() -> Result<(), Box<dyn std::error::Error>> {
+        let (dir, nina) = loaded_with_sessions(4096, "session-durable")?;
+        let sessions = nina.sessions.as_ref().ok_or("no sessions attached")?;
+        for (role, text) in [
+            (crate::session_memory::Role::User, "what is the server ip?"),
+            (crate::session_memory::Role::Assistant, "10.0.4.12"),
+        ] {
+            sessions.record(
+                "chat",
+                crate::session_memory::Turn {
+                    role,
+                    text: text.into(),
+                    ts: 1,
+                },
+            )?;
+        }
+        drop(nina);
+        // A fresh store over the same directory reads the same history.
+        let reopened = crate::session_memory::SessionMemory::new(dir.join("sessions"), 4096);
+        let history = reopened.history("chat")?;
+        assert_eq!(history.turns.len(), 2);
+        assert!(history.render().contains("10.0.4.12"));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

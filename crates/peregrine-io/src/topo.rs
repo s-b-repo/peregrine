@@ -51,11 +51,16 @@ pub fn numa_nodes() -> Vec<NumaNode> {
                 let Some(rest) = name.strip_prefix("node") else {
                     continue;
                 };
-                let Ok(id) = rest.parse::<u32>() else {
-                    continue;
+                let id = match rest.parse::<u32>() {
+                    Ok(id) => id,
+                    Err(err) => {
+                        crate::note_advisory_err("parse NUMA node id", &err);
+                        continue;
+                    }
                 };
-                let list_path = e.path().join("cpulist");
-                let Ok(text) = crate::read_proc_string(&list_path) else {
+                // read_sysfs_opt: NotFound is expected absence (silent),
+                // anything else is reported, both skip this node.
+                let Some(text) = read_sysfs_opt(&e.path().join("cpulist")) else {
                     continue;
                 };
                 let cpus = parse_cpu_list(text.trim());
@@ -156,8 +161,13 @@ pub fn pcie_link_by_bdf(_bdf: &str) -> Option<PcieLink> {
 #[cfg(target_os = "linux")]
 pub fn gpu_pcie_links() -> Vec<(String, PcieLink)> {
     let mut out: Vec<(String, PcieLink)> = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
-        return out;
+    let entries = match std::fs::read_dir("/sys/bus/pci/devices") {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(err) => {
+            crate::note_advisory_err("list PCI devices", &err);
+            return out;
+        }
     };
     let mut bdfs: Vec<String> = Vec::new();
     for e in entries.flatten() {

@@ -309,9 +309,165 @@ impl SafeTensors {
                 dir.display()
             )));
         }
+        Self::index_shards(shard_paths)
+    }
 
-        // one io_uring lane for every read: the shard headers here at open time
-        // and all tensor data later. Depth covers a per-layer expert batch.
+    /// Index one safetensors **file** as a one-shard store.
+    ///
+    /// A modular store's parts are one per file (`base/layer-003.safetensors`,
+    /// `experts/coding/rust/layer-001.safetensors`), not a directory of them,
+    /// so a caller that has already resolved which files it needs opens each
+    /// one directly instead of re-scanning a directory and guessing. Same
+    /// index, same reads, same O_DIRECT twin — just one file.
+    pub fn open_single(path: &Path) -> Result<SafeTensors, Error> {
+        let metadata = std::fs::metadata(path).ctx(|| path.display().to_string())?;
+        if !metadata.is_file() {
+            return Err(Error::Format(format!(
+                "{}: not a safetensors file",
+                path.display()
+            )));
+        }
+        Self::index_shards(vec![path.to_path_buf()])
+    }
+
+    /// Read several tensors — named `(shard index, tensor name)` pairs —
+    /// across every shard of this index in one batch, returning each tensor's
+    /// f32 values in request order.
+    ///
+    /// This is the multi-layer, multi-drive read. Every requested range is
+    /// issued through one submission (the io_uring lane's `read_many`, which
+    /// io-wq executes in parallel across the drives the shards live on), or
+    /// — on a host without a ring — through a scope of threads driving
+    /// positioned `pread`s. The bytes each caller receives are bit-identical
+    /// to reading the same tensors one at a time through [`Self::read_f32`];
+    /// the certificate `parallel_reads_match_the_serial_reader` pins that,
+    /// because a fast path that returns different numbers is not a fast path.
+    ///
+    /// A read that fails fails the whole request: a half-read model is worse
+    /// than no model. Compressed and quantized (U8) tensors are refused by
+    /// name — a batch exists to move bytes, not to re-decode them, and the
+    /// caller's fallback is the whole-tensor path that does.
+    pub fn read_many_f32(
+        &self,
+        requests: &[(usize, &str)],
+        threads: usize,
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Resolve first: an unknown shard or tensor is an error before any
+        // byte is read, so a caller that typo'd a name never pays for a disk
+        // round trip to find out.
+        let mut infos: Vec<&TensorInfo> = Vec::with_capacity(requests.len());
+        for (shard, name) in requests {
+            let info = self.tensor_by_shard(*shard, name).ok_or_else(|| {
+                Error::Format(format!(
+                    "missing tensor: {name} (shard {shard} of {})",
+                    self.paths.len()
+                ))
+            })?;
+            if info.dtype == Dtype::U8 {
+                return Err(Error::Format(format!(
+                    "read_many_f32 on quantized (U8) tensor '{name}' — use read_f32"
+                )));
+            }
+            if !matches!(info.compression, Compression::None) {
+                return Err(Error::Format(format!(
+                    "read_many_f32 '{name}': tensor is compressed — use read_f32 (whole-tensor decompress)"
+                )));
+            }
+            infos.push(info);
+        }
+
+        // One landing buffer per request, in request order, and the disjoint
+        // mutable slices the batched readers need.
+        let mut buffers: Vec<Vec<u8>> = infos
+            .iter()
+            .map(|info| vec![0u8; info.nbytes as usize])
+            .collect();
+        let results = {
+            let mut reqs: Vec<peregrine_io::ReadReq<'_>> = Vec::with_capacity(infos.len());
+            let mut rest: &mut [Vec<u8>] = &mut buffers[..];
+            for (slot, info) in infos.iter().enumerate() {
+                let (head, tail) = rest.split_at_mut(1);
+                let buffer = &mut head[0][..];
+                let fd = self
+                    .files
+                    .get(info.file_idx)
+                    .ok_or_else(|| {
+                        Error::Format(format!(
+                            "tensor '{}' names shard {} of {}",
+                            info.name,
+                            info.file_idx,
+                            self.files.len()
+                        ))
+                    })?
+                    .as_raw_fd();
+                reqs.push(peregrine_io::ReadReq {
+                    fd,
+                    offset: info.off,
+                    buf: buffer,
+                    tag: slot as u64,
+                });
+                rest = tail;
+            }
+            match self.reactor.as_ref() {
+                // One submit, many SQEs: io-wq runs them across the devices
+                // the shards live on, so a composition spanning several
+                // drives is one enter() rather than N serial reads.
+                Some(reactor) => {
+                    let mut reactor = reactor.lock();
+                    reactor
+                        .read_many(&mut reqs)
+                        .ctx(|| "batched io_uring read".to_string())?
+                }
+                // No ring: real threads, one positioned pread each. The
+                // kernel parallelises across drives exactly as it does for
+                // the ring, and this is the same bytes from the same offsets.
+                None => peregrine_io::pread_many_threaded(&mut reqs, threads.max(1)),
+            }
+        };
+        for (slot, info) in infos.iter().enumerate() {
+            let got = results.get(slot).copied().unwrap_or(-1);
+            let want = info.nbytes;
+            if got < 0 || got as i64 != want {
+                return Err(Error::Format(format!(
+                    "batched read of '{}' returned {got} of {want} bytes",
+                    info.name
+                )));
+            }
+        }
+
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(infos.len());
+        for (slot, info) in infos.iter().enumerate() {
+            let mut values = vec![0.0f32; info.numel as usize];
+            convert_f32(info.dtype, &buffers[slot], &mut values)?;
+            out.push(values);
+        }
+        Ok(out)
+    }
+
+    /// A tensor by `(shard index, name)` — the [`Self::read_many_f32`]
+    /// addressing form. `None` when the shard is out of range or does not
+    /// hold the tensor.
+    pub fn tensor_by_shard(&self, shard: usize, name: &str) -> Option<&TensorInfo> {
+        if shard >= self.paths.len() {
+            return None;
+        }
+        self.index
+            .get(name)
+            .map(|&i| &self.tensors[i])
+            .filter(|info| info.file_idx == shard)
+    }
+
+    /// Index an already-resolved set of shard files: open each, read its
+    /// header, and build the merged tensor index. Shared by [`Self::open`]
+    /// (the directory scan) and [`Self::open_single`] (one file).
+    fn index_shards(shard_paths: Vec<PathBuf>) -> Result<SafeTensors, Error> {
+        // one io_uring lane for every read: the shard headers here at open
+        // time and all tensor data later. Depth covers a per-layer expert
+        // batch, and the same ring serves the batched reads
+        // [`Self::read_many_f32`] submits.
         let mut reactor = match Reactor::new(256) {
             Ok(r) => Some(r),
             Err(e) => {

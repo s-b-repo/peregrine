@@ -83,7 +83,9 @@ cargo run --locked --release -p peregrine-serve -- \
 `/v1/models` lists `nina/auto` and one `nina/<box>/<key>` per stored expert,
 spelled as in the domain contract (`nina/coding/rust`, `nina/coding/js_ts`,
 `nina/cybersecurity/web_security`). The registry spelling (`nina/coding/jsts`)
-is accepted too.
+is accepted too. In `--nina-modules` mode, clients such as `omni model peregrine`
+can omit the `model` field. The server then uses `nina/auto` and reports that
+ID in the response. An explicit `domain` still selects the requested expert.
 
 - `nina/<box>/<key>` serves that expert. An explicit choice always wins.
 - `nina/auto` (or `nina`) lets Unifur's deterministic classifier choose from
@@ -136,6 +138,16 @@ requested tokens gets a `413`.
 | `--nina-decoder <dblocks>` | **required** with `--nina-modules` | the Unifur CLI that composes and decodes |
 | `--nina-root <dir>` | `$TMPDIR/peregrine-nina-<port>` | chained chat log and operator stop marker |
 | `--nina-threshold <p>` | `0.55` (Unifur's) | auto-routing confidence below which the base serves alone |
+| `--nina-sessions <dir>` | unset | durable conversation memory: one turn file per request `session` id |
+| `--nina-session-bytes <n>` | `4096` | bytes of a session's history injected into one prompt |
+
+With `--nina-sessions`, a request's `session` field selects a conversation:
+`[system]?, (user|assistant)*, user` is accepted (without it, one user message
+only), the session's newest turns are injected as a labelled transcript ahead
+of the current prompt, and the question and answer are appended afterwards.
+The store is unbounded; only the injected window is bounded, and the turns
+that did not fit are reported (`history.dropped`) rather than silently
+dropped. A first turn, or a server without `--nina-sessions`, injects nothing.
 
 Limits in this mode:
 
