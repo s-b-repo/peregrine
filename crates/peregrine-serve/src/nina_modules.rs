@@ -30,7 +30,9 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use peregrine_core::module_store::Verify;
 use peregrine_core::Error;
+use peregrine_model::nina_stream::{NinaDecodeOptions, NinaModuleStreamer};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::process::Command;
@@ -55,16 +57,36 @@ fn default_model() -> String {
     format!("{PREFIX}/auto")
 }
 
-/// The store and the decoder this server hands requests to.
+/// Optional execution engine configuration passed to [`NinaModules::load`].
+#[derive(Clone, Copy)]
+pub(crate) struct NinaEngineOptions<'a> {
+    pub decoder: Option<&'a Path>,
+    pub native: Option<NativeStreamOptions>,
+}
+
+/// Optional native off-disk streaming engine (`--nina-stream-native`).
+#[derive(Clone, Copy)]
+pub(crate) struct NativeStreamOptions {
+    pub repetition_penalty: f32,
+    pub no_repeat_ngram_size: usize,
+    pub threads: usize,
+}
+
+/// The store and the decoder (or native layer-by-layer streamer) this server
+/// hands requests to.
 pub(crate) struct NinaModules {
     store: PathBuf,
-    decoder: PathBuf,
+    decoder: Option<PathBuf>,
+    native: Option<Arc<NinaModuleStreamer>>,
+    native_opts: Option<NativeStreamOptions>,
     root: PathBuf,
     threshold: Option<f64>,
     manifest_sha256: String,
     base_digest: String,
     /// Contract domain (`coding/js_ts`) -> expert digest.
     experts: BTreeMap<String, String>,
+    /// Contract domain (`coding/js_ts`) -> `(group, key)` inside the store.
+    module_keys: BTreeMap<String, (String, String)>,
     /// Registry spelling (`coding/jsts`) -> contract domain.
     aliases: BTreeMap<String, String>,
     context: usize,
@@ -86,7 +108,7 @@ impl NinaModules {
     /// Read the store's `manifest.json` (bounded) and pin its sha256.
     pub(crate) fn load(
         store: &Path,
-        decoder: &Path,
+        engine: NinaEngineOptions<'_>,
         root: PathBuf,
         threshold: Option<f64>,
         max_tokens: usize,
@@ -94,7 +116,37 @@ impl NinaModules {
         sessions: Option<crate::session_memory::SessionMemory>,
     ) -> Result<Self, Error> {
         let store = canonical_path(store, "Nina module store")?;
-        let decoder = canonical_path(decoder, "Nina decoder (dblocks)")?;
+        let decoder = match engine.decoder {
+            Some(path) => Some(canonical_path(path, "Nina decoder (dblocks)")?),
+            None => None,
+        };
+        let native_opts = engine.native;
+        if decoder.is_none() && native_opts.is_none() {
+            return Err(Error::Format(
+                "--nina-modules needs --nina-decoder or --nina-stream-native".into(),
+            ));
+        }
+        if let Some(opts) = native_opts {
+            if !opts.repetition_penalty.is_finite() || opts.repetition_penalty < 1.0 {
+                return Err(Error::Format(format!(
+                    "--nina-repetition-penalty must be finite and >= 1.0, got {}",
+                    opts.repetition_penalty
+                )));
+            }
+            if opts.threads == 0 {
+                return Err(Error::Format(
+                    "--nina-threads must be at least 1".into(),
+                ));
+            }
+        }
+        let native = match native_opts {
+            Some(opts) => Some(Arc::new(NinaModuleStreamer::open(
+                &store,
+                Verify::Full,
+                opts.threads,
+            )?)),
+            None => None,
+        };
         if let Some(t) = threshold {
             if !t.is_finite() || !(0.0..=1.0).contains(&t) {
                 return Err(Error::Format(format!(
@@ -126,6 +178,7 @@ impl NinaModules {
             .filter(|c| *c > 1)
             .ok_or_else(|| Error::Format("module manifest has no student_config.context".into()))?;
         let mut experts = BTreeMap::new();
+        let mut module_keys = BTreeMap::new();
         let mut aliases = BTreeMap::new();
         for domain in manifest["domains"]
             .as_array()
@@ -143,6 +196,7 @@ impl NinaModules {
                 )));
             }
             aliases.insert(format!("{group}/{key}"), contract.clone());
+            module_keys.insert(contract.clone(), (group.to_string(), key.to_string()));
             experts.insert(contract, digest);
         }
         std::fs::create_dir_all(&root).map_err(|e| {
@@ -154,11 +208,14 @@ impl NinaModules {
         Ok(Self {
             store,
             decoder,
+            native,
+            native_opts,
             root,
             threshold,
             manifest_sha256: peregrine_core::sha256::sha256_hex(&bytes),
             base_digest,
             experts,
+            module_keys,
             aliases,
             context,
             max_tokens,
@@ -317,7 +374,15 @@ impl NinaModules {
                 "all Nina decoders are busy",
             )
         })?;
-        let mut decoder = Command::new(&self.decoder);
+        if let (Some(streamer), Some(native_opts)) = (self.native.clone(), self.native_opts) {
+            return self
+                .complete_native(streamer, native_opts, resolved, &full, limit)
+                .await;
+        }
+        let decoder_bin = self.decoder.as_ref().ok_or_else(|| {
+            ApiError::internal("Peregrine has neither --nina-stream-native nor --nina-decoder")
+        })?;
+        let mut decoder = Command::new(decoder_bin);
         decoder
             .args(self.decoder_args(resolved, files, &full, limit))
             .kill_on_drop(true)
@@ -350,6 +415,128 @@ impl NinaModules {
             return Err(ApiError::internal("Peregrine's Nina decoder failed"));
         }
         self.check_report(&output.stdout)
+    }
+
+    async fn complete_native(
+        &self,
+        streamer: Arc<NinaModuleStreamer>,
+        native_opts: NativeStreamOptions,
+        resolved: &Resolved,
+        full: &str,
+        limit: usize,
+    ) -> Result<Value, ApiError> {
+        const BOS_TOKEN: u16 = 256;
+        const EOS_TOKEN: u16 = 257;
+        let (contract, selection_mode) = if resolved.domain == "auto" {
+            if self.experts.contains_key("field/general") {
+                ("field/general".to_string(), "native-default-general")
+            } else if self.experts.len() == 1 {
+                let only = self
+                    .experts
+                    .keys()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| ApiError::internal("missing sole Nina expert"))?;
+                (only, "native-sole-expert")
+            } else {
+                return Err(ApiError::bad_request(
+                    "--nina-stream-native requires an explicit nina/<box>/<key> model when multiple experts are present without field/general",
+                ));
+            }
+        } else if resolved.domain.contains(',') {
+            return Err(ApiError::bad_request(
+                "--nina-stream-native streams a single expert off disk per request; pass one domain",
+            ));
+        } else {
+            (resolved.domain.clone(), "native-explicit")
+        };
+        let (group, key) = self.module_keys.get(&contract).cloned().ok_or_else(|| {
+            ApiError::bad_request(format!("expert {contract:?} is not present in this store"))
+        })?;
+        let digest = self
+            .experts
+            .get(&contract)
+            .cloned()
+            .ok_or_else(|| ApiError::internal("missing pinned expert digest"))?;
+        let mut prompt_tokens = Vec::with_capacity(full.len() + 1);
+        prompt_tokens.push(BOS_TOKEN);
+        for &b in full.as_bytes() {
+            prompt_tokens.push(u16::from(b));
+        }
+        let prompt_len = prompt_tokens.len();
+        let decode_opts = NinaDecodeOptions {
+            max_new_tokens: limit,
+            eos_token: Some(EOS_TOKEN),
+            repetition_penalty: native_opts.repetition_penalty,
+            repetition_window: 64,
+            no_repeat_ngram_size: native_opts.no_repeat_ngram_size,
+        };
+        let permit = self.permits.try_acquire().map_err(|error| {
+            peregrine_io::note_advisory_err("Nina native streamer admission", &error);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "all Nina decoders are busy",
+            )
+        })?;
+        let task = tokio::task::spawn_blocking(move || {
+            streamer.generate_tokens(&prompt_tokens, (&group, &key), &decode_opts)
+        });
+        let joined = tokio::time::timeout(DEADLINE, task)
+            .await
+            .map_err(|error| {
+                peregrine_io::note_advisory_err("Nina native streamer", &error);
+                ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "timeout_error",
+                    "Peregrine exceeded its inference deadline",
+                )
+            })?
+            .map_err(|error| {
+                eprintln!("peregrine-serve: Nina native streamer join failed: {error}");
+                ApiError::internal("Peregrine's native Nina streamer panicked")
+            })?
+            .map_err(|error| {
+                eprintln!("peregrine-serve: Nina native streamer failed: {error}");
+                ApiError::internal("Peregrine's native Nina streamer failed")
+            })?;
+        drop(permit);
+        let (generated, stats) = joined;
+        let finish = if generated.len() >= limit {
+            "length"
+        } else {
+            "stop"
+        };
+        let answer_bytes: Vec<u8> = generated
+            .iter()
+            .filter_map(|&t| u8::try_from(t).ok())
+            .collect();
+        let answer = String::from_utf8_lossy(&answer_bytes).into_owned();
+        let report = json!({
+            "schema": "nina-chat/1",
+            "answer": answer,
+            "answer_tokens": generated.len(),
+            "prompt_tokens": prompt_len,
+            "finish": finish,
+            "context": {"source": "none (native stream)", "hits": 0},
+            "served_by": {
+                "manifest_sha256": self.manifest_sha256,
+                "base_digest": self.base_digest,
+                "experts": [{"contract_domain": contract, "module_digest": digest}],
+                "selection": {"mode": selection_mode},
+                "native_stream": {
+                    "layers_streamed": stats.layers_streamed,
+                    "peak_layer_bytes": stats.peak_layer_bytes,
+                    "total_bytes_read": stats.total_bytes_read,
+                    "verified_files": stats.verified_files,
+                    "geom_stream_active": stats.geom_stream_active,
+                    "geom_stream_executed": stats.geom_stream_executed,
+                    "repetition_penalty": native_opts.repetition_penalty,
+                    "no_repeat_ngram_size": native_opts.no_repeat_ngram_size,
+                },
+            },
+        });
+        self.check_report(report.to_string().as_bytes())
     }
 
     /// Parse the decoder's one JSON line and refuse a report from another
@@ -723,9 +910,21 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
         )
         .into());
     }
-    let decoder = args.nina_decoder.as_deref().ok_or_else(|| {
-        Error::Format("--nina-modules needs --nina-decoder (the Unifur dblocks binary)".into())
-    })?;
+    let native_opts = args.nina_stream_native.then_some(NativeStreamOptions {
+        repetition_penalty: args.nina_repetition_penalty,
+        no_repeat_ngram_size: args.nina_no_repeat_ngram,
+        threads: args.nina_threads,
+    });
+    let decoder = if native_opts.is_some() {
+        args.nina_decoder.as_deref()
+    } else {
+        Some(args.nina_decoder.as_deref().ok_or_else(|| {
+            Error::Format(
+                "--nina-modules needs --nina-decoder (the Unifur dblocks binary) or --nina-stream-native"
+                    .into(),
+            )
+        })?)
+    };
     let root = args
         .nina_root
         .clone()
@@ -745,7 +944,10 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
     }
     let nina = NinaModules::load(
         store,
-        decoder,
+        NinaEngineOptions {
+            decoder,
+            native: native_opts,
+        },
         root,
         args.nina_threshold,
         args.max_tokens,
@@ -753,8 +955,13 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
         sessions,
     )?;
     eprintln!(
-        "peregrine-serve: Nina module store {} (manifest sha256 {}, {} expert(s))",
+        "peregrine-serve: Nina module store {} (mode {}, manifest sha256 {}, {} expert(s))",
         nina.store.display(),
+        if nina.native.is_some() {
+            "native-stream"
+        } else {
+            "dblocks-subprocess"
+        },
         nina.manifest_sha256,
         nina.experts.len()
     );
@@ -811,7 +1018,10 @@ mod tests {
         store(&dir.join("store"))?;
         let nina = NinaModules::load(
             &dir.join("store"),
-            decoder,
+            NinaEngineOptions {
+                decoder: Some(decoder),
+                native: None,
+            },
             dir.join("root"),
             Some(0.6),
             16,
@@ -1034,7 +1244,10 @@ mod tests {
         assert!(chmod.success());
         let nina = NinaModules::load(
             &dir.join("store"),
-            &script,
+            NinaEngineOptions {
+                decoder: Some(&script),
+                native: None,
+            },
             dir.join("root"),
             None,
             16,
@@ -1113,7 +1326,10 @@ mod tests {
         let script = echo_prompt_decoder(&dir)?;
         let nina = NinaModules::load(
             &dir.join("store"),
-            &script,
+            NinaEngineOptions {
+                decoder: Some(&script),
+                native: None,
+            },
             dir.join("root"),
             None,
             1024,
@@ -1216,6 +1432,45 @@ mod tests {
         let history = reopened.history("chat")?;
         assert_eq!(history.turns.len(), 2);
         assert!(history.render().contains("10.0.4.12"));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_stream_rejects_missing_engine_and_invalid_penalties(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = scratch("native-validate");
+        store(&dir.join("store"))?;
+        let missing = NinaModules::load(
+            &dir.join("store"),
+            NinaEngineOptions {
+                decoder: None,
+                native: None,
+            },
+            dir.join("root"),
+            None,
+            16,
+            1,
+            None,
+        );
+        assert!(missing.is_err());
+        let bad_penalty = NinaModules::load(
+            &dir.join("store"),
+            NinaEngineOptions {
+                decoder: None,
+                native: Some(NativeStreamOptions {
+                    repetition_penalty: 0.5,
+                    no_repeat_ngram_size: 4,
+                    threads: 2,
+                }),
+            },
+            dir.join("root"),
+            None,
+            16,
+            1,
+            None,
+        );
+        assert!(bad_penalty.is_err());
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

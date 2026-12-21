@@ -75,9 +75,23 @@ struct Args {
     /// `nina/auto`, `nina/<box>/<key>`; see docs/serving.md.
     #[arg(long, value_name = "STORE", conflicts_with_all = ["omni_suite", "model"])]
     nina_modules: Option<PathBuf>,
-    /// The Unifur `dblocks` binary that composes and decodes (required with --nina-modules).
+    /// The Unifur `dblocks` binary that composes and decodes (required with
+    /// --nina-modules unless --nina-stream-native is set).
     #[arg(long, value_name = "PATH", requires = "nina_modules")]
     nina_decoder: Option<PathBuf>,
+    /// Serve a `unifur-modules/1` store natively via layer-by-layer off-disk
+    /// streaming (`NinaModuleStreamer`) instead of shelling out to `dblocks`.
+    #[arg(long, requires = "nina_modules")]
+    nina_stream_native: bool,
+    /// Multiplicative repetition penalty for `--nina-stream-native` (1.0 = off).
+    #[arg(long, value_name = "P", requires = "nina_stream_native", default_value_t = 1.0)]
+    nina_repetition_penalty: f32,
+    /// Block repeated generated n-grams of length N in `--nina-stream-native` (0 = off).
+    #[arg(long, value_name = "N", requires = "nina_stream_native", default_value_t = 0)]
+    nina_no_repeat_ngram: usize,
+    /// Thread hint passed to `NinaModuleStreamer` in `--nina-stream-native`.
+    #[arg(long, value_name = "N", requires = "nina_stream_native", default_value_t = 4)]
+    nina_threads: usize,
     /// Directory for the decoder's chained chat log and stop marker.
     /// Defaults to `peregrine-nina-<port>` in the temp directory.
     #[arg(long, value_name = "DIR", requires = "nina_modules")]
