@@ -191,6 +191,78 @@ pub struct NinaStreamOutput {
     pub stats: NinaStreamStats,
 }
 
+/// Deterministic anti-repetition controls for streamed byte generation.
+///
+/// Small byte models under pure `argmax` readily fall into repeating loops
+/// (`"and and and "`, `"   "`). Defaulting `repetition_penalty` to `1.0` and
+/// `no_repeat_ngram_size` to `0` keeps raw greedy parity exact; enabling them
+/// suppresses loops without mutating model weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NinaDecodeOptions {
+    pub max_new_tokens: usize,
+    pub eos_token: Option<u16>,
+    /// Ctrl/HF multiplicative penalty on recent generated tokens (`1.0` = off).
+    pub repetition_penalty: f32,
+    /// Trailing generated-token window inspected by `repetition_penalty`.
+    pub repetition_window: usize,
+    /// Block any token that would repeat a generated n-gram of this length (`0` = off).
+    pub no_repeat_ngram_size: usize,
+}
+
+impl Default for NinaDecodeOptions {
+    fn default() -> Self {
+        Self {
+            max_new_tokens: 64,
+            eos_token: Some(257),
+            repetition_penalty: 1.0,
+            repetition_window: 64,
+            no_repeat_ngram_size: 0,
+        }
+    }
+}
+
+/// Apply multiplicative repetition penalty and exact n-gram loop blocking
+/// in-place over `logits`, reading only `generated` (never banning prompt tokens).
+pub fn apply_decode_penalties(logits: &mut [f32], generated: &[u16], opts: &NinaDecodeOptions) {
+    if opts.repetition_penalty > 1.0 && opts.repetition_window > 0 && !generated.is_empty() {
+        let start = generated.len().saturating_sub(opts.repetition_window);
+        let p = opts.repetition_penalty;
+        for &tok in &generated[start..] {
+            let idx = usize::from(tok);
+            if let Some(val) = logits.get_mut(idx) {
+                if val.is_finite() {
+                    if *val > 0.0 {
+                        *val /= p;
+                    } else {
+                        *val *= p;
+                    }
+                }
+            }
+        }
+    }
+    let n = opts.no_repeat_ngram_size;
+    if n >= 2 && generated.len() >= n - 1 {
+        let prefix = &generated[generated.len() - (n - 1)..];
+        let mut banned = Vec::new();
+        for win in generated.windows(n) {
+            if &win[..n - 1] == prefix {
+                banned.push(usize::from(win[n - 1]));
+            }
+        }
+        if !banned.is_empty() {
+            let finite_count = logits.iter().filter(|v| v.is_finite()).count();
+            // Keep at least one selectable token if every candidate would be banned.
+            if banned.len() < finite_count {
+                for idx in banned {
+                    if let Some(val) = logits.get_mut(idx) {
+                        *val = f32::NEG_INFINITY;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Layer-by-layer streaming runner over a `unifur-modules/1` directory.
 pub struct NinaModuleStreamer {
     store: ModuleStore,
@@ -219,6 +291,52 @@ impl NinaModuleStreamer {
 
     pub fn config(&self) -> &NinaModuleConfig {
         &self.config
+    }
+
+    /// Generate up to `opts.max_new_tokens` bytes greedily with optional
+    /// anti-repetition controls, streaming one layer at a time from disk.
+    pub fn generate_tokens(
+        &self,
+        prompt_tokens: &[u16],
+        expert: (&str, &str),
+        opts: &NinaDecodeOptions,
+    ) -> Result<(Vec<u16>, NinaStreamStats), Error> {
+        let mut tokens = prompt_tokens.to_vec();
+        let mut generated = Vec::with_capacity(opts.max_new_tokens);
+        let mut agg = NinaStreamStats {
+            layers_streamed: 0,
+            peak_layer_bytes: 0,
+            total_bytes_read: 0,
+            verified_files: 0,
+            geom_stream_active: false,
+            geom_stream_executed: false,
+        };
+        for _ in 0..opts.max_new_tokens {
+            if tokens.len() >= self.config.context {
+                break;
+            }
+            let mut out = self.forward_last_logits(&tokens, expert)?;
+            agg.layers_streamed += out.stats.layers_streamed;
+            agg.peak_layer_bytes = agg.peak_layer_bytes.max(out.stats.peak_layer_bytes);
+            agg.total_bytes_read += out.stats.total_bytes_read;
+            agg.verified_files += out.stats.verified_files;
+            agg.geom_stream_active |= out.stats.geom_stream_active;
+            agg.geom_stream_executed |= out.stats.geom_stream_executed;
+            apply_decode_penalties(&mut out.last_logits, &generated, opts);
+            let next = out
+                .last_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u16)
+                .ok_or_else(|| Error::Format("nina_stream: empty logits".into()))?;
+            if opts.eos_token == Some(next) {
+                break;
+            }
+            tokens.push(next);
+            generated.push(next);
+        }
+        Ok((generated, agg))
     }
 
     fn find_part(&self, role: &PartRole, layer: Option<usize>, suffix: &str) -> Result<usize, Error> {
@@ -1430,6 +1548,56 @@ mod tests {
             "(seturn ",
             "streamed greedy output diverged from dblocks reference"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn decode_penalties_suppress_loops_and_preserve_raw_greedy() {
+        let mut raw = vec![0.2f32, 1.5, 1.4, -0.5];
+        let raw_orig = raw.clone();
+        apply_decode_penalties(&mut raw, &[1, 2, 1, 2], &NinaDecodeOptions::default());
+        assert_eq!(raw, raw_orig, "default options must preserve raw greedy logits");
+
+        let opts = NinaDecodeOptions {
+            max_new_tokens: 8,
+            eos_token: None,
+            repetition_penalty: 1.5,
+            repetition_window: 8,
+            no_repeat_ngram_size: 3,
+        };
+        let mut penalized = vec![0.2f32, 1.5, 1.4, -0.5];
+        // History ends in [1, 2], and [1, 2, 1] already occurred -> token 1 blocked.
+        // Token 2 (positive, seen twice) is divided; token 3 (unseen) is untouched.
+        apply_decode_penalties(&mut penalized, &[1, 2, 1, 2], &opts);
+        assert!(penalized[1].is_infinite() && penalized[1].is_sign_negative());
+        assert!(penalized[2] < 1.4 && penalized[2] > 0.0);
+        assert_eq!(penalized[3], -0.5, "unseen tokens must stay untouched");
+
+        let mut neg_seen = vec![-0.4f32, 0.5];
+        apply_decode_penalties(&mut neg_seen, &[0], &opts);
+        assert!((neg_seen[0] - (-0.6)).abs() < 1e-6, "seen negative logit must be multiplied by penalty");
+        assert_eq!(neg_seen[1], 0.5);
+    }
+
+    #[test]
+    fn generate_tokens_respects_context_and_decode_options() -> Result<(), Error> {
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "peregrine-nina-gen-{}",
+            std::process::id()
+        ));
+        build_tiny_store(&dir)?;
+        let streamer = NinaModuleStreamer::open(&dir, Verify::Full, 2)?;
+        let opts = NinaDecodeOptions {
+            max_new_tokens: 4,
+            eos_token: Some(15),
+            repetition_penalty: 1.2,
+            repetition_window: 16,
+            no_repeat_ngram_size: 3,
+        };
+        let (gen, stats) = streamer.generate_tokens(&[1, 2, 3], ("coding", "rust"), &opts)?;
+        assert!(gen.len() <= 4);
+        assert!(stats.layers_streamed >= 2);
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }
