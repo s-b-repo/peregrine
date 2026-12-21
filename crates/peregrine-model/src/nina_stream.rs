@@ -61,6 +61,13 @@ pub struct NinaModuleConfig {
     pub vocab_size: usize,
     pub norm_eps: f32,
     pub attention_schedule: String,
+    pub geom_slots: usize,
+    pub geom_dim: usize,
+    pub geom_refine_steps: usize,
+    pub ncm_concept_codes: usize,
+    pub geom_cond_hidden: usize,
+    pub geom_frequency: usize,
+    pub geom_norm_eps: f32,
 }
 
 impl NinaModuleConfig {
@@ -96,7 +103,7 @@ impl NinaModuleConfig {
             )));
         }
         let rotary_dim = ((head_dim as f64) * rotary_fraction).floor() as usize;
-        if rotary_dim % 2 != 0 {
+        if !rotary_dim.is_multiple_of(2) {
             return Err(Error::Format(format!(
                 "nina_stream rotary_dim {rotary_dim} must be even (head_dim={head_dim}, fraction={rotary_fraction})"
             )));
@@ -123,6 +130,25 @@ impl NinaModuleConfig {
                 .and_then(Value::as_str)
                 .unwrap_or("3:1")
                 .to_string(),
+            geom_slots: v.get("geom_slots").and_then(Value::as_u64).unwrap_or(0) as usize,
+            geom_dim: v.get("geom_dim").and_then(Value::as_u64).unwrap_or(0) as usize,
+            geom_refine_steps: v
+                .get("geom_refine_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            ncm_concept_codes: v
+                .get("ncm_concept_codes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            geom_cond_hidden: v
+                .get("geom_cond_hidden")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            geom_frequency: v
+                .get("geom_frequency")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize,
+            geom_norm_eps: 1e-5,
         })
     }
 
@@ -150,7 +176,11 @@ pub struct NinaStreamStats {
     pub peak_layer_bytes: u64,
     pub total_bytes_read: u64,
     pub verified_files: usize,
+    /// True when `base/head.safetensors` has non-zero `readout` weights.
     pub geom_stream_active: bool,
+    /// True when the causal geometric residual stream (`geometric_pass`)
+    /// was actually executed into the final hidden state.
+    pub geom_stream_executed: bool,
 }
 
 /// Output of one streamed `unifur-modules/1` forward pass.
@@ -245,6 +275,7 @@ impl NinaModuleStreamer {
             total_bytes_read: 0,
             verified_files: 0,
             geom_stream_active: false,
+            geom_stream_executed: false,
         };
 
         // 1. Load embedding & timestep-0 conditioning (`base/embed.safetensors`).
@@ -355,14 +386,17 @@ impl NinaModuleStreamer {
             stats.verified_files += 1;
             stats.layers_streamed += 1;
 
-            // adaLN modulation: [6*h]
-            let mods = linear_row(
+            // adaLN modulation: `SiLU(Linear(cond))` -> [6*h]
+            let mut mods = linear_row(
                 &cond,
                 cfg.cond_hidden_size,
                 6 * h,
                 get_t(&tensors, &format!("model.layers.{layer}.ada_ln.linear.weight"))?,
                 get_t(&tensors, &format!("model.layers.{layer}.ada_ln.linear.bias"))?,
             );
+            for v in &mut mods {
+                *v = siluf(*v);
+            }
             let (shift_msa, scale_msa, gate_msa) = (&mods[0..h], &mods[h..2 * h], &mods[2 * h..3 * h]);
             let (shift_mlp, scale_mlp, gate_mlp) =
                 (&mods[3 * h..4 * h], &mods[4 * h..5 * h], &mods[5 * h..6 * h]);
@@ -424,7 +458,8 @@ impl NinaModuleStreamer {
             // `tensors` drops here before the next layer is read from disk.
         }
 
-        // 3. Check whether base/head.safetensors has a non-zero geometric readout.
+        // 3. Apply the causal geometric residual stream (`base/head.safetensors`)
+        // when `readout.weight` or `readout.bias` is non-zero.
         if let Ok(head_part) = self.find_part(&PartRole::Base, None, "head.safetensors") {
             let head_vals = self.store.read_parts(
                 &[(head_part, "readout.weight"), (head_part, "readout.bias")],
@@ -433,10 +468,41 @@ impl NinaModuleStreamer {
             )?;
             stats.total_bytes_read += self.store.parts()[head_part].bytes;
             stats.verified_files += 1;
-            stats.geom_stream_active = head_vals
-                .iter()
-                .flatten()
-                .any(|v| *v != 0.0);
+            stats.geom_stream_active = head_vals.iter().flatten().any(|v| *v != 0.0);
+            if stats.geom_stream_active {
+                let geom_names = [
+                    "slot_init.weight",
+                    "slot_init.bias",
+                    "geom.attn_tau",
+                    "geom.repulsion",
+                    "geom.metric.lower",
+                    "geom.metric.log_diag",
+                    "geom.sigma_embedder.linear_1.weight",
+                    "geom.sigma_embedder.linear_1.bias",
+                    "geom.sigma_embedder.linear_2.weight",
+                    "geom.sigma_embedder.linear_2.bias",
+                    "geom.film_scale.weight",
+                    "geom.film_scale.bias",
+                    "geom.film_shift.weight",
+                    "geom.film_shift.bias",
+                    "geom.norm_tokens.gamma",
+                    "geom.norm_tokens.beta",
+                    "geom.q_proj.weight",
+                    "geom.q_proj.bias",
+                    "geom.k_proj.weight",
+                    "geom.k_proj.bias",
+                    "geom.v_proj.weight",
+                    "geom.v_proj.bias",
+                    "readout.weight",
+                    "readout.bias",
+                ];
+                let head_map = read_map(&self.store, head_part, &geom_names, self.verify, self.threads)?;
+                let delta_last = run_causal_geom_last(cfg, n, &x, &head_map)?;
+                for c in 0..h {
+                    x[(n - 1) * h + c] += delta_last[c];
+                }
+                stats.geom_stream_executed = true;
+            }
         }
 
         // 4. Final RMSNorm + tied embedding logits for the last position.
@@ -583,7 +649,6 @@ fn run_attention(
     let nkv = cfg.num_kv_heads;
     let hd = h / nh;
     let kv_dim = nkv * hd;
-    let group = nh / nkv;
     let rotary_dim = ((hd as f64) * cfg.rotary_fraction).floor() as usize;
 
     let mut q = linear_seq(
@@ -618,12 +683,12 @@ fn run_attention(
             for head in 0..nh {
                 let slice = &mut q[pos * h + head * hd..pos * h + (head + 1) * hd];
                 let copy = slice.to_vec();
-                rmsnorm(slice, &copy, qn, cfg.norm_eps);
+                rmsnorm(slice, &copy, qn, 1e-6);
             }
             for head in 0..nkv {
                 let slice = &mut k[pos * kv_dim + head * hd..pos * kv_dim + (head + 1) * hd];
                 let copy = slice.to_vec();
-                rmsnorm(slice, &copy, kn, cfg.norm_eps);
+                rmsnorm(slice, &copy, kn, 1e-6);
             }
         }
     }
@@ -646,20 +711,20 @@ fn run_attention(
     }
 
     let mut ctx = vec![0.0f32; n * h];
-    let scale = 1.0 / (hd as f32).sqrt();
     if cfg.is_dense_attention(layer) {
         for head in 0..nh {
-            let kvh = head / group;
+            let kvh = head % nkv;
             for pos in 0..n {
                 let qrow = &q[pos * h + head * hd..pos * h + (head + 1) * hd];
                 let mut scores = vec![0.0f32; pos + 1];
-                for j in 0..=pos {
+                for (j, score) in scores.iter_mut().enumerate().take(pos + 1) {
                     let krow = &k[j * kv_dim + kvh * hd..j * kv_dim + (kvh + 1) * hd];
                     let mut dot = 0.0f32;
                     for d in 0..hd {
                         dot += qrow[d] * krow[d];
                     }
-                    scores[j] = dot * scale;
+                    // `1 / sqrt(head_dim)` is already folded into `query.weight`/`bias` in Unifur.
+                    *score = dot;
                 }
                 softmax(&mut scores);
                 let out = &mut ctx[pos * h + head * hd..pos * h + (head + 1) * hd];
@@ -672,9 +737,10 @@ fn run_attention(
             }
         }
     } else {
-        let feat = |val: f32| if val >= 0.0 { val } else { val.exp() };
+        // `elu(x) + 1 = max(x, 0) + exp(min(x, 0))` (positive for all x).
+        let feat = |val: f32| if val >= 0.0 { val + 1.0 } else { val.exp() };
         for head in 0..nh {
-            let kvh = head / group;
+            let kvh = head % nkv;
             let mut s_mat = vec![0.0f32; hd * hd];
             let mut z_vec = vec![0.0f32; hd];
             for pos in 0..n {
@@ -699,8 +765,8 @@ fn run_attention(
                         out[m] += fq * srow[m];
                     }
                 }
-                for m in 0..hd {
-                    out[m] /= denom;
+                for slot in out.iter_mut().take(hd) {
+                    *slot /= denom;
                 }
             }
         }
@@ -807,6 +873,320 @@ fn run_mosme_expert(
         }
     }
     Ok(out)
+}
+
+fn layer_norm_seq(x: &[f32], n: usize, h: usize, gamma: &[f32], beta: &[f32], eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; n * h];
+    let inv_h = 1.0 / (h as f32);
+    for pos in 0..n {
+        let row = &x[pos * h..(pos + 1) * h];
+        let mean: f32 = row.iter().sum::<f32>() * inv_h;
+        let var: f32 = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() * inv_h;
+        let inv_std = 1.0 / (var + eps).sqrt();
+        for c in 0..h {
+            out[pos * h + c] = (row[c] - mean) * inv_std * gamma[c] + beta[c];
+        }
+    }
+    out
+}
+
+/// Exact port of `GeometricStudent::geometric_pass` evaluated at the final
+/// sequence position `t = n - 1` (identical because every position's slots,
+/// geodesic attention, relaxation, and readout are strictly causal).
+fn run_causal_geom_last(
+    cfg: &NinaModuleConfig,
+    n: usize,
+    h_seq: &[f32],
+    t: &BTreeMap<String, Vec<f32>>,
+) -> Result<Vec<f32>, Error> {
+    let h = cfg.hidden_size;
+    let slots = cfg.geom_slots;
+    let dim = cfg.geom_dim;
+    let steps = cfg.geom_refine_steps;
+    if slots == 0 || dim == 0 || steps == 0 || cfg.geom_cond_hidden == 0 || cfg.geom_frequency == 0 {
+        return Err(Error::Format(
+            "nina_stream: active geometric readout requires positive geom_* config fields".into(),
+        ));
+    }
+
+    // 1. Initial concept slots for final position t = n - 1 (`PrefixChunks`).
+    let slot_w = get_t(t, "slot_init.weight")?;
+    let slot_b = get_t(t, "slot_init.bias")?;
+    let proj = linear_seq(h_seq, n, h, dim, slot_w, slot_b);
+    let mut z0 = vec![0.0f32; slots * dim];
+    for j in 0..slots {
+        let start = j * n / slots;
+        let end = ((j + 1) * n / slots).max(start + 1);
+        let inv_len = 1.0 / ((end - start) as f32);
+        for p in start..end {
+            for d in 0..dim {
+                z0[j * dim + d] += proj[p * dim + d];
+            }
+        }
+        for d in 0..dim {
+            z0[j * dim + d] *= inv_len;
+        }
+    }
+
+    // 2. Residual nearest-code encoding (`nested_concepts`, straight-through forward).
+    let codes = cfg.ncm_concept_codes;
+    let mut z = if codes > 0 {
+        if !slots.is_power_of_two() {
+            return Err(Error::Format(format!(
+                "nina_stream: geom_slots {slots} must be a power of two when ncm_concept_codes > 0"
+            )));
+        }
+        let levels = slots.ilog2() as usize + 1;
+        if levels * codes > h {
+            return Err(Error::Format(format!(
+                "nina_stream: nested concept codebook rows {} exceed hidden_size {h}",
+                levels * codes
+            )));
+        }
+        let scale = (h as f32 / dim as f32).sqrt();
+        let mut decoded = vec![0.0f32; slots * dim];
+        for level in 0..levels {
+            let groups = 1usize << level;
+            let span = slots / groups;
+            let book_start = level * codes;
+            for grp in 0..groups {
+                let mut res = vec![0.0f32; dim];
+                let inv_span = 1.0 / (span as f32);
+                for s in 0..span {
+                    let slot = grp * span + s;
+                    for d in 0..dim {
+                        res[d] += (z0[slot * dim + d] - decoded[slot * dim + d]) * inv_span;
+                    }
+                }
+                let mut best_c = 0usize;
+                let mut best_score = f32::INFINITY;
+                for c in 0..codes {
+                    let row = &slot_w[(book_start + c) * dim..(book_start + c + 1) * dim];
+                    let mut norm2 = 0.0f32;
+                    let mut dot = 0.0f32;
+                    for d in 0..dim {
+                        let e = row[d] * scale;
+                        norm2 += e * e;
+                        dot += res[d] * e;
+                    }
+                    let score = norm2 - 2.0 * dot;
+                    if score < best_score {
+                        best_score = score;
+                        best_c = c;
+                    }
+                }
+                let chosen = &slot_w[(book_start + best_c) * dim..(book_start + best_c + 1) * dim];
+                for s in 0..span {
+                    let slot = grp * span + s;
+                    for d in 0..dim {
+                        decoded[slot * dim + d] += chosen[d] * scale;
+                    }
+                }
+            }
+        }
+        decoded
+    } else {
+        z0
+    };
+
+    // 3. Landscape at sigma = 0.0 (`GeomBlock::landscape`).
+    let cond = compute_conditioning(
+        cfg.geom_frequency,
+        cfg.geom_cond_hidden,
+        get_t(t, "geom.sigma_embedder.linear_1.weight")?,
+        get_t(t, "geom.sigma_embedder.linear_1.bias")?,
+        get_t(t, "geom.sigma_embedder.linear_2.weight")?,
+        get_t(t, "geom.sigma_embedder.linear_2.bias")?,
+    );
+    let gamma_f = linear_row(
+        &cond,
+        cfg.geom_cond_hidden,
+        h,
+        get_t(t, "geom.film_scale.weight")?,
+        get_t(t, "geom.film_scale.bias")?,
+    );
+    let beta_f = linear_row(
+        &cond,
+        cfg.geom_cond_hidden,
+        h,
+        get_t(t, "geom.film_shift.weight")?,
+        get_t(t, "geom.film_shift.bias")?,
+    );
+    let mut stream = vec![0.0f32; n * h];
+    for pos in 0..n {
+        for c in 0..h {
+            stream[pos * h + c] = h_seq[pos * h + c] * (gamma_f[c] + 1.0) + beta_f[c];
+        }
+    }
+    let hn = layer_norm_seq(
+        &stream,
+        n,
+        h,
+        get_t(t, "geom.norm_tokens.gamma")?,
+        get_t(t, "geom.norm_tokens.beta")?,
+        cfg.geom_norm_eps,
+    );
+    let keys = linear_seq(
+        &hn,
+        n,
+        h,
+        dim,
+        get_t(t, "geom.k_proj.weight")?,
+        get_t(t, "geom.k_proj.bias")?,
+    );
+    let values = linear_seq(
+        &hn,
+        n,
+        h,
+        dim,
+        get_t(t, "geom.v_proj.weight")?,
+        get_t(t, "geom.v_proj.bias")?,
+    );
+    let raw_tau = get_t(t, "geom.attn_tau")?[0];
+    let cap = 2.0 * dim.max(1) as f32;
+    let tau = ((1.0 + raw_tau.exp()).ln() + 1e-3).max(1e-3).min(cap);
+    let raw_rep = get_t(t, "geom.repulsion")?[0];
+    let lambda = (1.0 + raw_rep.exp()).ln();
+
+    // 4. Positive-definite metric G = L L^T and Lipschitz step size eta.
+    let lower = get_t(t, "geom.metric.lower")?;
+    let log_diag = get_t(t, "geom.metric.log_diag")?;
+    let mut chol = vec![0.0f32; dim * dim];
+    for r in 0..dim {
+        for c in 0..dim {
+            if r > c {
+                chol[r * dim + c] = lower[r * dim + c];
+            } else if r == c {
+                chol[r * dim + c] = log_diag[r].exp();
+            }
+        }
+    }
+    let mut g = vec![0.0f32; dim * dim];
+    for r in 0..dim {
+        for c in 0..dim {
+            let mut acc = 0.0f32;
+            for k in 0..dim {
+                acc += chol[r * dim + k] * chol[c * dim + k];
+            }
+            g[r * dim + c] = acc;
+        }
+    }
+    let mut v = vec![(dim as f32).sqrt().recip(); dim];
+    for _ in 0..24 {
+        let mut mv = vec![0.0f32; dim];
+        for r in 0..dim {
+            for c in 0..dim {
+                mv[r] += g[r * dim + c] * v[c];
+            }
+        }
+        let norm = mv.iter().map(|a| a * a).sum::<f32>().sqrt().max(1e-8);
+        for c in 0..dim {
+            v[c] = mv[c] / norm;
+        }
+    }
+    let mut mv = vec![0.0f32; dim];
+    for r in 0..dim {
+        for c in 0..dim {
+            mv[r] += g[r * dim + c] * v[c];
+        }
+    }
+    let lam_max = mv.iter().map(|a| a * a).sum::<f32>().sqrt() * 1.1;
+    let bound = 2.0 * (1.0 + 2.0 * lambda * slots as f32) * lam_max * lam_max.max(1.0);
+    let eta = 1.0 / bound.max(1e-8);
+
+    // 5. Geodesic context over all visible keys 0..n (all visible to t = n - 1).
+    let queries = linear_seq(
+        &z,
+        slots,
+        dim,
+        dim,
+        get_t(t, "geom.q_proj.weight")?,
+        get_t(t, "geom.q_proj.bias")?,
+    );
+    let mut key_norms = vec![0.0f32; n];
+    for pos in 0..n {
+        let krow = &keys[pos * dim..(pos + 1) * dim];
+        let mut acc = 0.0f32;
+        for r in 0..dim {
+            let mut kg = 0.0f32;
+            for c in 0..dim {
+                kg += krow[c] * g[c * dim + r];
+            }
+            acc += kg * krow[r];
+        }
+        key_norms[pos] = acc;
+    }
+    let scale = 1.0 / tau;
+    let mut context = vec![0.0f32; slots * dim];
+    for j in 0..slots {
+        let qrow = &queries[j * dim..(j + 1) * dim];
+        let mut qg = vec![0.0f32; dim];
+        for r in 0..dim {
+            let mut acc = 0.0f32;
+            for c in 0..dim {
+                acc += qrow[c] * g[c * dim + r];
+            }
+            qg[r] = acc;
+        }
+        let mut scores = vec![0.0f32; n];
+        for pos in 0..n {
+            let krow = &keys[pos * dim..(pos + 1) * dim];
+            let mut dot = 0.0f32;
+            for d in 0..dim {
+                dot += qg[d] * krow[d];
+            }
+            scores[pos] = (2.0 * dot - key_norms[pos]) * scale;
+        }
+        softmax(&mut scores);
+        for (pos, &w) in scores.iter().enumerate() {
+            let vrow = &values[pos * dim..(pos + 1) * dim];
+            for d in 0..dim {
+                context[j * dim + d] += w * vrow[d];
+            }
+        }
+    }
+
+    // 6. Certified energy descent (`energy_grad_step`).
+    let mut z_next = vec![0.0f32; slots * dim];
+    for _ in 0..steps {
+        let mut sums = vec![0.0f32; dim];
+        for j in 0..slots {
+            for d in 0..dim {
+                sums[d] += z[j * dim + d];
+            }
+        }
+        for j in 0..slots {
+            let mut total = vec![0.0f32; dim];
+            for d in 0..dim {
+                let rep = (z[j * dim + d] * (slots as f32) - sums[d]) * (2.0 * lambda);
+                total[d] = z[j * dim + d] - context[j * dim + d] + rep;
+            }
+            for r in 0..dim {
+                let mut grad_r = 0.0f32;
+                for c in 0..dim {
+                    grad_r += total[c] * g[c * dim + r];
+                }
+                z_next[j * dim + r] = z[j * dim + r] - 2.0 * eta * grad_r;
+            }
+        }
+        z.copy_from_slice(&z_next);
+    }
+
+    // 7. Pool relaxed slots and project back into the residual stream.
+    let mut pooled = vec![0.0f32; dim];
+    let inv_slots = 1.0 / (slots as f32);
+    for j in 0..slots {
+        for d in 0..dim {
+            pooled[d] += z[j * dim + d] * inv_slots;
+        }
+    }
+    Ok(linear_row(
+        &pooled,
+        dim,
+        h,
+        get_t(t, "readout.weight")?,
+        get_t(t, "readout.bias")?,
+    ))
 }
 
 #[cfg(test)]
@@ -1025,11 +1405,31 @@ mod tests {
     fn streams_real_step5_module_store() -> Result<(), Error> {
         let store = Path::new("/run/media/kali/632F-C23C/step5-distill-run/modules/store");
         let streamer = NinaModuleStreamer::open(store, Verify::Full, 4)?;
-        let out = streamer.forward_last_logits(&[256, b'd' as u16, b'e' as u16, b'f' as u16], ("field", "general"))?;
-        assert_eq!(out.stats.layers_streamed, 8);
-        assert!(out.stats.peak_layer_bytes < out.stats.total_bytes_read);
-        assert_eq!(out.last_logits.len(), 259);
-        assert!(out.last_logits.iter().all(|v| v.is_finite()));
+        let mut tokens: Vec<u16> = vec![256, b'd' as u16, b'e' as u16, b'f' as u16, b' ' as u16];
+        let mut decoded = Vec::new();
+        for _ in 0..8 {
+            let out = streamer.forward_last_logits(&tokens, ("field", "general"))?;
+            assert_eq!(out.stats.layers_streamed, 8);
+            assert!(out.stats.peak_layer_bytes < out.stats.total_bytes_read);
+            assert!(out.stats.geom_stream_active);
+            assert!(out.stats.geom_stream_executed);
+            assert_eq!(out.last_logits.len(), 259);
+            assert!(out.last_logits.iter().all(|v| v.is_finite()));
+            let next = out
+                .last_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i as u16)
+                .ok_or_else(|| Error::Format("empty logits".into()))?;
+            tokens.push(next);
+            decoded.push(next as u8);
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&decoded),
+            "(seturn ",
+            "streamed greedy output diverged from dblocks reference"
+        );
         Ok(())
     }
 }
