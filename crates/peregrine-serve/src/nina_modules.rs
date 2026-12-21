@@ -522,8 +522,24 @@ impl NinaModules {
             )
         })?;
         if let (Some(streamer), Some(native_opts)) = (self.native.clone(), self.native_opts) {
+            let ctx_source = if self.subnext.is_some() && !history.is_empty() {
+                "subnext"
+            } else if !history.is_empty() {
+                "session_memory"
+            } else {
+                "none (native stream)"
+            };
+            let ctx_bytes = history.len();
+            drop(permit);
             return self
-                .complete_native(streamer, native_opts, resolved, &full, limit)
+                .complete_native(
+                    streamer,
+                    native_opts,
+                    resolved,
+                    &full,
+                    limit,
+                    (ctx_source, ctx_bytes),
+                )
                 .await;
         }
         let decoder_bin = self.decoder.as_ref().ok_or_else(|| {
@@ -571,6 +587,7 @@ impl NinaModules {
         resolved: &Resolved,
         full: &str,
         limit: usize,
+        (ctx_source, ctx_bytes): (&str, usize),
     ) -> Result<Value, ApiError> {
         const BOS_TOKEN: u16 = 256;
         const EOS_TOKEN: u16 = 257;
@@ -665,7 +682,11 @@ impl NinaModules {
             "answer_tokens": generated.len(),
             "prompt_tokens": prompt_len,
             "finish": finish,
-            "context": {"source": "none (native stream)", "hits": 0},
+            "context": {
+                "source": ctx_source,
+                "hits": usize::from(ctx_bytes > 0),
+                "bytes": ctx_bytes,
+            },
             "served_by": {
                 "manifest_sha256": self.manifest_sha256,
                 "base_digest": self.base_digest,
