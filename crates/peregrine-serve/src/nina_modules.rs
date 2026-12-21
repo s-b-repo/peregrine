@@ -57,6 +57,116 @@ fn default_model() -> String {
     format!("{PREFIX}/auto")
 }
 
+/// Optional Subnext (`dcr`) unlimited persistent memory backend.
+#[derive(Clone)]
+pub(crate) struct SubnextBridge {
+    store: PathBuf,
+    dcr: PathBuf,
+    budget: usize,
+}
+
+impl SubnextBridge {
+    pub(crate) fn new(store: PathBuf, dcr: &Path, budget: usize) -> Result<Self, Error> {
+        let dcr = canonical_path(dcr, "Subnext dcr binary")?;
+        if budget == 0 {
+            return Err(Error::Format(
+                "--nina-subnext-budget must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            store,
+            dcr,
+            budget,
+        })
+    }
+
+    pub(crate) async fn plan(&self, query: &str) -> Result<String, Error> {
+        if !self.store.exists() || query.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let mut cmd = Command::new(&self.dcr);
+        cmd.arg("--store")
+            .arg(&self.store)
+            .arg("--budget")
+            .arg(self.budget.to_string())
+            .arg("--prefix-stable")
+            .arg("--stickiness")
+            .arg("0.15")
+            .arg("plan")
+            .arg(query)
+            .kill_on_drop(true)
+            .env_remove("PEREGRINE_API_KEY");
+        let output = tokio::time::timeout(Duration::from_secs(30), run_worker(&mut cmd, None))
+            .await
+            .map_err(|e| Error::Format(format!("subnext plan timed out: {e}")))?
+            .map_err(|e| Error::Format(format!("running subnext dcr plan: {e}")))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Format(format!(
+                "subnext dcr plan exited {}: {}",
+                output.status,
+                err.trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    pub(crate) async fn ingest_turn(&self, user: &str, assistant: &str) -> Result<(), Error> {
+        if user.trim().is_empty() || assistant.trim().is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = self.store.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    Error::Format(format!(
+                        "creating subnext store parent '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "peregrine-subnext-turn-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| Error::Format(format!("creating temp turn dir: {e}")))?;
+        let turn_path = tmp_dir.join(format!("turn-{nonce}.txt"));
+        // Avoid `user:` / `assistant:` prefixes — Subnext's fact extractor
+        // treats leading `word:` tokens as mutable keys that supersede prior turns.
+        let body = format!("{}\n\n{}\n", user.trim(), assistant.trim());
+        std::fs::write(&turn_path, body)
+            .map_err(|e| Error::Format(format!("writing temp turn file: {e}")))?;
+        let mut cmd = Command::new(&self.dcr);
+        cmd.arg("--store")
+            .arg(&self.store)
+            .arg("ingest")
+            .arg(&turn_path)
+            .kill_on_drop(true)
+            .env_remove("PEREGRINE_API_KEY");
+        let res = tokio::time::timeout(Duration::from_secs(60), run_worker(&mut cmd, None)).await;
+        if let Err(e) = std::fs::remove_dir_all(&tmp_dir) {
+            peregrine_io::note_advisory_err("subnext temp turn cleanup", &e);
+        }
+        let output = res
+            .map_err(|e| Error::Format(format!("subnext ingest timed out: {e}")))?
+            .map_err(|e| Error::Format(format!("running subnext dcr ingest: {e}")))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(Error::Format(format!(
+                "subnext dcr ingest exited {}: {}",
+                output.status,
+                err.trim()
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Optional execution engine configuration passed to [`NinaModules::load`].
 #[derive(Clone, Copy)]
 pub(crate) struct NinaEngineOptions<'a> {
@@ -96,6 +206,9 @@ pub(crate) struct NinaModules {
     /// `None` is single-turn serving: the historical behaviour, and the only
     /// mode a store without a sessions directory runs in.
     sessions: Option<crate::session_memory::SessionMemory>,
+    /// Unlimited relevance-ranked memory via Subnext (`dcr`), when
+    /// `--nina-subnext-store` is configured.
+    subnext: Option<SubnextBridge>,
 }
 
 /// What a request resolved to: the `--domain` the decoder receives.
@@ -221,7 +334,13 @@ impl NinaModules {
             max_tokens,
             permits: Semaphore::new(max_batch),
             sessions,
+            subnext: None,
         })
+    }
+
+    pub(crate) fn with_subnext(mut self, subnext: Option<SubnextBridge>) -> Self {
+        self.subnext = subnext;
+        self
     }
 
     /// `/v1/models` ids: `nina/auto`, then one per stored expert.
@@ -799,10 +918,38 @@ async fn completions(
             bytes: 0,
         },
     };
-    let rendered = history.render();
+    let subnext_ctx = match nina.subnext.as_ref() {
+        Some(bridge) => bridge.plan(&prompt).await.map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("reading subnext memory: {e}"),
+            )
+        })?,
+        None => String::new(),
+    };
+    let mut rendered = history.render();
+    if !subnext_ctx.is_empty() {
+        let block = format!("[subnext memory]\n{subnext_ctx}\n[end of subnext memory]\n");
+        if rendered.is_empty() {
+            rendered = block;
+        } else {
+            rendered = format!("{block}{rendered}");
+        }
+    }
     let report = nina
         .complete(&resolved, &files, &prompt, requested, &rendered)
         .await?;
+    if let Some(bridge) = nina.subnext.as_ref() {
+        let answer = report["answer"].as_str().unwrap_or("");
+        bridge.ingest_turn(&prompt, answer).await.map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("writing subnext memory: {e}"),
+            )
+        })?;
+    }
     // The turn is appended after the answer, so a crash mid-turn never
     // records a question whose answer was lost.
     if let (Some(memory), Some(id)) = (nina.sessions.as_ref(), session.as_deref()) {
@@ -942,6 +1089,24 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
             args.nina_session_bytes.unwrap_or(4096)
         );
     }
+    let subnext = match args.nina_subnext_store.as_ref() {
+        Some(store_path) => {
+            let dcr = args.nina_subnext_dcr.as_deref().ok_or_else(|| {
+                Error::Format("--nina-subnext-store requires --nina-subnext-dcr".into())
+            })?;
+            eprintln!(
+                "peregrine-serve: Nina Subnext unlimited memory {} (budget {} tokens)",
+                store_path.display(),
+                args.nina_subnext_budget
+            );
+            Some(SubnextBridge::new(
+                store_path.clone(),
+                dcr,
+                args.nina_subnext_budget,
+            )?)
+        }
+        None => None,
+    };
     let nina = NinaModules::load(
         store,
         NinaEngineOptions {
@@ -953,7 +1118,8 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
         args.max_tokens,
         args.max_batch,
         sessions,
-    )?;
+    )?
+    .with_subnext(subnext);
     eprintln!(
         "peregrine-serve: Nina module store {} (mode {}, manifest sha256 {}, {} expert(s))",
         nina.store.display(),

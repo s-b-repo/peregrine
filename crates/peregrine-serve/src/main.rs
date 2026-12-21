@@ -108,6 +108,16 @@ struct Args {
     /// Bytes of a session's history injected into one prompt (default 4096).
     #[arg(long, value_name = "N", requires = "nina_modules")]
     nina_session_bytes: Option<usize>,
+    /// Subnext tamper-evident container directory for unlimited persistent
+    /// memory (relevance-ranked retrieval into a bounded attention window).
+    #[arg(long, value_name = "DIR", requires = "nina_modules")]
+    nina_subnext_store: Option<PathBuf>,
+    /// Path to the Subnext `dcr` binary (required with --nina-subnext-store).
+    #[arg(long, value_name = "PATH", requires = "nina_subnext_store")]
+    nina_subnext_dcr: Option<PathBuf>,
+    /// Subnext `B_attention` retrieval token budget per request (default 256).
+    #[arg(long, value_name = "N", requires = "nina_subnext_store", default_value_t = 256)]
+    nina_subnext_budget: usize,
     /// Bind host (default localhost for safety).
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
