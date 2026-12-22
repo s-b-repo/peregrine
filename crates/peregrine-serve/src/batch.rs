@@ -3223,6 +3223,9 @@ fn finish_prefill_chunk(
     if chunk_len == 0 {
         return 0;
     }
+    if logits.len() != vocab && logits.len() != chunk_len.saturating_mul(vocab) {
+        return 0;
+    }
     let Some(last) = logits.len().checked_sub(vocab) else {
         return 0;
     };

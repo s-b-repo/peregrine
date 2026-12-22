@@ -475,7 +475,12 @@ impl SuffixAutomaton {
         }
     }
 
-    /// Append one token incrementally in `O(1)` amortized time.
+    /// Append one token incrementally in `O(1)` worst-case amortized time.
+    ///
+    /// Ancestor recency/occurrence updates walk at most
+    /// `SAM_MAX_ONLINE_LINK_WALK` (64) suffix links so adversarial periodic or
+    /// unary runs stay bounded; call [`Self::extend`] on larger batches for an
+    /// exact linear topological stats pass.
     pub fn push(&mut self, tok: u32) {
         if self.max_states == 0 {
             return;

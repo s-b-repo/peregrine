@@ -1098,8 +1098,8 @@ impl<'a> TensorReader<'a> {
 }
 
 const HDR_CACHE_MAGIC: [u8; 8] = *b"PGHDRSFT";
-const HDR_CACHE_VERSION: u32 = 1;
-const HDR_CACHE_FIXED_BYTES: usize = 8 + 4 + 8 + 8 + 4 + 8 + 4 + 4;
+const HDR_CACHE_VERSION: u32 = 2;
+const HDR_CACHE_FIXED_BYTES: usize = 8 + 4 + 8 + 8 + 4 + 8 + 8 + 8 + 4 + 4;
 const HDR_CACHE_MIN_ENTRY_BYTES: usize = 4 + 1 + 1 + 1 + 1 + 8 + 8 + 8 + 8 + 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1134,6 +1134,8 @@ struct ShardStamp {
     mtime_secs: i64,
     mtime_nanos: u32,
     header_len: u64,
+    dev: u64,
+    ino: u64,
 }
 
 fn shard_stamp(meta: &std::fs::Metadata, header_len: u64) -> Option<ShardStamp> {
@@ -1143,6 +1145,8 @@ fn shard_stamp(meta: &std::fs::Metadata, header_len: u64) -> Option<ShardStamp> 
         mtime_secs: std::os::unix::fs::MetadataExt::mtime(meta),
         mtime_nanos,
         header_len,
+        dev: std::os::unix::fs::MetadataExt::dev(meta),
+        ino: std::os::unix::fs::MetadataExt::ino(meta),
     })
 }
 
@@ -1271,6 +1275,8 @@ fn encode_header_sidecar(stamp: ShardStamp, tensors: &[TensorInfo]) -> Result<Ve
     out.extend_from_slice(&stamp.mtime_secs.to_le_bytes());
     out.extend_from_slice(&stamp.mtime_nanos.to_le_bytes());
     out.extend_from_slice(&stamp.header_len.to_le_bytes());
+    out.extend_from_slice(&stamp.dev.to_le_bytes());
+    out.extend_from_slice(&stamp.ino.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     for t in tensors {
@@ -1377,6 +1383,12 @@ fn decode_header_sidecar(
         return None;
     }
     if cur.read_u64()? != expected.header_len {
+        return None;
+    }
+    if cur.read_u64()? != expected.dev {
+        return None;
+    }
+    if cur.read_u64()? != expected.ino {
         return None;
     }
     let count = cur.read_u32()? as usize;
@@ -2495,6 +2507,26 @@ mod tests {
             &bytes,
             ShardStamp {
                 header_len: stamp.header_len + 1,
+                ..stamp
+            },
+            0
+        )
+        .is_none());
+        // dev mismatch.
+        assert!(decode_header_sidecar(
+            &bytes,
+            ShardStamp {
+                dev: stamp.dev.wrapping_add(1),
+                ..stamp
+            },
+            0
+        )
+        .is_none());
+        // ino mismatch.
+        assert!(decode_header_sidecar(
+            &bytes,
+            ShardStamp {
+                ino: stamp.ino.wrapping_add(1),
                 ..stamp
             },
             0

@@ -1551,4 +1551,15 @@ mod tests {
         std::fs::remove_dir_all(&sdir)?;
         Ok(())
     }
+
+    #[test]
+    fn dtype_tag_round_trips_including_q8() {
+        for dt in [KvDtype::F32, KvDtype::F16, KvDtype::Q8] {
+            let tag = dtype_tag(dt);
+            assert_eq!(dtype_from_tag(tag), Some(dt));
+        }
+        assert_eq!(dtype_tag(KvDtype::Q8), 2);
+        assert_eq!(dtype_from_tag(3), None);
+        assert_eq!(dtype_from_tag(u32::MAX), None);
+    }
 }

@@ -12,6 +12,8 @@ an NVIDIA host to enable the GPU lane (runtime opt-in via `COLI_GPU`).
 peregrine demo
 peregrine build-info                                   (build provenance as JSON)
 peregrine build <dir>
+peregrine build-hdr-cache <model-dir>
+peregrine serve-remote-moe <model-dir> [bind-addr]
 peregrine bench [B ...]                                (model from COLI_MODEL)
 peregrine build-automaton <model-dir> [corpus-len]
 peregrine dump-routes <model-dir> <out.json> [corpus-len] [--text FILE] [--weights]
@@ -43,6 +45,28 @@ Writes a tiny deterministic GLM-5.2-shaped demo model to `<dir>`
 (`config.json` + `model.safetensors`; hidden 16, 3 layers — 1 dense + 2 MoE —
 4 routed experts top-2, vocab 32, fixed seed). Useful as a serve/bench target
 and as the shape reference for a [valid model directory](model-format.md).
+
+### `build-hdr-cache <model-dir>`
+
+Parses every `*.safetensors` shard's JSON header in `<model-dir>` (sorted by
+filename) and atomically writes its `.pghdr` v2 binary sidecar
+(`<shard>.pghdr`, stamped with file size, `mtime`, header length, `dev`, and
+`ino` plus a checksum). Load the sidecars with `COLI_HDR_CACHE=ro` or
+`COLI_HDR_CACHE=write` — see [Model format → `.pghdr` header sidecars](model-format.md#binary-header-sidecars-shardpghdr-v2)
+and [Configuration](configuration.md). Fails if `<model-dir>` has no
+`*.safetensors` files.
+
+### `serve-remote-moe <model-dir> [bind-addr]`
+
+Loads `<model-dir>` and serves whole-layer MoE calls over TCP using the `PRMX`
+v1 binary framing protocol (`peregrine_model::remote::serve_remote_moe`).
+`bind-addr` defaults to `127.0.0.1:8090`. Prints `READY <addr>` on stdout once
+bound and shuts down cleanly when stdin reaches EOF.
+
+> **Status note:** `RemoteMoeEngine` (the client implementation) exists as a
+> library type in `peregrine-model`, and `serve-remote-moe` runs the server
+> side, but **`COLI_REMOTE_ADDR` client wiring is not yet hooked up in the
+> `peregrine` or `peregrine-serve` binaries**.
 
 ### `bench [B ...]`
 

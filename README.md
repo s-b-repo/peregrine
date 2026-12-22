@@ -294,7 +294,7 @@ token stream is unchanged. (Annotated reference with deep-dive links:
 | `COLI_GATE_STATS` | off | Tally negligible-gate-share routed experts (`[gate]` line) |
 | `COLI_PREFIX_CACHE_MB` | 2048 (`0` = off) | Cross-request KV prefix cache budget; caches prompts *and* generated tokens; a hit shares the prefix by refcount, it is not copied |
 | `COLI_KV_BUDGET_MB` | 0 (off) | Resident-KV byte ceiling for admission, alongside the `--max-batch` count |
-| `COLI_KV_DTYPE` | `f32` | KV latent element type; `f16` halves resident KV (**changes token values** — pair with `COLI_MLA_ABSORB`) |
+| `COLI_KV_DTYPE` | `f32` | KV cache element type: `f32`, `f16` (halves resident KV), or `q8` (`q8`/`q8_0`/`i8`/`int8`; per-head scale on GQA, per-row on MLA). **Non-`f32` changes token values** — pair `f16` with `COLI_MLA_ABSORB` |
 | `COLI_GPU_DENSE` | off | Place a **dense** model's MLP weights in VRAM and compute them there (refused on a checkpoint with routed experts). **Changes token values** — the device path is *more* accurate (rms 1.1e-7 vs the CPU path's 3.0e-3), so which layers are resident changes the output. Gated on the value: `=0` means off |
 | `COLI_GPU_DENSE_LAYERS` | fit to VRAM | Pin the resident layer count. **Required for any measurement arm** — fitting to free VRAM makes placement depend on whatever else holds the card, so two boots can differ |
 | `COLI_GPU_DENSE_HEADROOM_MB` | 1024 | VRAM the dense tier leaves for activations and the context |

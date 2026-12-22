@@ -222,8 +222,12 @@ counts reclaimable page cache. `cache_cliff_warning` says so at load.
 ## Topology, sensors, perf (`topo.rs`, `sensors.rs`, `perf.rs`)
 
 - **Topology probe**: logical CPUs, NUMA nodes
-  (`/sys/devices/system/node/nodeN/cpulist`), and PCIe link speed/width per
-  BDF (`/sys/bus/pci/devices/<bdf>/current_link_{speed,width}`); single-node
+  (`/sys/devices/system/node/nodeN/cpulist`), Intel hybrid P/E core sets via
+  `hybrid_cores()` (`/sys/devices/cpu_core/cpus` and
+  `/sys/devices/cpu_atom/cpus` — appended as `, <P>P+<E>E hybrid` in
+  `startup_banner()` when both sets are non-empty; used by `COLI_PIN_P_CORES`
+  and `COLI_PIN_HYBRID`), and PCIe link speed/width per BDF
+  (`/sys/bus/pci/devices/<bdf>/current_link_{speed,width}`); single-node
   fallback keeps every caller safe off-Linux.
 - **Sensors**: `/sys/class/thermal` package temperature and a wrap-aware RAPL
   energy meter (`/sys/class/powercap`) — inputs to the
@@ -253,9 +257,21 @@ smooths that signal by design.
 `peregrine-io/src/latency.rs` is therefore a **histogram, not another EWMA**:
 log-scale, four sub-buckets per octave, 0 µs–16 s, sampled **per completion** in
 `Reactor::read_many` (a wave mean would average away the single slow read being
-hunted), plus a `RUSAGE_THREAD` minor/major fault delta over the same window.
+hunted), plus a `RUSAGE_THREAD` minor/major fault delta over the same window
+(checkpointed via `Reactor::latency_checkpoint()` in `ring.rs::reap_owned` when
+`reaped > 0`).
 Per-ring histograms are merged at shutdown, because a per-ring p99 answers "how
 slow was ring 2" when the question is "how slow was a read".
+
+Related internal runtime accounting and retention bounds:
+
+- `WarmCache::note_prefetch_deduped()` is called from `prefetch_worker` when a
+  queued speculative item is already warm in the cache, tracking deduplicated
+  prefetches separately from stale drops.
+- `peregrine-model/src/weight.rs` caps retained thread-local scratch buffers
+  at `I4G_TLS_MAX_RETAIN_ELEMS` (`1 << 20` `i32`s = 4 MiB) and
+  `PREFILL_TLS_MAX_RETAIN_ELEMS` (`4 << 20` `f32`s = 16 MiB), shrinking back
+  when a subsequent call uses at most one quarter of the cap.
 
 ### Reading it honestly
 

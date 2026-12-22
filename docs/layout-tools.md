@@ -36,6 +36,8 @@ corpus pass — see the [CLI reference](cli-peregrine.md#galactic-model-dir-corp
 | `--method <m>` | `cluster` | ordering method: `cluster`/`greedy`, `louvain`/`community`, `spectral`, `hilbert` |
 | `--optimize` | off | refine each layer's order with 2-opt local search |
 | `--apply` | off | physically rewrite `model.safetensors` in schedule order |
+| `--compress zstd` | off | with `--apply`, re-encode routed-expert payloads with zstd level 3 (non-expert tensors keep their existing scheme) |
+| `--kblock` | off | with `--apply`, re-tile grouped-int4 and int2-g64 routed-expert tensors into `kblock` group-major layout (`[g][o]`) |
 | `--help` / `-h` | | usage |
 
 There are no tier flags on this binary — tier placement (`tiers.json`) is
@@ -94,14 +96,25 @@ disk order — the layout win without needing the schedule hint at runtime.
 
 Caveats worth knowing:
 
-- Peak memory during the rewrite is roughly two copies of the checkpoint (all
-  tensor payloads are staged before the single write), so budget RAM
-  accordingly for large single-shard files.
-- zstd-compressed tensors are **re-encoded** at level 3 — decoded bytes are
-  identical, the compressed file bytes may not be.
-- A `kblock`-tiled checkpoint loses its on-disk tiling tag after `--apply`
-  (semantically safe — the reader had been de-tiling anyway — but the tiling
-  optimization is dropped).
+- **Verbatim streaming, bounded RAM**: unmodified tensors stream directly from
+  the source shard through a bounded 4 MiB copy buffer (`stwrite::COPY_CHUNK`).
+  Only tensors transformed by `--kblock` or `--compress zstd` pass through
+  memory one tensor at a time and land in `.relayout.tmp/transform.spool` so
+  final header sizes are known before the output shard is written.
+- **Metadata preserved; `--kblock` writer wired**: verbatim tensors keep their
+  existing `compression`/`uncompressed_nbytes` and `layout`/`layout_gs_bytes`
+  header tags. Passing `--kblock` (requires `--apply` and `config.json`)
+  re-tiles grouped-int4 and int2-g64 routed-expert tensors into `kblock`
+  layout via `QtInfo::detect`; per-row formats and two-plane `int3-g64` are
+  excluded, and the rewrite refuses to run if no tensor converts or if dims
+  disagree with the payload.
+- **zstd behavior**: `--compress zstd` re-encodes routed-expert tensors at
+  level 3 (non-expert tensors keep their scheme); already-zstd verbatim tensors
+  are copied unchanged. The writer does not currently skip zstd when
+  `payload.len() >= raw.len()`.
+- **Current limits**: rejects multi-shard checkpoints, parses only
+  `model.layers.` (not `model.language_model.layers.`), and passes `align = 0`
+  to `stwrite::write_streaming_aligned` (unaligned back-to-back tensor packing).
 - There is no backup of the original file; the rename is atomic, but keep a
   copy if the checkpoint is precious.
 
@@ -112,7 +125,8 @@ Caveats worth knowing:
 `greedy_nearest_neighbor`, `louvain_communities`, `spectral_order`,
 `hilbert_order`, `two_opt`, `write_schedule`, `assign_tiers` / `write_tiers`
 (whole Louvain communities placed greedily by heat density into
-VRAM → RAM → disk byte budgets), `trace_heat`, and `apply_layout`.
+VRAM → RAM → disk byte budgets), `trace_heat`, `apply_layout`,
+`apply_layout_with`, and `apply_layout_with_opts`.
 
 ---
 

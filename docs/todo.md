@@ -17,7 +17,7 @@ concurrent CPU/GPU/SSD scheduler + `io_uring`.
 
 | Scope | ✅ Done | 🟡 Partial | ⬜ Not started | Total | Completion |
 |---|---:|---:|---:|---:|---:|
-| **Full roadmap** | 153 | 6 | 3 | 162 | **94% strict · 96% weighted** |
+| **Full roadmap** | 153 | 7 | 2 | 162 | **94% strict · 97% weighted** |
 | **Priority shortlist** | 17 | 1 | 2 | 20 | **85% strict · 88% weighted** |
 
 *Strict = Done ÷ Total. Weighted = (Done + ½·Partial) ÷ Total. "Fast matrix multiplication" is excluded.
@@ -65,6 +65,25 @@ sidecar rather than a perfect fit. **The control then caught a false positive in
 the tool hosting it** — against a single shuffled draw the demo container read
 "load-bearing" at 6.87 %, and against the best of four it reads 2.56 % against a
 4.63 % spread, which is a negative. The real-checkpoint sweep is still owed.*
+*2026-12-22 wave — **Wave 2–3B + follow-up hardening landed (`4c83577` + follow-ups).**
+Shipped: opt-in `COLI_KV_DTYPE=q8` (with per-head `Q8` scales on GQA architectures
+vs `group = 0` on MLA; `kvstore.rs` tag `2` mapped, payload still serialized as
+`f32`), `.pghdr` v2 binary header sidecar (`ShardStamp` with Unix `dev`/`ino`,
+`COLI_HDR_CACHE=ro|write`, `peregrine build-hdr-cache`), `COLI_SPEC_SAM=1`
+(`SuffixAutomaton` with `SAM_MAX_ONLINE_LINK_WALK=64` + overflow-guarded
+`DraftCostGuard`), `COLI_PIN_P_CORES=1` / `COLI_PIN_HYBRID=1` + `hybrid_cores()`
+in `startup_banner()`, `--nina-session-retention-bytes <N>`,
+`peregrine serve-remote-moe` (server side; `COLI_REMOTE_ADDR` client wiring NOT
+yet hooked up in the binaries), `peregrine-layout-reorg --apply --kblock` /
+`--compress zstd` streaming rewrite, `Model::checkpoint_fingerprint()` verified
+by `import_prefix_checkpoint`, `Reactor::latency_checkpoint()` in `reap_owned`,
+`WarmCache::note_prefetch_deduped()` in `prefetch_worker`,
+`finish_prefill_chunk` `logits.len()` guard, `weight.rs` TLS shrink caps
+(`I4G_TLS_MAX_RETAIN_ELEMS`, `PREFILL_TLS_MAX_RETAIN_ELEMS`), `remote.rs`
+poisoned-mutex `*s = None` recovery, and `nina_modules.rs` lossy trailing UTF-8
+flush gating + SSE `report_rx` error event. Unshipped §11/multi-host/CUDA ideas
+remain open as listed below.*
+
 *2026-12-05 wave — **Step 5 Preview (StepFun) support landed**, closing the
 "add support for running step 5 previews" ask: `Arch::Step5` + a `Step5Cfg`
 parser (3:1 sliding-window / Sparse-GQA schedule, region-merge indexer
@@ -1079,14 +1098,14 @@ the same three are still deliberately unwired for the reasons above.
 - [x] ✅ Whole-model execution compiler — **pragmatic:** `peregrine compile-plan` bundles every profile-derived artifact into one config-tagged `plan.json` ("compiled execution plan") consumed atomically by `Model::load`; no IR/binary codegen (explicitly out of scope) `engine/main.rs`, `model.rs::try_load_plan`
 - [x] ✅ Profile-guided inference compilation — **pragmatic:** the compiled plan's every input is a recorded profile (routes, heat, timings, learned policy) — profile-guided execution planning rather than compiler PGO `plan.json` pipeline above
 - [x] ✅ Runtime specialization of hot paths — **pragmatic (dispatch-level, not codegen):** per-shape probe-then-memoize serial-vs-parallel dispatch for every matmul shape under `COLI_SHAPE_SPECIALIZE=1`; extends the global SIMD selection to per-shape decisions `weight.rs::shape_dispatch`
-- [x] ✅ Tensor layout auto-conversion — alternate `kblock` (group-major) on-disk layout with header tag + `layout_gs_bytes`; the loader permutes tagged tensors back to the kernels' native layout at read (`from_kblock`), byte-identical round trip `pack.rs`, `safetensors.rs`. *Honest caveat (2026-08-13): the ✅ covers the reader; the writer (`Blob::with_kblock_layout`) still has only test callers — wiring it into a rewrite tool needs per-tensor format detection + group math `apply_layout` doesn't have, so no container has ever actually been produced in kblock layout.*
+- [x] ✅ Tensor layout auto-conversion — alternate `kblock` (group-major) on-disk layout with header tag + `layout_gs_bytes`; the loader permutes tagged tensors back to the kernels' native layout at read (`from_kblock`), byte-identical round trip `pack.rs`, `safetensors.rs`. *Update (2026-12-22): the writer half is now wired into `peregrine-layout-reorg --apply --kblock` (`apply_layout_with_opts`) for grouped-int4 and int2-g64 routed experts (refuses if no tensor converts; preserves verbatim metadata; excludes per-row and two-plane `int3-g64`).*
 - [x] ✅ Mixed-precision execution per expert — `plan_precision_fitted` promotes the hottest `COLI_GPU_F32_FRAC` of residents to f32, rest int4 (pure, unit-tested); wired into `real::GpuTier::reheat` with per-expert format tracking + re-upload-on-change (type-checked under `--features cuda`). *Correction 2026-09-02: an earlier revision named `plan_precision` here — that is the unsized predecessor whose wiring reintroduced the 542→67 residency bug §7 records; the wired function is the fitted one.* `gpu.rs`
 
 ## 10. Learning-Based & Self-Optimizing Runtime — 10/10 ✅
 
 - [x] ✅ Learning-based scheduler — **pragmatic (user-approved):** ε-greedy bandit over knob arms (prefetch distance × workers), reward = EWMA 1/decode-µs, seeded-LCG deterministic, policy persisted in `route_stats.json`; `COLI_LEARN_SCHED=1` `learn.rs::BanditScheduler`
 - [x] ✅ Reinforcement learning scheduler — **pragmatic:** tabular Q-learning over (bias × stability) states and knob-delta actions, reward = latency improvement, Q-table persisted; `COLI_RL_SCHED=1`; converges on synthetic rewards in tests `learn.rs::QScheduler`
-- [x] ✅ Self-reorganizing models — `peregrine-layout-reorg --apply` physically rewrites `model.safetensors` in schedule order (per-tensor streaming copy, temp + rename); teacher-forcing equality gate proves bit-identity `tools/lib.rs::apply_layout`, `tests/apply_layout.rs`
+- [x] ✅ Self-reorganizing models — `peregrine-layout-reorg --apply` physically rewrites `model.safetensors` in schedule order (verbatim streaming copy in 4 MiB chunks; transformed `--kblock`/`--compress zstd` tensors spool one-at-a-time; temp + atomic rename); teacher-forcing equality gate proves bit-identity `tools/lib.rs::apply_layout_with_opts`, `tests/apply_layout.rs`
 - [x] ✅ Self-rewriting runtime — `reheat()` gives dynamic VRAM residency; `enqueue_expert_replicas` adds transient CPU-cache replicas; `Model::save_route_stats_here` persists heat+history at Drop for the next process to start warm `model.rs`, `gpu.rs`
 - [x] ✅ Cross-session routing statistics database — `RouteHistory` + `HeatTable` serialize to `<dir>/route_stats.json` (`Model::save_route_stats`, auto-load on `Model::load_inner`); `COLI_ROUTE_STATS_PERSIST` `model.rs`
 - [x] ✅ Live execution-plan optimization from telemetry — `PlanOptimizer::tick` folds `LaneTimings` + `IoTuner` into a `RuntimeTelemetry` snapshot each forward `telemetry.rs`
@@ -1102,7 +1121,7 @@ the same three are still deliberately unwired for the reasons above.
 - [ ] 🟡 **Multi-GPU expert ownership with work migration** — `COLI_CUDA_DEVICES` count selection (parse/clamp against the probed count) and a balanced ownership planner (`plan_multi_device_ownership`, byte-utilization → heat → PCIe link → index) wired into `build_with` and the re-plan half of `reheat`, single-device behavior identical and pinned by 12 pure tests (2026-12-16); migration is host evict+re-upload _(needs ≥ 2 GPUs to verify execution)_
 - [ ] 🟡 **NVLink-aware multi-GPU expert placement** — link scoring landed (`DeviceLinks` with PCIe GB/s from `topo::gpu_pcie_links` as tie-break; `nvlink_gbs` represented but `None` — no NVLink probe exists and none was invented) _(needs ≥ 2 GPUs + a `cudaDeviceGetP2PAttribute`/NVML probe)_
 - [ ] 🟡 **Runtime expert replication in VRAM** — planner landed (`plan_vram_replicas` + `COLI_VRAM_REPLICATE_K`, hottest-first within per-device budgets, pure-tested); execution not wired — `GpuTier` holds one device-bound `GpuExpert` per key, so replicas need multi-copy residency + copy-choice in compute _(needs ≥ 2 GPUs)_
-- [ ] ⬜ **Distributed inference across multiple hosts with expert sharding** — design only (`RemoteMoeEngine` seam in `docs/scale-out-design.md`); not implemented _(needs a second host + network verification)_
+- [ ] 🟡 **Distributed inference across multiple hosts with expert sharding** — `RemoteMoeEngine` + `serve_remote_moe` (`PRMX` v1, poisoned-mutex `*s = None` stream reset) and `peregrine serve-remote-moe <model-dir> [bind-addr]` exist, but `COLI_REMOTE_ADDR` client wiring is NOT yet hooked up in `peregrine` or `peregrine-serve`, and multi-host partial-expert sharding is unbuilt _(needs client wiring + a second host + network verification)_
 
 ---
 
@@ -1286,7 +1305,7 @@ change, and needs the two shipped measurement items first.*
 | `COLI_REGBUF_SLOTS` | 16 | Registered-buffer count for the `regbuf` engine (pinned pages — see `RLIMIT_MEMLOCK`) |
 | `COLI_KV_BUDGET_MB` | 0 (off) | Resident-KV byte ceiling for admission, alongside the `--max-batch` count. Charges each private tail plus one per distinct shared prefix |
 | `COLI_KV_POOL_MB` | 0 (off) | Cross-sequence recycler for KV latent allocations: a retired sequence's buffers go to the next admission instead of the allocator. **Additive to `COLI_KV_BUDGET_MB`**, not inside it — total KV RSS ≈ budget + pool. Output-neutral (recycled buffers are cleared; readers see `[0, len)`) |
-| `COLI_KV_DTYPE` | `f32` | Element type for stored KV latents (`f32`/`f16`). f16 halves resident KV; **changes token values**. Pair with `COLI_MLA_ABSORB` |
+| `COLI_KV_DTYPE` | `f32` | Element type for stored KV cache (`f32`/`f16`/`q8`). `f16` halves resident KV; `q8` uses per-head scales on GQA and full-row scales on MLA. **Non-`f32` changes token values** — pair `f16` with `COLI_MLA_ABSORB` |
 | `COLI_DSA` | off | Run the DSA lightning indexer where the checkpoint carries one; each query attends only the top `index_topk` cached keys. **Changes token values**. Single-sequence path only |
 | `COLI_DRAFT` | 0 (off) | MTP speculative-decode draft depth (`--draft N`); greedy, so output-identical |
 | `COLI_PREFIX_CACHE_MB` | 0 (off) | Cross-request KV prefix cache budget; seeds a new request from the longest cached prefix of its prompt |

@@ -168,6 +168,31 @@ no mmap) and understands two extensions in each tensor's header entry:
 resident-expert mode — the loader prints
 `[peregrine] compressed checkpoint detected — disabling expert streaming`.
 
+### Binary header sidecars (`<shard>.pghdr` v2)
+
+`peregrine build-hdr-cache <model-dir>` (or `COLI_HDR_CACHE=write` at load)
+writes an atomic binary sidecar `<shard>.pghdr` next to each `*.safetensors`
+file so directory scans skip re-parsing large JSON headers. Keeping the full
+shard filename prevents collisions and keeps `*.safetensors` scans from
+picking up sidecars.
+
+- Format: magic `PGHDRSFT`, `HDR_CACHE_VERSION = 2`, followed by `ShardStamp`
+  (`file_size`, `mtime_secs`, `mtime_nanos`, `header_len`, Unix `dev`, Unix
+  `ino`), tensor count, encoded tensor entries, and a trailing 64-bit checksum.
+- Any version, stamp (`file_size`/`mtime`/`header_len`/`dev`/`ino`), or
+  checksum mismatch falls back cleanly to parsing the shard's JSON header.
+- Runtime gate: `COLI_HDR_CACHE` (default off; `ro`/`read` = read-only,
+  `1`/`true`/`rw`/`write` = read + atomic write).
+
+### Checkpoint fingerprints (`PrefixCheckpoint`)
+
+`Model::checkpoint_fingerprint()` computes an FNV-1a-64 digest (seeded with
+`peregrine-kv-2`) over `config.json` bytes plus each shard's Unix `dev`, `ino`,
+`len`, `mtime`, `mtime_nsec`, `ctime`, `ctime_nsec`, and first 4 KiB header
+bytes. `PrefixCheckpoint` stores that fingerprint, and
+`Model::import_prefix_checkpoint` rejects any mismatch so checkpoints from
+different weights of the same shape cannot be silently reused.
+
 ## config.json fields
 
 Main fields parsed (validated to sane ranges at load):

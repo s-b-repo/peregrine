@@ -11,7 +11,7 @@ engine that drives CPU, GPU, RAM, and SSD concurrently. New here? Start with
 |---|---|
 | [Getting started](getting-started.md) | prerequisites, build & test, first run, serving, troubleshooting |
 | [Portability](portability.md) | what varies from one Linux box to the next — io_uring, page size, SIMD, O_DIRECT — and which fallbacks are tested |
-| [`peregrine` CLI reference](cli-peregrine.md) | every subcommand (`demo`, `build`, `build-info`, `bench`, `build-automaton`, `dump-routes`, `galactic`, `compile-plan`), the stdio serve protocol |
+| [`peregrine` CLI reference](cli-peregrine.md) | every subcommand (`demo`, `build`, `build-info`, `build-hdr-cache`, `serve-remote-moe`, `bench`, `build-automaton`, `dump-routes`, `galactic`, `flip-rate`, `align-cost`, `compile-plan`), the stdio serve protocol |
 | [Serving (`peregrine-serve`)](serving.md) | CLI flags, the OpenAI-compatible HTTP API, SSE streaming, auth, priority header, continuous batching; Omni suite and Nina expert-module store modes; opt-in serving manifest, `/info`, attribution, resource envelope, status file and parity canary |
 | [sPTC — speculative tool calling](sptc.md) | hosted tools executed while the model is still streaming the call: the pure-by-construction decorator, exact-key verification, the shadow executor, the `peregrine_result` wire extension |
 | [Layout tools](layout-tools.md) | `peregrine-layout-reorg` and `peregrine-prune`: routing traces → disk schedules → physical checkpoint rewrite |

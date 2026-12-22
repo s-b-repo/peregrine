@@ -140,14 +140,32 @@ requested tokens gets a `413`.
 | `--nina-threshold <p>` | `0.55` (Unifur's) | auto-routing confidence below which the base serves alone |
 | `--nina-sessions <dir>` | unset | durable conversation memory: one turn file per request `session` id |
 | `--nina-session-bytes <n>` | `4096` | bytes of a session's history injected into one prompt |
+| `--nina-session-retention-bytes <n>` | `max(16 × --nina-session-bytes, 1 MiB)` | maximum bytes retained on disk per session turn file (requires `--nina-sessions`; trims oldest JSONL lines while always keeping the newest turn; clamped `>= 1`) |
 
 With `--nina-sessions`, a request's `session` field selects a conversation:
 `[system]?, (user|assistant)*, user` is accepted (without it, one user message
 only), the session's newest turns are injected as a labelled transcript ahead
 of the current prompt, and the question and answer are appended afterwards.
-The store is unbounded; only the injected window is bounded, and the turns
+Only the injected window is capped by `--nina-session-bytes`, and the turns
 that did not fit are reported (`history.dropped`) rather than silently
-dropped. A first turn, or a server without `--nina-sessions`, injects nothing.
+dropped; on-disk retention is bounded by `--nina-session-retention-bytes`
+(default `max(16 × --nina-session-bytes, 1 MiB)`). A first turn, or a server
+without `--nina-sessions`, injects nothing.
+
+Native streaming safety (`nina_modules.rs`):
+
+- `flush_utf8_prefix` holds incomplete trailing multi-byte UTF-8 sequences for
+  the next byte and emits invalid sequences lossily so valid bytes after them
+  do not stall. Any remaining trailing bytes flush at stream end only when
+  `stream_open && res.is_ok()`.
+- If the background native stream task reports an error or closes `report_rx`
+  before sending a completion report, SSE emits an explicit `{"error": ...}`
+  event and ends the stream instead of hanging or faking completion.
+
+In the continuous-batching engine (`batch.rs`), `finish_prefill_chunk` rejects
+malformed logit buffers where `logits.len()` matches neither `vocab` nor
+`chunk_len * vocab` (returning `0` emitted tokens rather than slicing past or
+silently reading garbage).
 
 Limits in this mode:
 

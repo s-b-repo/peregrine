@@ -26,7 +26,7 @@ unmodified configuration before you rely on it:
 
 | Knob | What moves |
 |---|---|
-| [`COLI_KV_DTYPE=f16`](#coli_kv_dtype) | stored KV latents lose precision |
+| [`COLI_KV_DTYPE=f16|q8`](#coli_kv_dtype) | stored KV cache loses precision |
 | [`COLI_ROUTE_MIN_SHARE`](#coli_route_min_share) | drops low-gate experts from the MoE sum |
 | [`COLI_DSA`](#coli_dsa) | attends only the indexer's top-k cached positions |
 | [`COLI_MLA_ABSORB`](#coli_mla_absorb) | absorb and dense agree algebraically, not numerically |
@@ -50,6 +50,7 @@ unmodified configuration before you rely on it:
 | `COLI_RSS_GUARD_GB` | projected peak | RSS ceiling the runtime guard enforces — [note](#coli_rss_guard_gb) |
 | `COLI_RAM_OVERCOMMIT` | off | skip the pre-load RAM check — [note](#coli_ram_overcommit) |
 | `COLI_DIRECT_LOAD` | off | read the resident trunk through O_DIRECT at load (`peregrine-core/src/safetensors.rs`) |
+| `COLI_HDR_CACHE` | off | `.pghdr` v2 safetensors binary header sidecar: `ro`/`read` reads existing sidecars; `1`/`true`/`rw`/`write` reads and writes atomically — [Model format](model-format.md#binary-header-sidecars-shardpghdr-v2) |
 | `COLI_DEBUG` | off | surface advisory (non-fatal) failures on stderr |
 | `COLI_NO_ARENA_CAP` | off | skip the automatic `M_ARENA_MAX=2` malloc-arena cap (also skipped if `MALLOC_ARENA_MAX` is set) |
 
@@ -340,6 +341,8 @@ the oracle test already compares. `COLI_IO_DEPTH` sets its ring depth.
 | `COLI_LANE_BALANCE` | off | `LaneBalancer` overrides static residency: downgrade cold GPU residents to CPU when GPU is bottlenecked |
 | `COLI_REPLICATE_K` | 0 | top-K hottest GPU-residents also warmed into the CPU warm cache each `reheat` |
 | `COLI_NUMA_PIN` | off | pin workers round-robin across NUMA nodes; hierarchical pool dispatch; NUMA-bind ≥ 2 MB buffers |
+| `COLI_PIN_P_CORES` | off | on Intel hybrid CPUs (`hybrid_cores()`), pin `peregrine-par` workers to the P-core logical CPU set (`1`/`true`/`yes`/`on`); takes precedence over `COLI_PIN_HYBRID` and `COLI_NUMA_PIN` |
+| `COLI_PIN_HYBRID` | off | on Intel hybrid CPUs, pin `peregrine-par` workers round-robin across `ordered_hybrid_cpus()` (`1`/`true`/`yes`/`on`); takes precedence over `COLI_NUMA_PIN` |
 | `COLI_SHAPE_SPECIALIZE` | off | per-shape probe-then-memoize serial-vs-parallel matmul dispatch |
 | `COLI_PREFILL_CHUNK_DIV` | **4** (2026-08-13) | prefill chunk becomes `max(64, pos/d)`; `0` = fixed 64 — [note](#coli_prefill_chunk_div) |
 
@@ -548,6 +551,7 @@ finally the one in force. Only takes effect with `COLI_PREDICT_SOURCE=phase-awar
 | `COLI_SPEC_GDN_MAX_B` | 0 | batch width above which `COLI_SPEC_GDN` stops drafting; `0` = uncapped |
 | `COLI_SPEC_CONF` | 0 | confidence floor for MTP drafting: stop a draft early when the head's top-token probability drops under it — [note](#coli_spec_conf) |
 | `COLI_DRAFT_NGRAM` | 0 | prompt-lookup drafting: match suffixes up to this length — [note](#coli_draft_ngram) |
+| `COLI_SPEC_SAM` | off | opt-in `SuffixAutomaton` drafter in `Model::generate_speculative` (`1`/`true`), depth-gated by `DraftCostGuard` against live warm-cache hit rate — [note](#coli_spec_sam) |
 | `COLI_SPEC_UNION_MAX` | 0 | ceiling on a tick's projected routed-expert union, in expert-read requests — [note](#coli_spec_union_max) |
 | `COLI_DRAFT_TREE` | off | verify both draft sources as a token tree instead of choosing one — [note](#coli_draft_tree) |
 | `COLI_MTP_HEAT` | off | let the MTP head's experts accumulate residency heat — [note](#coli_mtp_heat) |
@@ -816,6 +820,22 @@ decides that (`performance-tuning.md`).
 [cost-side twin](#coli_spec_union_max)): together they say which term of
 `speedup = (1 + accepted) / union_growth` is actually limiting a run.
 
+### `COLI_SPEC_SAM`
+
+Opts `Model::generate_speculative` into `SuffixAutomaton` drafting
+(`generate_speculative_with_sam`; accepts `1`/`true`, default off). Strictly
+greedy-verified, so output stays token-exact with `Model::generate`.
+
+- **Bounded online updates**: `SuffixAutomaton::push` caps suffix-link
+  recency/count walks at `SAM_MAX_ONLINE_LINK_WALK` (`64`) steps so periodic or
+  unary inputs stay bounded; batched `extend` runs a linear topological pass.
+- **Overflow-guarded cost gate**: `DraftCostGuard::evaluate` checks the
+  analytical speedup curve against the live warm-cache hit rate and returns
+  depth `0` (disabling speculation) on non-finite/negative
+  `cold_miss_penalty_ratio`, non-finite `row_compute_ratio`,
+  `expert_union_growth`, or `min_speedup`, non-positive/non-finite `step_cost`,
+  or non-finite `expected_tokens * base_step_cost`.
+
 ### `COLI_SPEC_UNION_MAX`
 
 The **cost-side** twin of [`COLI_SPEC_CONF`](#coli_spec_conf). Default **off**.
@@ -1006,18 +1026,29 @@ to say whether the reservation bought the re-reads it was set to stop.
 
 ### `COLI_KV_DTYPE`
 
-`f32` (historical, output-neutral) or `f16`. f16 halves resident KV exactly —
-175.5 KiB/token becomes 87.8 at GLM-5.2 shapes — which under `COLI_KV_BUDGET_MB`
-converts straight into batch slots. Worth doing before any cleverer scheme: every
-published KV-quantization result is measured against an fp16 baseline, so at f32 the
-engine starts a full 2× behind the number it would be compared to.
+`f32` (historical, output-neutral), `f16` (`f16`/`fp16`/`half`), or `q8`
+(`q8`/`q8_0`/`i8`/`int8`).
 
-**Pair it with `COLI_MLA_ABSORB`.** Absorb dots the stored latent in f32 and its
-error stays at f16's own precision (measured **1.8e-4**), while the dense path pushes
-the latent back through `kv_b.apply_vec`, whose per-row int8 activation scale
-(`amax / 127`) can be moved by the perturbation and rescale the whole grid — measured
-**1.7e-2**, two orders of magnitude worse, and from int8 activations rather than from
-f16. An unrecognised value is reported and treated as `f32` rather than silently
+- **`f16`** halves resident KV exactly — 175.5 KiB/token becomes 87.8 at
+  GLM-5.2 shapes — which under `COLI_KV_BUDGET_MB` converts straight into batch
+  slots. **Pair it with `COLI_MLA_ABSORB`**: absorb dots the stored latent in
+  f32 and its error stays at f16's own precision (measured **1.8e-4**), while
+  the dense path pushes the latent back through `kv_b.apply_vec`, whose per-row
+  int8 activation scale (`amax / 127`) can be moved by the perturbation and
+  rescale the whole grid — measured **1.7e-2**, two orders of magnitude worse.
+- **`q8`** stores symmetric `i8` values plus `f32` scales in `KvBuf::Q8`.
+  `SeqKv::q8_group_for_cfg` picks **per-head scaling** (`group = head_dim`, so
+  `width / head_dim` scales per row) on `DenseGqa`, `HybridGdn`, `Qwen4Exp`,
+  and `Step5` — protecting small-magnitude heads from being crushed by a
+  large-magnitude sibling head — and **one scale per full row** (`group = 0`)
+  on MLA architectures (`GlmMla`, `Glm5Next`). The nominal row-size formula in
+  `KvDtype::bytes_per_row` is `width + 4` (1 scale/row); with per-head GQA
+  scaling a row stores `width + 4 * (width / head_dim)` bytes.
+  In the disk KV store (`kvstore.rs`), `KvDtype::Q8` maps to header tag `2`
+  (`dtype_tag`/`dtype_from_tag`), though `.pgkv` payload serialization
+  currently still writes `f32` chunks via `write_f32_chunked`.
+
+An unrecognised value is reported and treated as `f32` rather than silently
 guessed.
 
 ### `COLI_ROUTE_MIN_SHARE`

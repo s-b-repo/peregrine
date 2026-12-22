@@ -898,3 +898,59 @@ cold cache there is nothing to share and nothing to hit.
 
 This is the number `benchmarks.md` previously credited the batching gain to
 without ever printing it as bytes.
+
+## Microbenchmark & tokenizer pass — 2026-12-22 (Wave 2–3 + follow-ups)
+
+Host: Intel Core i5-1235U (2P+8E, 12T, `x86_64 AVX-VNNI (vpdpbusd)` + AVX2/FMA/F16C,
+no AVX-512), 23 GiB RAM, Iris Xe GT2 UMA (`/dev/dri/renderD128`), no NVIDIA GPU/`nvcc`
+(`peregrine-cuda` unbuilt), `rustc 1.100.0`. Every row below is a **5-rep median** across
+fresh processes (`RUSAGE_CHILDREN` RSS/faults).
+
+Raw JSON artifacts live outside git in
+`bench-tmp/{w3_bench_thin.json,w3_tok_thin_vs_fat.json}` (post-follow-up `*-w4-thin`
+release binaries are built and staged under `bench-tmp/bins/`, not yet re-run because
+unrelated builds kept host load at `7.4–16.6` with full swap and the unsandboxed
+benchmark-runner prompt timed out).
+
+### Microbenchmarks (`lto=thin`, pre-follow-up Wave-3 tree, `load_start=5.97`)
+
+- **Storage (`iobench`, 4×256 MiB, `8 8 4`, 0 % wrap, `/dev/sdb1` ext4 on USB 2.0 `480M`):**
+  `uring_d0` **0.04 GB/s** (255.1 MB RSS), `pread_d0` **0.04 GB/s** (253.9 MB),
+  `uring_d1` **0.04 GB/s** (266.0 MB), `mmap_d0` **0.03 GB/s** (285.6 MB, 4 major faults).
+  *Bus-capped at 480 Mbps USB 2.0 — not representative of NVMe.* The workspace drive
+  later re-enumerated as `/dev/sdc1` on USB 3.0 `5000M` (0 `sdc` errors; earlier
+  `/dev/sdb1` had EXT4 `-EIO` warnings), not yet re-measured.
+- **`idotbench` (`pin0`, ~33.1 MB RSS):**
+  - `M=1 dot_i4i8`: `n=5120` **17.99 GB/s** (142.3 ns), `n=17408` **17.00 GB/s** (511.8 ns),
+    `n=4096` **17.77 GB/s** (115.3 ns).
+  - `i4_g128` / `i8`: `n=4096` **10.15 / 39.40 GB/s**, `n=5120` **10.02 / 36.59 GB/s**.
+  - DRAM-streaming GEMM (`I=4096, O=4096`, GMAC/s) for `M=1 / 4 / 16 / 64`:
+    `i4` **30.66 / 86.27 / 94.01 / 99.47**,
+    `i4g128_sx` **18.14 / 34.25 / 36.14 / 36.93**,
+    `i8` **16.40 / 74.69 / 96.64 / 110.87**.
+  - Wave-3 KV & f32 ops: `dot_f16_f32` (`n=128/512`) **85.47 / 107.78 GB/s**,
+    `axpy_f16_f32` **113.95 / 108.43 GB/s**, `dot_q8_i8_f32` **63.69 / 74.97 GB/s**,
+    `dot_q8_i8_i8` **36.48 / 79.99 GB/s**, `rmsnorm_f32` (`n=5120`) **46.21 GB/s** (1329.5 ns),
+    `silu_mul_f32` **16.03 GB/s** (3831.9 ns), `softmax_f32` **10.45 GB/s** (3919.0 ns, incl. copy).
+- **`dsa_topk_bench quick` (22.5 MB RSS):** **136/136** configs verified identical to the
+  full-sort oracle on every rep; `uniform/65536/k=1` **105.37 µs** (**75.74×**); sweep
+  median-ratio range `0.24×–0.26×` min to `75.02×–89.34×` max.
+- **`nucleusbench` (`vocab=154880, temp=1, top_p=0.95`, median of 120 × 5 fresh procs, 22.5 MB RSS):**
+  `α=3.0 / 2.0 / 1.5 / 1.2 / 1.0 / 0.8 / 0.5` =
+  **1360 / 1403 / 1386 / 2684 / 6028 / 7274 / 7366 µs**
+  (`5.07× / 4.92× / 4.99× / 2.57× / 1.19× / 0.99× / 0.98×` vs full sort).
+
+### Paired tokenizer bench (`lto=thin` pre-follow-up vs `lto=fat` post-follow-up, quiet host)
+
+`load 1.33 → 1.38`, `MemAvailable 13.5 → 13.4 GiB`, 5 rotated reps, `peregrine-serve-fat`
+(`12,273,808 B`, post-dates all `.rs` edits) vs `peregrine-serve-thin` (pre-follow-up Wave-3):
+
+| corpus | metric | `thin` (MB/s) | `fat` (MB/s) | RSS (MB) |
+|---|---|---:|---:|---:|
+| `exact` (4,327 B) | `line` / `whole` / `par12 p1` / `par12 p2` | 654.93 / 876.09 / 735.38 / 883.06 | **684.22 / 919.27 / 776.28 / 916.93** | 46.2 / 46.5 |
+| `4mb` (4,192,863 B) | `line` / `whole` / `par12 p1` / `par12 p2` | **736.84** / 850.58 / **597.65** / 924.20 | 692.13 / **863.34** / 571.22 / **1230.84** | 61.3 / 61.2 |
+| `4mb pin0` (`par1`) | `line` / `whole` / `par1 p1` / `par1 p2` | **718.58** / 789.64 / 705.41 / 737.69 | 710.45 / **842.02 / 756.30 / 765.40** | 51.0 / 50.9 |
+
+*Caveats:* synthetic/microbenchmarks only (no real GLM-5.2 or Qwen3.8 checkpoint on this host);
+`par12 p1` lags `p2` due to cold serial worker-pool initialization; and the `thin` vs `fat`
+tokenizer binaries straddle the follow-up commit (no `.rs` edits occurred in `peregrine-token`).

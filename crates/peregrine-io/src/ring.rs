@@ -2406,6 +2406,9 @@ mod uring {
             }
             // Refill the slots this reap freed and start those reads now.
             self.pump_and_flush()?;
+            if reaped > 0 {
+                self.latency_checkpoint();
+            }
             Ok(reaped)
         }
 

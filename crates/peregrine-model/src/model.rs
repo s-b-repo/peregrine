@@ -757,13 +757,23 @@ impl SeqKv {
         SeqKv::with_dtype(cfg, kv_dtype())
     }
 
+    fn q8_group_for_cfg(cfg: &Cfg) -> usize {
+        match cfg.arch {
+            Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp | Arch::Step5 => {
+                cfg.head_dim.max(0) as usize
+            }
+            Arch::GlmMla | Arch::Glm5Next => 0,
+        }
+    }
+
     /// [`Self::new`] at an explicit element type, so a test can exercise the
     /// narrow path without a process-wide environment variable.
     pub fn with_dtype(cfg: &Cfg, dt: KvDtype) -> SeqKv {
         let (kvl, qkr) = (cfg.kv_row_a() as usize, cfg.kv_row_b() as usize);
+        let q8_group = Self::q8_group_for_cfg(cfg);
         SeqKv {
             layers: (0..cfg.n_layers)
-                .map(|_| LayerKv::with_dtype(kvl, qkr, dt))
+                .map(|_| LayerKv::with_dtype_and_group(kvl, qkr, dt, q8_group))
                 .collect(),
             gdn: (0..cfg.n_layers as usize)
                 .map(|i| layer_is_recurrent(cfg, i).then(|| GdnState::new(cfg)))
@@ -997,6 +1007,7 @@ pub struct KvExport {
 pub struct PrefixCheckpoint {
     pub arch: Arch,
     pub dtype: KvDtype,
+    pub fingerprint: u64,
     pub tokens: Vec<i32>,
     pub kv: KvExport,
     pub gdn: Vec<Option<crate::gdn::GdnSnapshot>>,
@@ -4963,7 +4974,13 @@ impl Model {
                 0
             };
             let q8_scale_bytes = if kv_dtype() == KvDtype::Q8 {
-                let scale_rows = u64::from(cfg.kv_row_a() > 0) + u64::from(cfg.kv_row_b() > 0);
+                let mut scale_rows = u64::from(cfg.kv_row_a() > 0) + u64::from(cfg.kv_row_b() > 0);
+                if matches!(
+                    cfg.arch,
+                    Arch::DenseGqa | Arch::HybridGdn | Arch::Qwen4Exp | Arch::Step5
+                ) {
+                    scale_rows = scale_rows.saturating_mul(cfg.n_kv_heads.max(1) as u64);
+                }
                 n_kv_layers
                     .saturating_mul(crate::ram::DEFAULT_PROJECTED_CTX)
                     .saturating_mul(scale_rows)
@@ -5166,8 +5183,9 @@ impl Model {
             Vec::new()
         };
 
+        let q8_group = SeqKv::q8_group_for_cfg(&cfg);
         let kv = (0..cfg.n_layers)
-            .map(|_| LayerKv::with_dtype(kvl, qkr, kv_dtype()))
+            .map(|_| LayerKv::with_dtype_and_group(kvl, qkr, kv_dtype(), q8_group))
             .collect();
         let gdn: Vec<Option<GdnState>> = (0..cfg.n_layers as usize)
             .map(|i| layer_is_recurrent(&cfg, i).then(|| GdnState::new(&cfg)))
@@ -6042,8 +6060,9 @@ impl Model {
     /// warm cache itself persists (a warm expert is warm regardless of sequence).
     pub fn reset(&mut self) {
         let (kvl, qkr) = (self.cfg.kv_row_a() as usize, self.cfg.kv_row_b() as usize);
+        let q8_group = SeqKv::q8_group_for_cfg(&self.cfg);
         for k in &mut self.kv {
-            *k = LayerKv::with_dtype(kvl, qkr, kv_dtype());
+            *k = LayerKv::with_dtype_and_group(kvl, qkr, kv_dtype(), q8_group);
         }
         for g in self.gdn.iter_mut().flatten() {
             g.reset();
@@ -6461,9 +6480,11 @@ impl Model {
                 gdn.push(None);
             }
         }
+        let fingerprint = self.checkpoint_fingerprint()?;
         Ok(PrefixCheckpoint {
             arch: self.cfg.arch,
             dtype,
+            fingerprint,
             tokens: tokens.to_vec(),
             kv: KvExport {
                 n,
@@ -6474,12 +6495,19 @@ impl Model {
     }
 
     /// Validate and rebuild a [`SeqKv`] from a [`PrefixCheckpoint`] exported by
-    /// this model architecture.
+    /// this exact model checkpoint.
     pub fn import_prefix_checkpoint(&self, ckpt: &PrefixCheckpoint) -> Result<SeqKv, Error> {
         if ckpt.arch != self.cfg.arch {
             return Err(Error::Format(format!(
                 "prefix checkpoint import: arch {:?} does not match model {:?}",
                 ckpt.arch, self.cfg.arch
+            )));
+        }
+        let want_fp = self.checkpoint_fingerprint()?;
+        if ckpt.fingerprint != want_fp {
+            return Err(Error::Format(format!(
+                "prefix checkpoint import: checkpoint fingerprint 0x{:016x} does not match model 0x{:016x}",
+                ckpt.fingerprint, want_fp
             )));
         }
         let n_layers = self.cfg.n_layers.max(0) as usize;
@@ -7099,6 +7127,47 @@ impl Model {
 
     pub fn checkpoint_shards(&self) -> impl Iterator<Item = (&std::path::Path, &std::fs::File)> {
         self.st.shards()
+    }
+
+    /// Fingerprint the loaded config and shard set (identity, timestamps, and
+    /// first 4 KiB header of each shard) so checkpoints reject same-shape
+    /// cross-model reuse.
+    pub fn checkpoint_fingerprint(&self) -> Result<u64, Error> {
+        fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
+            const PRIME: u64 = 0x0000_0100_0000_01b3;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(PRIME);
+            }
+            h
+        }
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        let cfg_path = self.checkpoint_dir().join("config.json");
+        let cfg_bytes =
+            peregrine_io::read_file(&cfg_path).ctx(|| format!("read {}", cfg_path.display()))?;
+        let mut h = fnv1a64(FNV_OFFSET, b"peregrine-kv-2");
+        h = fnv1a64(h, &cfg_bytes);
+        for (path, file) in self.checkpoint_shards() {
+            let meta = file.metadata().ctx(|| format!("stat {}", path.display()))?;
+            for value in [
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime() as u64,
+                meta.mtime_nsec() as u64,
+                meta.ctime() as u64,
+                meta.ctime_nsec() as u64,
+            ] {
+                h = fnv1a64(h, &value.to_le_bytes());
+            }
+            let mut page = [0u8; 4096];
+            let head = &mut page[..meta.len().min(4096) as usize];
+            file.read_exact_at(head, 0)
+                .ctx(|| format!("read header of {}", path.display()))?;
+            h = fnv1a64(h, head);
+        }
+        Ok(h)
     }
 
     /// Install the topic-routing profiles. The explicit seam behind
@@ -9688,7 +9757,12 @@ impl Model {
             expert_index: expert_index.as_ref(),
             fd_devices: None, // drafts keep the blind claim cursor, like the rest of their tuning
         };
-        let mut kv = LayerKv::with_dtype(kvl, qkr, kv_dtype());
+        let mut kv = LayerKv::with_dtype_and_group(
+            kvl,
+            qkr,
+            kv_dtype(),
+            SeqKv::q8_group_for_cfg(&self.cfg),
+        );
         let mut h = hlast.to_vec(); // pre-final-norm hidden
         let mut tok = next_tok;
         let mut draft = Vec::with_capacity(g_draft);
@@ -9870,8 +9944,9 @@ impl Model {
             fd_devices: None,
         };
 
+        let q8_group = SeqKv::q8_group_for_cfg(&self.cfg);
         let mut kvs: Vec<LayerKv> = (0..b)
-            .map(|_| LayerKv::with_dtype(kvl, qkr, kv_dtype()))
+            .map(|_| LayerKv::with_dtype_and_group(kvl, qkr, kv_dtype(), q8_group))
             .collect();
         let mut hs: Vec<Vec<f32>> = hlast.iter().map(|h| h.to_vec()).collect();
         let mut toks: Vec<i32> = next_tok.to_vec();
@@ -15222,6 +15297,10 @@ mod tests {
             let mut bad_arch = ckpt.clone();
             bad_arch.arch = Arch::HybridGdn;
             assert!(kv_model.import_prefix_checkpoint(&bad_arch).is_err());
+
+            let mut bad_fp = ckpt.clone();
+            bad_fp.fingerprint ^= 1;
+            assert!(kv_model.import_prefix_checkpoint(&bad_fp).is_err());
 
             let mut bad_len = ckpt.clone();
             bad_len.tokens.pop();

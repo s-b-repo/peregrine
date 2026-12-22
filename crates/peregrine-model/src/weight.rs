@@ -18,6 +18,8 @@ use peregrine_kernels::{
 use std::cell::RefCell;
 
 const I4G_GSX_STACK: usize = 256;
+const I4G_TLS_MAX_RETAIN_ELEMS: usize = 1 << 20; // 4 MiB of i32
+const PREFILL_TLS_MAX_RETAIN_ELEMS: usize = 4 << 20; // 16 MiB of f32
 
 thread_local! {
     // Reusable per-thread scratch buffers so grouped-int4 GEMMs and multi-tile
@@ -45,6 +47,10 @@ fn with_i4g_gsx(needed: usize, f: impl FnOnce(&mut [i32])) {
                 buf.resize(needed, 0);
             }
             f(&mut buf[..needed]);
+            if buf.capacity() > I4G_TLS_MAX_RETAIN_ELEMS && needed <= I4G_TLS_MAX_RETAIN_ELEMS / 4 {
+                buf.truncate(needed);
+                buf.shrink_to(needed);
+            }
         }
         Err(err) => {
             peregrine_io::note_advisory_err("i4g gsx scratch re-entered", &err);
@@ -68,6 +74,12 @@ fn with_prefill_tiles(needed: usize, f: impl FnOnce(&mut [f32])) {
                 buf.resize(needed, 0.0);
             }
             f(&mut buf[..needed]);
+            if buf.capacity() > PREFILL_TLS_MAX_RETAIN_ELEMS
+                && needed <= PREFILL_TLS_MAX_RETAIN_ELEMS / 4
+            {
+                buf.truncate(needed);
+                buf.shrink_to(needed);
+            }
         }
         Err(err) => {
             peregrine_io::note_advisory_err("prefill tile scratch re-entered", &err);

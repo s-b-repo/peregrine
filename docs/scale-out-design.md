@@ -158,6 +158,15 @@ follows actual dispatch rather than the requested one. A `RemoteMoeEngine`
 implementing that trait is the **entire** model-side integration point.
 Everything else is transport, a shard map, and failure semantics.
 
+> **Current status (post-Wave 3):** `crates/peregrine-model/src/remote.rs`
+> ships both `RemoteMoeEngine` (client trait impl, including poisoned-mutex
+> `*s = None` stream reset so a panic mid-frame cannot leave a partial TCP
+> stream behind) and `serve_remote_moe` (TCP server using `PRMX` v1 frames), and
+> `peregrine serve-remote-moe <model-dir> [bind-addr]` exposes the server side.
+> However, **`COLI_REMOTE_ADDR` client wiring is not yet hooked up in the
+> `peregrine` or `peregrine-serve` binaries**, and multi-host partial-expert
+> sharding remains unbuilt.
+
 **Why it is worth wanting, in this repo's own units.** An expert weighs
 19–151 MB. Even 10 GbE moves ~1.2 GB/s, against this box's 41.7 MB/s USB link
 and ~0.9 GB/s NVMe. **The network is faster than the disk here** — that

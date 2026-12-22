@@ -1661,5 +1661,18 @@ mod tests {
                 eg[i]
             );
         }
+
+        // f16 sNaN quietization and dot_f16_f32 +/-inf/NaN propagation.
+        let snan_bits: u16 = 0x7C01; // positive signaling NaN in IEEE-754 binary16
+        assert!(f16_to_f32_scalar(snan_bits).is_nan());
+        let h_edge = [0x7C00u16, 0xFC00u16, snan_bits, 0x0000u16]; // +inf, -inf, sNaN, +0
+        let x_edge = [1.0f32, 1.0, 1.0, 2.0];
+        assert!(dot_f16_f32(&h_edge[..1], &x_edge[..1]).is_infinite());
+        assert!(dot_f16_f32(&h_edge[..1], &x_edge[..1]).is_sign_positive());
+        assert!(dot_f16_f32(&h_edge[1..2], &x_edge[..1]).is_infinite());
+        assert!(dot_f16_f32(&h_edge[1..2], &x_edge[..1]).is_sign_negative());
+        assert!(dot_f16_f32(&h_edge[..2], &x_edge[..2]).is_nan());
+        assert!(dot_f16_f32(&h_edge[2..3], &x_edge[..1]).is_nan());
+        assert!(dot_f16_f32(&h_edge[..4], &x_edge).is_nan());
     }
 }

@@ -151,7 +151,12 @@ impl KvPool {
                     .saturating_sub(q.capacity() + sc.capacity() * 4);
                 q.clear();
                 sc.clear();
-                Some(KvBuf::Q8 { q, sc, width: 0 })
+                Some(KvBuf::Q8 {
+                    q,
+                    sc,
+                    width: 0,
+                    group: 0,
+                })
             }
         }
     }
@@ -223,7 +228,28 @@ enum KvBuf {
         q: Vec<i8>,
         sc: Vec<f32>,
         width: usize,
+        /// Per-scale element group size (`0` = one scale per full row;
+        /// `head_dim` on GQA gives one scale per KV head).
+        group: usize,
     },
+}
+
+#[inline]
+fn q8_group_size(width: usize, group: usize) -> usize {
+    if group > 0 && width > 0 && width.is_multiple_of(group) {
+        group
+    } else {
+        width
+    }
+}
+
+#[inline]
+fn q8_scales_per_row(width: usize, group: usize) -> usize {
+    if width == 0 {
+        0
+    } else {
+        width / q8_group_size(width, group)
+    }
 }
 
 /// Move rows `keep` (ascending, relative to the buffer's own row 0) down so they
@@ -242,6 +268,10 @@ fn gather_rows<T: Copy>(v: &mut Vec<T>, from: usize, keep: &[usize], width: usiz
 
 impl KvBuf {
     fn new(dt: KvDtype) -> KvBuf {
+        KvBuf::new_with_group(dt, 0)
+    }
+
+    fn new_with_group(dt: KvDtype, group: usize) -> KvBuf {
         match dt {
             KvDtype::F32 => KvBuf::F32(Vec::new()),
             KvDtype::F16 => KvBuf::F16(Vec::new()),
@@ -249,7 +279,15 @@ impl KvBuf {
                 q: Vec::new(),
                 sc: Vec::new(),
                 width: 0,
+                group,
             },
+        }
+    }
+
+    fn q8_group(&self) -> usize {
+        match self {
+            KvBuf::Q8 { group, .. } => *group,
+            _ => 0,
         }
     }
 
@@ -288,9 +326,12 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => gather_rows(v, from, keep, width),
             KvBuf::F16(v) => gather_rows(v, from, keep, width),
-            KvBuf::Q8 { q, sc, .. } => {
+            KvBuf::Q8 { q, sc, group, .. } => {
                 gather_rows(q, from, keep, width);
-                gather_rows(sc, from, keep, 1);
+                let spr = q8_scales_per_row(width, *group);
+                if spr > 0 {
+                    gather_rows(sc, from, keep, spr);
+                }
             }
         }
     }
@@ -303,14 +344,20 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.extend_from_slice(row),
             KvBuf::F16(v) => v.extend(row.iter().map(|&x| f32_to_f16(x))),
-            KvBuf::Q8 { q, sc, width } => {
+            KvBuf::Q8 { q, sc, width, group } => {
                 if *width == 0 {
                     *width = row.len();
                 }
                 let start = q.len();
                 q.resize(start + row.len(), 0);
-                let s = peregrine_kernels::qrow_i8(row, &mut q[start..start + row.len()]);
-                sc.push(s);
+                let g = q8_group_size(row.len(), *group);
+                for (src, dst) in row
+                    .chunks_exact(g)
+                    .zip(q[start..start + row.len()].chunks_exact_mut(g))
+                {
+                    let s = peregrine_kernels::qrow_i8(src, dst);
+                    sc.push(s);
+                }
             }
         }
     }
@@ -329,9 +376,13 @@ impl KvBuf {
             KvBuf::F16(v) => v.capacity() == 0,
             KvBuf::Q8 { q, sc, .. } => q.capacity() == 0 && sc.capacity() == 0,
         };
+        let saved_group = self.q8_group();
         if is_virgin {
             if let Some(pool) = kv_pool() {
-                if let Some(recycled) = pool.lock().take(self.dtype(), add_elems) {
+                if let Some(mut recycled) = pool.lock().take(self.dtype(), add_elems) {
+                    if let KvBuf::Q8 { group, .. } = &mut recycled {
+                        *group = saved_group;
+                    }
                     *self = recycled;
                 }
             }
@@ -339,9 +390,10 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.reserve(add_elems),
             KvBuf::F16(v) => v.reserve(add_elems),
-            KvBuf::Q8 { q, sc, .. } => {
+            KvBuf::Q8 { q, sc, group, .. } => {
                 q.reserve(add_elems);
-                sc.reserve(add_rows);
+                let spr = q8_scales_per_row(width, *group);
+                sc.reserve(add_rows.saturating_mul(spr));
             }
         }
     }
@@ -365,9 +417,10 @@ impl KvBuf {
         let (len, cap) = match self {
             KvBuf::F32(v) => (v.len(), v.capacity()),
             KvBuf::F16(v) => (v.len(), v.capacity()),
-            KvBuf::Q8 { q, sc, .. } => {
+            KvBuf::Q8 { q, sc, group, .. } => {
+                let spr = q8_scales_per_row(width, *group);
                 let q_ok = q.capacity() - q.len() >= width;
-                let s_ok = sc.capacity() > sc.len();
+                let s_ok = sc.capacity() - sc.len() >= spr;
                 if q_ok && s_ok {
                     return;
                 }
@@ -377,18 +430,17 @@ impl KvBuf {
         if !matches!(self, KvBuf::Q8 { .. }) && cap - len >= width {
             return;
         }
-        // A virgin buffer (`cap == 0`) is a fresh admission about to climb the
-        // whole growth ladder. This is the only point where a recycled
-        // allocation replaces that climb rather than merely relocating it: past
-        // this, the buffer holds live rows and adopting a pooled one would mean
-        // copying them, which is what `reserve_exact` already does and
-        // sometimes avoids by extending in place.
+        let saved_group = self.q8_group();
         if cap == 0 {
             if let Some(pool) = kv_pool() {
-                if let Some(recycled) = pool.lock().take(self.dtype(), width) {
+                if let Some(mut recycled) = pool.lock().take(self.dtype(), width) {
+                    if let KvBuf::Q8 { group, .. } = &mut recycled {
+                        *group = saved_group;
+                    }
                     *self = recycled;
-                    if let KvBuf::Q8 { q, sc, .. } = self {
-                        if q.capacity() >= width && sc.capacity() >= 1 {
+                    if let KvBuf::Q8 { q, sc, group, .. } = self {
+                        let spr = q8_scales_per_row(width, *group);
+                        if q.capacity() >= width && sc.capacity() >= spr {
                             return;
                         }
                     } else {
@@ -402,12 +454,14 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.reserve_exact(grow),
             KvBuf::F16(v) => v.reserve_exact(grow),
-            KvBuf::Q8 { q, sc, .. } => {
+            KvBuf::Q8 { q, sc, group, .. } => {
+                let spr = q8_scales_per_row(width, *group);
+                let sc_grow = rows_grow * spr;
                 if q.capacity() - q.len() < width {
                     q.reserve_exact(grow);
                 }
-                if sc.capacity() <= sc.len() {
-                    sc.reserve_exact(rows_grow);
+                if sc.capacity() - sc.len() < spr {
+                    sc.reserve_exact(sc_grow);
                 }
             }
         }
@@ -417,7 +471,7 @@ impl KvBuf {
     /// Used by the `Drop` impls; a no-op when pooling is off.
     fn recycle(&mut self) {
         let Some(pool) = kv_pool() else { return };
-        let empty = KvBuf::new(self.dtype());
+        let empty = KvBuf::new_with_group(self.dtype(), self.q8_group());
         let taken = std::mem::replace(self, empty);
         pool.lock().give(taken);
     }
@@ -435,12 +489,18 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.truncate(elems),
             KvBuf::F16(v) => v.truncate(elems),
-            KvBuf::Q8 { q, sc, width } => {
+            KvBuf::Q8 {
+                q,
+                sc,
+                width,
+                group,
+            } => {
                 q.truncate(elems);
                 if elems == 0 {
                     sc.clear();
                 } else if *width > 0 {
-                    sc.truncate(elems / *width);
+                    let spr = q8_scales_per_row(*width, *group);
+                    sc.truncate((elems / *width) * spr);
                 }
             }
         }
@@ -454,10 +514,16 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => KvRun::F32(v),
             KvBuf::F16(v) => KvRun::F16(v),
-            KvBuf::Q8 { q, sc, width } => KvRun::Q8 {
+            KvBuf::Q8 {
+                q,
+                sc,
+                width,
+                group,
+            } => KvRun::Q8 {
                 q,
                 sc,
                 width: *width,
+                group: *group,
             },
         }
     }
@@ -470,34 +536,59 @@ impl KvBuf {
             (KvBuf::F32(v), KvRun::F32(s)) => v.extend_from_slice(s),
             (KvBuf::F16(v), KvRun::F16(s)) => v.extend_from_slice(s),
             (
-                KvBuf::Q8 { q, sc, width },
+                KvBuf::Q8 {
+                    q,
+                    sc,
+                    width,
+                    group,
+                },
                 KvRun::Q8 {
                     q: sq,
                     sc: ssc,
                     width: sw,
+                    group: sg,
                 },
             ) => {
                 if *width == 0 {
                     *width = if sw > 0 { sw } else { row_width };
+                    *group = sg;
                 }
                 q.extend_from_slice(sq);
                 sc.extend_from_slice(ssc);
             }
             (KvBuf::F32(v), KvRun::F16(s)) => v.extend(s.iter().map(|&x| f16_to_f32(x))),
             (KvBuf::F16(v), KvRun::F32(s)) => v.extend(s.iter().map(|&x| f32_to_f16(x))),
-            (KvBuf::F32(v), KvRun::Q8 { q, sc, width }) => {
+            (
+                KvBuf::F32(v),
+                KvRun::Q8 {
+                    q,
+                    sc,
+                    width,
+                    group,
+                },
+            ) => {
                 let w = if width > 0 { width } else { row_width };
                 if w > 0 {
-                    for (row, &s) in q.chunks_exact(w).zip(sc.iter()) {
-                        v.extend(row.iter().map(|&x| x as f32 * s));
+                    let g = q8_group_size(w, group);
+                    for (chunk, &s) in q.chunks_exact(g).zip(sc.iter()) {
+                        v.extend(chunk.iter().map(|&x| x as f32 * s));
                     }
                 }
             }
-            (KvBuf::F16(v), KvRun::Q8 { q, sc, width }) => {
+            (
+                KvBuf::F16(v),
+                KvRun::Q8 {
+                    q,
+                    sc,
+                    width,
+                    group,
+                },
+            ) => {
                 let w = if width > 0 { width } else { row_width };
                 if w > 0 {
-                    for (row, &s) in q.chunks_exact(w).zip(sc.iter()) {
-                        v.extend(row.iter().map(|&x| f32_to_f16(x as f32 * s)));
+                    let g = q8_group_size(w, group);
+                    for (chunk, &s) in q.chunks_exact(g).zip(sc.iter()) {
+                        v.extend(chunk.iter().map(|&x| f32_to_f16(x as f32 * s)));
                     }
                 }
             }
@@ -532,6 +623,7 @@ enum KvRun<'a> {
         q: &'a [i8],
         sc: &'a [f32],
         width: usize,
+        group: usize,
     },
 }
 
@@ -540,10 +632,11 @@ impl<'a> KvRun<'a> {
         match b {
             KvBuf::F32(_) => KvRun::F32(&[]),
             KvBuf::F16(_) => KvRun::F16(&[]),
-            KvBuf::Q8 { width, .. } => KvRun::Q8 {
+            KvBuf::Q8 { width, group, .. } => KvRun::Q8 {
                 q: &[],
                 sc: &[],
                 width: *width,
+                group: *group,
             },
         }
     }
@@ -568,12 +661,19 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(v) => KvRun::F32(&v[..n]),
             KvRun::F16(v) => KvRun::F16(&v[..n]),
-            KvRun::Q8 { q, sc, width } => {
+            KvRun::Q8 {
+                q,
+                sc,
+                width,
+                group,
+            } => {
                 let rows = if *width > 0 { n / *width } else { 0 };
+                let spr = q8_scales_per_row(*width, *group);
                 KvRun::Q8 {
                     q: &q[..n],
-                    sc: &sc[..rows.min(sc.len())],
+                    sc: &sc[..(rows * spr).min(sc.len())],
                     width: *width,
+                    group: *group,
                 }
             }
         }
@@ -600,14 +700,42 @@ impl<'a> KvRun<'a> {
                 }
                 peregrine_kernels::dot_f16_f32(&s[off..off + width], q)
             }
-            KvRun::Q8 { q: kq, sc, width: rw } => {
+            KvRun::Q8 {
+                q: kq,
+                sc,
+                width: rw,
+                group,
+            } => {
                 if *rw == 0 || off + width > kq.len() {
                     return 0.0;
                 }
-                let Some(&k_scale) = sc.get(off / *rw) else {
-                    return 0.0;
-                };
-                peregrine_kernels::dot_q8_i8_f32(&kq[off..off + width], k_scale, q)
+                let g = q8_group_size(*rw, *group);
+                let spr = q8_scales_per_row(*rw, *group);
+                let row_idx = off / *rw;
+                if spr == 1 {
+                    let Some(&k_scale) = sc.get(row_idx) else {
+                        return 0.0;
+                    };
+                    return peregrine_kernels::dot_q8_i8_f32(&kq[off..off + width], k_scale, q);
+                }
+                let mut acc = 0.0f32;
+                let mut pos = 0usize;
+                while pos < width {
+                    let elem = off + pos;
+                    let col = elem % *rw;
+                    let gi = col / g;
+                    let take = (g - (col % g)).min(width - pos);
+                    let Some(&k_scale) = sc.get(row_idx * spr + gi) else {
+                        break;
+                    };
+                    acc += peregrine_kernels::dot_q8_i8_f32(
+                        &kq[elem..elem + take],
+                        k_scale,
+                        &q[pos..pos + take],
+                    );
+                    pos += take;
+                }
+                acc
             }
         }
     }
@@ -618,14 +746,28 @@ impl<'a> KvRun<'a> {
     #[inline]
     fn dot_i8(&self, off: usize, width: usize, q_q: &[i8], q_scale: f32, q_f32: &[f32]) -> f32 {
         match self {
-            KvRun::Q8 { q: kq, sc, width: rw } => {
+            KvRun::Q8 {
+                q: kq,
+                sc,
+                width: rw,
+                group,
+            } => {
                 if width == 0 || *rw == 0 || q_q.len() < width || off + width > kq.len() {
                     return 0.0;
                 }
-                let Some(&k_scale) = sc.get(off / *rw) else {
-                    return 0.0;
-                };
-                peregrine_kernels::dot_q8_i8_i8(&kq[off..off + width], k_scale, &q_q[..width], q_scale)
+                let spr = q8_scales_per_row(*rw, *group);
+                if spr == 1 {
+                    let Some(&k_scale) = sc.get(off / *rw) else {
+                        return 0.0;
+                    };
+                    return peregrine_kernels::dot_q8_i8_i8(
+                        &kq[off..off + width],
+                        k_scale,
+                        &q_q[..width],
+                        q_scale,
+                    );
+                }
+                self.dot(off, width, q_f32)
             }
             _ => self.dot(off, width, q_f32),
         }
@@ -653,14 +795,41 @@ impl<'a> KvRun<'a> {
                 }
                 peregrine_kernels::dot_f16_f32(&s[off..off + len], v)
             }
-            KvRun::Q8 { q: kq, sc, width: rw } => {
+            KvRun::Q8 {
+                q: kq,
+                sc,
+                width: rw,
+                group,
+            } => {
                 if *rw == 0 || off + len > kq.len() {
                     return 0.0;
                 }
-                let Some(&k_scale) = sc.get(row_off / *rw) else {
-                    return 0.0;
-                };
-                peregrine_kernels::dot_q8_i8_f32(&kq[off..off + len], k_scale, v)
+                let g = q8_group_size(*rw, *group);
+                let spr = q8_scales_per_row(*rw, *group);
+                let row_idx = row_off / *rw;
+                if sub_off % g == 0 && len == g {
+                    let Some(&k_scale) = sc.get(row_idx * spr + sub_off / g) else {
+                        return 0.0;
+                    };
+                    return peregrine_kernels::dot_q8_i8_f32(&kq[off..off + len], k_scale, v);
+                }
+                let mut acc = 0.0f32;
+                let mut pos = 0usize;
+                while pos < len {
+                    let col = sub_off + pos;
+                    let gi = col / g;
+                    let take = (g - (col % g)).min(len - pos);
+                    let Some(&k_scale) = sc.get(row_idx * spr + gi) else {
+                        break;
+                    };
+                    acc += peregrine_kernels::dot_q8_i8_f32(
+                        &kq[row_off + col..row_off + col + take],
+                        k_scale,
+                        &v[pos..pos + take],
+                    );
+                    pos += take;
+                }
+                acc
             }
         }
     }
@@ -685,14 +854,42 @@ impl<'a> KvRun<'a> {
                 }
                 peregrine_kernels::axpy_f16_f32(a, &s[off..off + width], dst);
             }
-            KvRun::Q8 { q: vq, sc, width: rw } => {
+            KvRun::Q8 {
+                q: vq,
+                sc,
+                width: rw,
+                group,
+            } => {
                 if *rw == 0 || off + width > vq.len() {
                     return;
                 }
-                let Some(&v_scale) = sc.get(off / *rw) else {
+                let g = q8_group_size(*rw, *group);
+                let spr = q8_scales_per_row(*rw, *group);
+                let row_idx = off / *rw;
+                if spr == 1 {
+                    let Some(&v_scale) = sc.get(row_idx) else {
+                        return;
+                    };
+                    peregrine_kernels::axpy_q8_i8_f32(a, &vq[off..off + width], v_scale, dst);
                     return;
-                };
-                peregrine_kernels::axpy_q8_i8_f32(a, &vq[off..off + width], v_scale, dst);
+                }
+                let mut pos = 0usize;
+                while pos < width {
+                    let elem = off + pos;
+                    let col = elem % *rw;
+                    let gi = col / g;
+                    let take = (g - (col % g)).min(width - pos);
+                    let Some(&v_scale) = sc.get(row_idx * spr + gi) else {
+                        break;
+                    };
+                    peregrine_kernels::axpy_q8_i8_f32(
+                        a,
+                        &vq[elem..elem + take],
+                        v_scale,
+                        &mut dst[pos..pos + take],
+                    );
+                    pos += take;
+                }
             }
         }
     }
@@ -718,14 +915,41 @@ impl<'a> KvRun<'a> {
                 }
                 peregrine_kernels::axpy_f16_f32(a, &s[off..off + len], acc);
             }
-            KvRun::Q8 { q: vq, sc, width: rw } => {
+            KvRun::Q8 {
+                q: vq,
+                sc,
+                width: rw,
+                group,
+            } => {
                 if *rw == 0 || off + len > vq.len() {
                     return;
                 }
-                let Some(&v_scale) = sc.get(row_off / *rw) else {
+                let g = q8_group_size(*rw, *group);
+                let spr = q8_scales_per_row(*rw, *group);
+                let row_idx = row_off / *rw;
+                if sub_off % g == 0 && len == g {
+                    let Some(&v_scale) = sc.get(row_idx * spr + sub_off / g) else {
+                        return;
+                    };
+                    peregrine_kernels::axpy_q8_i8_f32(a, &vq[off..off + len], v_scale, acc);
                     return;
-                };
-                peregrine_kernels::axpy_q8_i8_f32(a, &vq[off..off + len], v_scale, acc);
+                }
+                let mut pos = 0usize;
+                while pos < len {
+                    let col = sub_off + pos;
+                    let gi = col / g;
+                    let take = (g - (col % g)).min(len - pos);
+                    let Some(&v_scale) = sc.get(row_idx * spr + gi) else {
+                        break;
+                    };
+                    peregrine_kernels::axpy_q8_i8_f32(
+                        a,
+                        &vq[row_off + col..row_off + col + take],
+                        v_scale,
+                        &mut acc[pos..pos + take],
+                    );
+                    pos += take;
+                }
             }
         }
     }
@@ -734,13 +958,19 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(s) => out.extend_from_slice(s),
             KvRun::F16(s) => out.extend(s.iter().map(|&x| f16_to_f32(x))),
-            KvRun::Q8 { q, sc, width } => {
+            KvRun::Q8 {
+                q,
+                sc,
+                width,
+                group,
+            } => {
                 if *width == 0 {
                     return;
                 }
                 out.reserve(q.len());
-                for (row, &s) in q.chunks_exact(*width).zip(sc.iter()) {
-                    out.extend(row.iter().map(|&x| x as f32 * s));
+                let g = q8_group_size(*width, *group);
+                for (chunk, &s) in q.chunks_exact(g).zip(sc.iter()) {
+                    out.extend(chunk.iter().map(|&x| x as f32 * s));
                 }
             }
         }
@@ -833,11 +1063,23 @@ impl LayerKv {
     /// — `iotune.rs` documents why a process-wide `OnceLock` enable flag makes a
     /// feature untestable.
     pub fn with_dtype(kv_lora: usize, qk_rope: usize, dt: KvDtype) -> LayerKv {
+        LayerKv::with_dtype_and_group(kv_lora, qk_rope, dt, 0)
+    }
+
+    /// [`Self::with_dtype`] with per-group `Q8` scales (`0` = one scale per row;
+    /// `head_dim` on GQA gives one scale per KV head so extreme cross-head
+    /// magnitudes never share a row scale).
+    pub fn with_dtype_and_group(
+        kv_lora: usize,
+        qk_rope: usize,
+        dt: KvDtype,
+        q8_group: usize,
+    ) -> LayerKv {
         LayerKv {
             shared: None,
             shared_rows: 0,
-            lc: KvBuf::new(dt),
-            rc: KvBuf::new(dt),
+            lc: KvBuf::new_with_group(dt, q8_group),
+            rc: KvBuf::new_with_group(dt, q8_group),
             ix: KvBuf::new(dt),
             ix_width: 0,
             len: 0,
@@ -1347,11 +1589,17 @@ impl<'a> KvSpan<'a> {
     #[cfg(test)]
     fn contiguous_q8(q: &'a [i8], sc: &'a [f32], width: usize) -> KvSpan<'a> {
         KvSpan {
-            head: KvRun::Q8 { q, sc, width },
+            head: KvRun::Q8 {
+                q,
+                sc,
+                width,
+                group: 0,
+            },
             tail: KvRun::Q8 {
                 q: &[],
                 sc: &[],
                 width,
+                group: 0,
             },
         }
     }
@@ -1370,11 +1618,13 @@ impl<'a> KvSpan<'a> {
                 q: hq,
                 sc: hsc,
                 width,
+                group: 0,
             },
             tail: KvRun::Q8 {
                 q: tq,
                 sc: tsc,
                 width,
+                group: 0,
             },
         }
     }
@@ -1471,14 +1721,31 @@ impl<'a> KvSpan<'a> {
         match run {
             KvRun::F32(s) => out.extend_from_slice(&s[off..end]),
             KvRun::F16(s) => out.extend(s[off..end].iter().map(|&x| f16_to_f32(x))),
-            KvRun::Q8 { q, sc, width: rw } => {
+            KvRun::Q8 {
+                q,
+                sc,
+                width: rw,
+                group,
+            } => {
                 if rw == 0 {
                     return;
                 }
-                let Some(&s) = sc.get(off / rw) else {
-                    return;
-                };
-                out.extend(q[off..end].iter().map(|&x| x as f32 * s));
+                let g = q8_group_size(rw, group);
+                let spr = q8_scales_per_row(rw, group);
+                let row_idx = off / rw;
+                let mut pos = 0usize;
+                let n = end - off;
+                while pos < n {
+                    let elem = off + pos;
+                    let col = elem % rw;
+                    let gi = col / g;
+                    let take = (g - (col % g)).min(n - pos);
+                    let Some(&s) = sc.get(row_idx * spr + gi) else {
+                        break;
+                    };
+                    out.extend(q[elem..elem + take].iter().map(|&x| x as f32 * s));
+                    pos += take;
+                }
             }
         }
     }
@@ -4087,7 +4354,12 @@ mod tests {
         let gw = make_gqa_weights(&gc, 0x9864, true, false);
         let gx: Vec<f32> = (0..5 * 32).map(|_| r.f()).collect();
         let mut g_f32 = LayerKv::with_dtype(gc.kv_row_a() as usize, gc.kv_row_b() as usize, KvDtype::F32);
-        let mut g_q8 = LayerKv::with_dtype(gc.kv_row_a() as usize, gc.kv_row_b() as usize, KvDtype::Q8);
+        let mut g_q8 = LayerKv::with_dtype_and_group(
+            gc.kv_row_a() as usize,
+            gc.kv_row_b() as usize,
+            KvDtype::Q8,
+            gc.head_dim as usize,
+        );
         let g_want = gqa_attention(&gw.view(), &gx, 5, 0, &mut g_f32, &gc)?;
         let g_got = gqa_attention(&gw.view(), &gx, 5, 0, &mut g_q8, &gc)?;
         assert!(
@@ -4109,6 +4381,28 @@ mod tests {
             g_differs |= p.to_bits() != q.to_bits();
         }
         assert!(g_differs, "Q8 GQA must actually quantize");
+
+        // Extreme cross-head magnitude imbalance must preserve the small head
+        // when per-head Q8 scaling (`group = head_dim`) is enabled.
+        let hd = 16usize;
+        let kdim = 2 * hd;
+        let mut grouped = LayerKv::with_dtype_and_group(kdim, kdim, KvDtype::Q8, hd);
+        let mut row_k = vec![0.0f32; kdim];
+        let mut row_v = vec![0.0f32; kdim];
+        for i in 0..hd {
+            row_k[i] = 1000.0;
+            row_k[hd + i] = 0.01 * (i as f32 + 1.0);
+            row_v[i] = 1000.0;
+            row_v[hd + i] = 0.01 * (i as f32 + 1.0);
+        }
+        grouped.append(0, &row_k, &row_v)?;
+        let q_probe = vec![1.0f32; hd];
+        let small_dot = grouped.lc_span(1).dot_subrow(0, kdim, hd, &q_probe);
+        let exact_small: f32 = row_k[hd..].iter().sum();
+        assert!(
+            (small_dot - exact_small).abs() < 0.02 * exact_small,
+            "per-head Q8 lost small head precision: got {small_dot} vs {exact_small}"
+        );
         Ok(())
     }
 
