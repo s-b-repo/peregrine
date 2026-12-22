@@ -1,0 +1,9 @@
+f71f93d Bump parking_lot from 0.12.5 to 0.13.0 (#18)
+uncommitted files: 133
+built 2026-12-14T18:43:12+02:00
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+kernel: Linux 6.12.121+deb13-amd64 x86_64
+governor: schedutil
+memavailable: 3963136 kB
+hostname: ilovegod-satellitel50a0329
+fixture: testkit bench_step5_cfg_json (hidden 512, 8 layers, 16 experts top-4, vocab 4096) — synthetic, no real checkpoint on this box

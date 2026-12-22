@@ -1,5 +1,10 @@
 # peregrine (Rust) vs colibrì (C): a streaming-MoE inference engine comparison
 
+> **Historical snapshot.** Measurements and present-tense tables date from
+> the study session; engines and models have moved since. Treat figures as
+> dated evidence (see [Benchmarks](benchmarks.md) for later runs), not
+> current status — current state is [Roadmap](roadmap.md).
+
 **A same-hardware study of two engines that run a 744-billion-parameter Mixture-of-Experts model
 (GLM‑5.2) on a single consumer machine by streaming experts from an SSD.**
 

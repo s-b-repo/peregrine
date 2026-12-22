@@ -37,8 +37,14 @@ fn self_agreement_reads_zero_and_planted_flips_read_exactly() -> Result<(), pere
     let tokens: Vec<i32> = vec![1, 5, 9, 2, 7, 4, 8, 3];
     let argmax = self_dump(&dir, &tokens)?;
     let dump = dir.join("ref.json");
-    std::fs::write(&dump, serde_json::json!({ "tokens": tokens, "argmax": argmax }).to_string())?;
-    let out = bin().args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"]).arg(&dump).output()?;
+    std::fs::write(
+        &dump,
+        serde_json::json!({ "tokens": tokens, "argmax": argmax }).to_string(),
+    )?;
+    let out = bin()
+        .args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"])
+        .arg(&dump)
+        .output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("flip_rate   0.000000"),
@@ -68,9 +74,15 @@ fn self_agreement_reads_zero_and_planted_flips_read_exactly() -> Result<(), pere
         &dump,
         serde_json::json!({ "tokens": tokens, "argmax": wrong, "topk": topk }).to_string(),
     )?;
-    let out = bin().args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"]).arg(&dump).output()?;
+    let out = bin()
+        .args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"])
+        .arg(&dump)
+        .output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("flips       2"), "exactly the planted flips must be counted; got:\n{stdout}");
+    assert!(
+        stdout.contains("flips       2"),
+        "exactly the planted flips must be counted; got:\n{stdout}"
+    );
     assert!(
         stdout.contains("flips_in_reference_top2   1 of 2 flips"),
         "the near-tie split must read 1 of 2; got:\n{stdout}"
@@ -94,7 +106,10 @@ fn dump_flips_names_exactly_the_disagreeing_positions() -> Result<(), peregrine_
         wrong[i] = (wrong[i] + 1) % 32;
     }
     let dump = dir.join("ref.json");
-    std::fs::write(&dump, serde_json::json!({ "tokens": tokens, "argmax": wrong }).to_string())?;
+    std::fs::write(
+        &dump,
+        serde_json::json!({ "tokens": tokens, "argmax": wrong }).to_string(),
+    )?;
     let flips_path = dir.join("flips.json");
     let out = bin()
         .args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"])
@@ -102,14 +117,26 @@ fn dump_flips_names_exactly_the_disagreeing_positions() -> Result<(), peregrine_
         .arg("--dump-flips")
         .arg(&flips_path)
         .output()?;
-    assert!(out.status.success(), "gate must succeed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "gate must succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&flips_path)?)
         .map_err(|e| peregrine_core::Error::Format(format!("flips json: {e}")))?;
     let got: Vec<usize> = doc["flips"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_u64().map(|n| n as usize))
+                .collect()
+        })
         .unwrap_or_default();
-    assert_eq!(got, planted.to_vec(), "dumped positions must be exactly the planted disagreements");
+    assert_eq!(
+        got,
+        planted.to_vec(),
+        "dumped positions must be exactly the planted disagreements"
+    );
     assert_eq!(doc["positions"].as_u64(), Some(tokens.len() as u64));
     std::fs::remove_dir_all(&dir)?;
     Ok(())
@@ -119,23 +146,43 @@ fn dump_flips_names_exactly_the_disagreeing_positions() -> Result<(), peregrine_
 fn the_mode_refuses_ambiguous_argument_combinations() -> Result<(), peregrine_core::Error> {
     let dir = tiny_hybrid("refuse")?;
     let dump = dir.join("ref.json");
-    std::fs::write(&dump, serde_json::json!({ "tokens": [1, 2], "argmax": [3, 4] }).to_string())?;
+    std::fs::write(
+        &dump,
+        serde_json::json!({ "tokens": [1, 2], "argmax": [3, 4] }).to_string(),
+    )?;
     // A candidate dir AND a reference dump: two different measurements, refuse.
     let out = bin()
-        .args(["flip-rate", dir.to_str().unwrap_or("."), dir.to_str().unwrap_or("."), "--reference-json"])
+        .args([
+            "flip-rate",
+            dir.to_str().unwrap_or("."),
+            dir.to_str().unwrap_or("."),
+            "--reference-json",
+        ])
         .arg(&dump)
         .output()?;
-    assert!(!out.status.success(), "candidate dir + reference json must refuse");
+    assert!(
+        !out.status.success(),
+        "candidate dir + reference json must refuse"
+    );
     // --text alongside the dump: the dump's ids win silently otherwise — refuse.
     let out = bin()
         .args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"])
         .arg(&dump)
         .args(["--text", "/nonexistent"])
         .output()?;
-    assert!(!out.status.success(), "--text alongside --reference-json must refuse");
+    assert!(
+        !out.status.success(),
+        "--text alongside --reference-json must refuse"
+    );
     // Mismatched lengths in the dump itself.
-    std::fs::write(&dump, serde_json::json!({ "tokens": [1, 2, 3], "argmax": [3, 4] }).to_string())?;
-    let out = bin().args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"]).arg(&dump).output()?;
+    std::fs::write(
+        &dump,
+        serde_json::json!({ "tokens": [1, 2, 3], "argmax": [3, 4] }).to_string(),
+    )?;
+    let out = bin()
+        .args(["flip-rate", dir.to_str().unwrap_or("."), "--reference-json"])
+        .arg(&dump)
+        .output()?;
     assert!(!out.status.success(), "length-mismatched dump must refuse");
     std::fs::remove_dir_all(&dir)?;
     Ok(())

@@ -151,7 +151,7 @@ fn frobenius(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<f64, Er
     let mut row = vec![0f32; i];
     let mut acc = 0.0f64;
     for r in 0..o {
-        view.dequant_row_into(r, &mut row);
+        view.try_dequant_row_into(r, &mut row)?;
         acc += row
             .iter()
             .map(|&v| f64::from(v) * f64::from(v))

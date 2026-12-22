@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-engine"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "peregrine engine binary: stdio serve protocol (drop-in for colibrì's c/glm) + demo mode"

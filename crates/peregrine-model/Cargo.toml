@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-model"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "colibrì GLM-5.2 forward pass: MLA attention, sigmoid router, MoE, and (later) the concurrent scheduler"
@@ -18,11 +19,11 @@ peregrine-par = { path = "../peregrine-par" }
 peregrine-cuda = { path = "../peregrine-cuda", optional = true }
 serde_json.workspace = true
 bytemuck = "1"
-parking_lot = "0.13"
-crossbeam-channel = "0.5"
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
 
 [dev-dependencies]
 # Async bridge tests only: the model core stays sync by design (async cannot
 # parallelize CPU-bound math), and async callers (peregrine-serve) drive it
 # via spawn_blocking. Same major version as the serve crate's tokio.
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

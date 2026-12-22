@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-io"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "colibrì expert streaming: io_uring reactor (I/O lane), slab arena, LRU cache + pinned hot-store with LFRU tiering"

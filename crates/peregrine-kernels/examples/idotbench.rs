@@ -13,6 +13,7 @@ use std::time::Instant;
 fn main() {
     println!("kernel tier: {}", peregrine_kernels::cpu_kernel_tier());
     println!("--- M=1 dot_i4i8 (baseline-comparable) ---");
+    // (name, n) — the reduction length, i.e. the input width of the matmul row.
     let shapes = [
         ("qwen mlp gate/up (n=5120)", 5120usize),
         ("qwen mlp down (n=17408)", 17408),

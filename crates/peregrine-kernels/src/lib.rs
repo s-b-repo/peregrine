@@ -67,6 +67,9 @@ mod tests {
     #[test]
     fn aarch64_does_not_silently_fall_back_to_scalar() {
         let b = super::cpu_kernel_tier();
-        assert!(b.starts_with("aarch64"), "expected a NEON backend on aarch64, got {b:?}");
+        assert!(
+            b.starts_with("aarch64"),
+            "expected a NEON backend on aarch64, got {b:?}"
+        );
     }
 }

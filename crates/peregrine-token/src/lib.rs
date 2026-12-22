@@ -20,9 +20,9 @@
 #![allow(clippy::all)]
 #![allow(dead_code, unused_imports, unused_variables, unused_unsafe, unused_mut)]
 
-pub(crate) mod input;
 pub mod bpe;
 pub mod hf;
+pub(crate) mod input;
 pub mod pretokenize;
 #[cfg(test)]
 pub(crate) mod test_hub;
@@ -53,7 +53,10 @@ impl GigaTokenizer {
     /// non-BPE models — the caller falls back to the HF `tokenizers` crate.
     pub fn from_hf_json_bytes(data: &[u8]) -> Result<GigaTokenizer, String> {
         match hf::load_hf_slice(data) {
-            Ok(hf::HfTokenizer::Bpe(t)) => Ok(GigaTokenizer { inner: t, pool: Vec::new() }),
+            Ok(hf::HfTokenizer::Bpe(t)) => Ok(GigaTokenizer {
+                inner: t,
+                pool: Vec::new(),
+            }),
             Err(e) => Err(format!("{e:#}")),
         }
     }
@@ -73,7 +76,8 @@ impl GigaTokenizer {
     /// set up once per call, so short inputs are dominated by that fixed
     /// cost (ids are identical either way).
     pub fn encode_into(&mut self, text: &str, out: &mut Vec<u32>) {
-        self.inner.encode_with_added_tokens_flat(text.as_bytes(), out);
+        self.inner
+            .encode_with_added_tokens_flat(text.as_bytes(), out);
     }
 
     /// Encode many texts in parallel with `workers` forked engines
@@ -129,7 +133,11 @@ impl GigaTokenizer {
         let mut acc = 0usize;
         let mut consumed = 0usize;
         for (i, t) in texts.iter().enumerate() {
-            let target = if consumed < fine_after { coarse } else { (coarse / 4).max(floor) };
+            let target = if consumed < fine_after {
+                coarse
+            } else {
+                (coarse / 4).max(floor)
+            };
             if acc >= target {
                 bounds.push(i);
                 acc = 0;
@@ -138,8 +146,11 @@ impl GigaTokenizer {
             consumed += t.len();
         }
         bounds.push(texts.len());
-        let chunks: Vec<std::ops::Range<usize>> =
-            bounds.windows(2).map(|w| w[0]..w[1]).filter(|r| !r.is_empty()).collect();
+        let chunks: Vec<std::ops::Range<usize>> = bounds
+            .windows(2)
+            .map(|w| w[0]..w[1])
+            .filter(|r| !r.is_empty())
+            .collect();
 
         // Grow the persistent pool (a capacity hint — tables still grow past
         // it). Construction happens once; later calls reuse the warm workers.
@@ -228,14 +239,21 @@ impl GigaTokenizer {
     /// a stream — under `panic = "abort"` it would kill the whole server).
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
         let vocab = self.inner.vocab_size() as u32;
-        let toks: Vec<TokenId> = ids.iter().filter(|&&i| i < vocab).map(|&i| TokenId(i)).collect();
+        let toks: Vec<TokenId> = ids
+            .iter()
+            .filter(|&&i| i < vocab)
+            .map(|&i| TokenId(i))
+            .collect();
         self.inner.decode(&toks).collect()
     }
 
     /// A new tokenizer sharing the immutable model data with a fresh memo
     /// cache — for per-worker encoding without cache contention.
     pub fn fork(&self) -> GigaTokenizer {
-        GigaTokenizer { inner: self.inner.fork(), pool: Vec::new() }
+        GigaTokenizer {
+            inner: self.inner.fork(),
+            pool: Vec::new(),
+        }
     }
 
     /// A shared, immutable view of the vocabulary for decoding without this
@@ -245,7 +263,9 @@ impl GigaTokenizer {
     /// index an immutable table. The handle is one `Arc` clone; take it once
     /// per stream and decode at token rate with no shared state.
     pub fn decode_handle(&self) -> DecodeHandle {
-        DecodeHandle { vocab: std::sync::Arc::clone(&self.inner.vocab) }
+        DecodeHandle {
+            vocab: std::sync::Arc::clone(&self.inner.vocab),
+        }
     }
 
     /// Vocabulary size (including added tokens).
@@ -295,7 +315,85 @@ mod facade_tests {
             let ids = t.encode(text);
             assert!(!ids.is_empty());
             let bytes = t.decode(&ids);
-            assert_eq!(String::from_utf8_lossy(&bytes), text, "round trip for {text:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&bytes),
+                text,
+                "round trip for {text:?}"
+            );
+        }
+    }
+
+    /// The vendored engine runs on untrusted prompt text in a
+    /// `panic = "abort"`-less (unwind) server on a thread whose panic would
+    /// be a potential process kill in the old release profile — so `encode`
+    /// must be total. Deterministic pseudo-fuzz (fixed-seed LCG, no extra
+    /// dev-dependencies): random bytes through lossy UTF-8, structured
+    /// adversarial shapes (long runs, control bytes, ZWJ/emoji sequences),
+    /// decode of whatever came out, re-encode of that, and the parallel
+    /// batch path. Any panic here is a production bug by construction.
+    #[test]
+    fn encode_never_panics_on_adversarial_input() {
+        let mut t = gpt2();
+        let mut s: u64 = 0x853c_49e6_748f_ea9b;
+        let mut next = move || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        for _ in 0..200 {
+            let len = (next() % 4096) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() % 256) as u8).collect();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let ids = t.encode(&text);
+            let decoded = t.decode(&ids);
+            let again = String::from_utf8_lossy(&decoded).into_owned();
+            let _ = t.encode(&again);
+        }
+        let cases: Vec<String> = vec![
+            "x".repeat(100_000),
+            " ".repeat(50_000),
+            "9".repeat(50_000),
+            "\u{0}\u{1}\u{2}\u{7f}".repeat(1_000),
+            "👩‍👩‍👧‍👦".repeat(2_000),
+            "e\u{301}".repeat(5_000),
+            "\u{a0}\u{2003}\u{202f}".repeat(1_000),
+            "q".repeat(1) + &"ab".repeat(60_000),
+            // >4 MiB total so encode_batch actually engages its parallel
+            // chunking (1 MiB/worker grain) against the serial oracle below.
+            "abcd ".repeat(900_000),
+        ];
+        for text in &cases {
+            let ids = t.encode(text);
+            let decoded = t.decode(&ids);
+            let _ = t.encode(&String::from_utf8_lossy(&decoded));
+        }
+        // Parallel batch path over the same adversarial shapes.
+        let refs: Vec<&str> = cases.iter().map(|s| s.as_str()).collect();
+        let batched = t.encode_batch(&refs, 4);
+        for (text, ids) in refs.iter().zip(&batched) {
+            assert_eq!(&t.encode(text), ids, "batch and serial encode must agree");
+        }
+    }
+
+    /// Load-time robustness: malformed tokenizer files are errors, never
+    /// panics — a corrupt container must fail boot cleanly, not abort the
+    /// process (the loader runs on untrusted checkpoint bytes).
+    #[test]
+    fn malformed_tokenizer_json_is_an_error_not_a_panic() {
+        for bad in [
+            &b"not json at all"[..],
+            &b"{}"[..],
+            &b"{\"model\": {}}"[..],
+            &b"{\"model\": {\"type\": \"BPE\", \"vocab\": {\"a\": 0}}}"[..],
+            &b"{\"model\": {\"type\": \"Unigram\", \"vocab\": []}}"[..],
+            &b"\xff\xfe\xfd"[..],
+        ] {
+            assert!(
+                GigaTokenizer::from_hf_json_bytes(bad).is_err(),
+                "accepted malformed tokenizer: {:?}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 
@@ -310,7 +408,11 @@ mod facade_tests {
         let mut padded = ids.clone();
         padded.push(vocab);
         padded.push(u32::MAX);
-        assert_eq!(t.decode(&padded), t.decode(&ids), "out-of-range ids are skipped, not fatal");
+        assert_eq!(
+            t.decode(&padded),
+            t.decode(&ids),
+            "out-of-range ids are skipped, not fatal"
+        );
     }
 
     #[test]
@@ -368,13 +470,19 @@ mod facade_tests {
         assert_eq!(parallel, serial, "parallel batch must be id-for-id serial");
         // Second call reuses the now-warm persistent pool — still identical.
         let parallel_warm = t.encode_batch_with(&refs, 4, 0);
-        assert_eq!(parallel_warm, serial, "warm-pool batch must be id-for-id serial");
+        assert_eq!(
+            parallel_warm, serial,
+            "warm-pool batch must be id-for-id serial"
+        );
         // The public gate keeps tiny inputs serial — ids identical either way.
         let gated = t.encode_batch(&refs, 4);
         assert_eq!(gated, serial);
         // Degenerate shapes.
         assert!(t.encode_batch(&[], 4).is_empty());
-        assert_eq!(t.encode_batch_with(&["", "a"], 8, 0), vec![t.encode(""), t.encode("a")]);
+        assert_eq!(
+            t.encode_batch_with(&["", "a"], 8, 0),
+            vec![t.encode(""), t.encode("a")]
+        );
     }
 
     #[test]
@@ -382,10 +490,21 @@ mod facade_tests {
         let mut t = gpt2();
         let ids = t.encode("Hello world <|endoftext|> ünïcode ✓ tails");
         let h = t.decode_handle();
-        let via_handle: Vec<u8> =
-            ids.iter().filter_map(|&i| h.token_bytes(i)).flatten().copied().collect();
-        assert_eq!(via_handle, t.decode(&ids), "handle bytes must equal decode bytes");
-        assert!(h.token_bytes(t.vocab_size() as u32).is_none(), "out-of-vocab is None");
+        let via_handle: Vec<u8> = ids
+            .iter()
+            .filter_map(|&i| h.token_bytes(i))
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(
+            via_handle,
+            t.decode(&ids),
+            "handle bytes must equal decode bytes"
+        );
+        assert!(
+            h.token_bytes(t.vocab_size() as u32).is_none(),
+            "out-of-vocab is None"
+        );
         assert!(h.token_bytes(u32::MAX).is_none());
     }
 

@@ -1,0 +1,18 @@
+BENCH build_ms=0.556 scale=tiny
+peregrine: [ram] avail 8.0 GB | resident 0.0 + KV 0.0 + stream 0.0 + slack 0.1 + cache 0.0 -> peak 0.1 GB
+BENCH load_resident_ms=6.455
+BENCH teacher_forcing_512 median_ms=18.696
+BENCH generate_512x1_prefill median_ms=17.130
+BENCH generate_512x32 median_ms=24.534
+BENCH forward_hidden_chunked_256 median_ms=7.513
+BENCH forward_hidden_stepwise_256 median_ms=38.780
+BENCH generate_ctx64x16 median_ms=4.068
+BENCH generate_ctx256x16 median_ms=10.229
+BENCH generate_ctx1024x16 median_ms=50.382
+BENCH batched_attempt refused: step5: batched / concurrent serving (per-sequence indexer key caches have no multi-sequence counterpart yet) is not supported on this architecture
+peregrine: [ram] avail 8.1 GB | resident 0.0 + KV 0.0 + stream 0.0 + slack 0.1 + cache 0.8 -> peak 0.9 GB
+peregrine: [io] rings=4 sqpoll=off fixed_files=registered
+peregrine: [workingset] one token routes 0.00 GB of experts against a 0.75 GB cache (88284654% of a pass) — recency alone can hold a pass; prefetch-protect off
+BENCH load_streamed_ms=5.131
+BENCH streamed_generate_256x16 median_ms=15.833
+BENCH resident_eq_streamed=true

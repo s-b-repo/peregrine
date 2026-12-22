@@ -172,7 +172,14 @@ perf counter is opened on the decode thread in `peregrine-engine`'s `serve` and
 read at shutdown). Note the counter's row overstates what was fixed: the opener
 now has a caller, but the **documented consumer** — miss deltas steering the
 prefetch tuner — is a separate piece of work, and a row can be half-resolved
-without the list saying so.*
+without the list saying so.* **Update 2026-12-14:** the remaining triage rows
+below have since resolved the same way — DSA sparse attention is wired on the
+single-sequence *and* batched paths (`batched_dsa_rows_get_what_each_sequence_would_get_alone`),
+MTP speculative decode is wired behind `--draft N`/`COLI_DRAFT` with a
+production caller (`generate_speculative` from `peregrine-engine`), `COLI_REGBUF`
+is read in the concurrent MoE lane, and `pick_lfru`/`pick_swap` are reachable
+from the GPU tier's `reheat`. The rows keep their discovery-time "Reality"
+text as evidence; read them through this note and `todo.md`.
 
 **The audit could not see its own headline example, until 2026-08-02.** It
 recorded one definition site per name (`defs.setdefault`) and excluded exactly
@@ -364,10 +371,12 @@ swallows; the ignored-closure form `…or_else(|_e|` *is* gated).
 
 ## Current status
 
-`--strict` is green: **P=0, B=0, U=0, C=0, Q=0, L=0** (informational:
-I=1 `unsafe` outside io/cuda/kernels/par — `posix_fadvise` in
-`peregrine-tools/src/stwrite.rs:76` — and R=84 unreferenced `pub fn`s;
-109 files; `peregrine-token` excluded as vendored).
+`--strict` is green: **P=0, B=0, U=0, C=0, Q=0, L=0** (`T=193/195` vendored
+tokenizer ratchet; informational: I=1 `unsafe` outside io/cuda/kernels/par —
+`posix_fadvise` in `peregrine-tools/src/stwrite.rs:76` — and R=94 unreferenced
+`pub fn`s, ratchet baseline updated from `54` after merging Wave 2–3B, Nina
+streaming, and `origin/main` `db7bf93`; 115 files; `peregrine-token` excluded
+from P/B/U/C/I/L/R).
 
 *These counts had drifted — this block read `L=16, R=50, 55 files` while the gate
 reported `L=23, R=21, 62 files`, which is the same failure the gate exists to

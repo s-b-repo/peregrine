@@ -116,10 +116,14 @@ fn build_cuda(out: &str) -> &'static str {
     archive(out, &obj);
     // cudart lives in `lib64` on standard installs and `targets/<triple>/lib`
     // on Arch (`lib64` is a symlink there, but emit both so a missing symlink
-    // still links). Only existing dirs are emitted to avoid linker noise.
+    // still links). Distro packages (Ubuntu's `nvidia-cuda-toolkit`, the CI
+    // cuda-check job) put it in the multiarch dir instead, with CUDA_HOME=/usr.
+    // Only existing dirs are emitted to avoid linker noise.
     for cand in [
         format!("{cuda_home}/lib64"),
         format!("{cuda_home}/targets/x86_64-linux/lib"),
+        format!("{cuda_home}/lib/x86_64-linux-gnu"),
+        format!("{cuda_home}/lib/aarch64-linux-gnu"),
     ] {
         if Path::new(&cand).exists() {
             println!("cargo:rustc-link-search=native={cand}");
@@ -187,7 +191,9 @@ fn build_hip(out: &str) -> &'static str {
     // 1. Mechanical CUDA→HIP translation of the kernel source into OUT_DIR —
     //    the vendored file stays untouched.
     let hip_src = format!("{out}/backend_hip.cpp");
-    let translated = Command::new(&hipify).args(["../../cuda/backend_cuda.cu", "-o", &hip_src]).status();
+    let translated = Command::new(&hipify)
+        .args(["../../cuda/backend_cuda.cu", "-o", &hip_src])
+        .status();
     match translated {
         Ok(s) if s.success() => {}
         Ok(s) => panic!("{hipify} failed on ../../cuda/backend_cuda.cu ({s})"),
@@ -202,8 +208,11 @@ fn build_hip(out: &str) -> &'static str {
     //    outright when there is no device to inspect.
     let obj = format!("{out}/backend_hip.o");
     let arch = std::env::var("HIPC_ARCH").unwrap_or_else(|_| detect_hip_archs(&rocm));
-    let offload: Vec<String> =
-        arch.split(';').filter(|a| !a.is_empty()).map(|a| format!("--offload-arch={a}")).collect();
+    let offload: Vec<String> = arch
+        .split(';')
+        .filter(|a| !a.is_empty())
+        .map(|a| format!("--offload-arch={a}"))
+        .collect();
     let mut args: Vec<&str> = vec!["-O3", "-std=c++17", "-fPIC"];
     args.extend(offload.iter().map(String::as_str));
     args.extend(["-c", hip_src.as_str(), "-o", obj.as_str()]);

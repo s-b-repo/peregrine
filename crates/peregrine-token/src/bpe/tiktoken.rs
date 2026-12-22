@@ -1,17 +1,17 @@
+#[cfg(target_arch = "aarch64")]
+use crate::bpe::bpe_merge_symbols_short_neon;
 use crate::bpe::pretoken_cache::ShortPretokenCache;
 use crate::bpe::{
     ByteRemapping, MergeScratch, PairRankTable, SHORT_MERGE_MAX, bpe_merge_symbols_by_rank,
     bpe_merge_symbols_ranked, bpe_merge_symbols_ranked_slice, bpe_merge_symbols_short_scalar,
     bpe_merge_symbols_with_scratch, simple_bpe_merge,
 };
-#[cfg(target_arch = "aarch64")]
-use crate::bpe::bpe_merge_symbols_short_neon;
 #[cfg(target_arch = "x86_64")]
 use crate::bpe::{bpe_merge_symbols_short_avx2, bpe_merge_symbols_short_avx512};
 use crate::pretokenize::{
     FastCl100kPretokenizer, FastDeepSeekV3Pretokenizer, FastOlmo3Pretokenizer,
-    FastQwen2Pretokenizer, FastQwen35Pretokenizer, FastR50kPretokenizer, PRETOKEN_CHUNK,
-    Pretoken, PretokenSpans, PretokenizerType, SpanBatch, pack_pretoken_key, pretoken_key_hash,
+    FastQwen2Pretokenizer, FastQwen35Pretokenizer, FastR50kPretokenizer, PRETOKEN_CHUNK, Pretoken,
+    PretokenSpans, PretokenizerType, SpanBatch, pack_pretoken_key, pretoken_key_hash,
 };
 use crate::token::TokenId;
 use eyre::Result;
@@ -39,7 +39,10 @@ enum X86MergeTier {
 fn x86_merge_tier() -> X86MergeTier {
     static TIER: std::sync::OnceLock<X86MergeTier> = std::sync::OnceLock::new();
     *TIER.get_or_init(|| {
-        match std::env::var("COLI_TOK_MERGE_SIMD").as_deref().map(str::trim) {
+        match std::env::var("COLI_TOK_MERGE_SIMD")
+            .as_deref()
+            .map(str::trim)
+        {
             Ok("avx512") if std::arch::is_x86_feature_detected!("avx512f") => X86MergeTier::Avx512,
             Ok("avx2") if std::arch::is_x86_feature_detected!("avx2") => X86MergeTier::Avx2,
             _ => X86MergeTier::Scalar,
@@ -204,13 +207,10 @@ const VAL_SPILL: u64 = 0x80;
 fn pack_val_inline(symbols: &[TokenId]) -> Option<(u64, u64)> {
     match *symbols {
         [a] if a.0 < (1 << 24) => Some((1 | ((a.0 as u64) << 8), 0)),
-        [a, b] if a.0 < (1 << 24) => {
-            Some((2 | ((a.0 as u64) << 8) | ((b.0 as u64) << 32), 0))
+        [a, b] if a.0 < (1 << 24) => Some((2 | ((a.0 as u64) << 8) | ((b.0 as u64) << 32), 0)),
+        [a, b, c] if a.0 < (1 << 24) => {
+            Some((3 | ((a.0 as u64) << 8) | ((b.0 as u64) << 32), c.0 as u64))
         }
-        [a, b, c] if a.0 < (1 << 24) => Some((
-            3 | ((a.0 as u64) << 8) | ((b.0 as u64) << 32),
-            c.0 as u64,
-        )),
         [a, b, c, d] if a.0 < (1 << 24) => Some((
             4 | ((a.0 as u64) << 8) | ((b.0 as u64) << 32),
             c.0 as u64 | ((d.0 as u64) << 32),
@@ -361,7 +361,12 @@ impl Tokenizer {
         byte_remapping: Option<ByteRemapping>,
     ) -> Self {
         let vocab = vocab.into_iter().map(Into::into).collect();
-        Self::from_tables(HashMap::default(), Some(ranked_merges), vocab, byte_remapping)
+        Self::from_tables(
+            HashMap::default(),
+            Some(ranked_merges),
+            vocab,
+            byte_remapping,
+        )
     }
 
     /// Shared construction tail ([`Self::new`], [`Self::new_ranked`] and
@@ -465,7 +470,9 @@ impl Tokenizer {
             let Some(&id) = vocab_inv.get(&tok.content) else {
                 continue;
             };
-            let key = pack_pretoken_key(&tok.content).expect("length checked <= 15");
+            let Some(key) = pack_pretoken_key(&tok.content) else {
+                continue;
+            };
             let val_ext = Self::pack_val(&[id], &mut token_arena);
             added_overwrites.insert(key, val_ext);
         }
@@ -480,7 +487,9 @@ impl Tokenizer {
             if !(1..=15).contains(&bytes.len()) {
                 continue;
             }
-            let key = pack_pretoken_key(bytes).expect("length checked <= 15");
+            let Some(key) = pack_pretoken_key(bytes) else {
+                continue;
+            };
             let h = pretoken_key_hash(key);
             if let Err(slot) = pretoken_cache.get_or_slot(key, h) {
                 let (val, ext) = match added_overwrites.get(&key) {
@@ -583,7 +592,9 @@ impl Tokenizer {
             if !(1..=15).contains(&bytes.len()) {
                 continue;
             }
-            let key = pack_pretoken_key(bytes).expect("length checked <= 15");
+            let Some(key) = pack_pretoken_key(bytes) else {
+                continue;
+            };
             let h = pretoken_key_hash(key);
             // Duplicate byte strings seed the same value (see the doc
             // above), so insertion order is irrelevant and the
@@ -650,14 +661,9 @@ impl Tokenizer {
         buf: &mut [TokenId; SHORT_MERGE_MAX],
     ) -> usize {
         match ranked_merges {
-            Some(rm) => Self::seed_symbols_ranked(
-                byte_remapping,
-                rm,
-                ignore_merges,
-                vocab_inv,
-                bytes,
-                buf,
-            ),
+            Some(rm) => {
+                Self::seed_symbols_ranked(byte_remapping, rm, ignore_merges, vocab_inv, bytes, buf)
+            }
             None => Self::seed_symbols(
                 byte_remapping,
                 pair_ranks,
@@ -816,12 +822,27 @@ impl Tokenizer {
             if token_bytes.len() < 2 {
                 continue;
             }
+            // A malformed ranks file can omit a byte from the vocab; that is a
+            // load error to report, not a panic (vendoring fix: was `unwrap`).
             let byte_symbols: Vec<u8> = token_bytes
                 .iter()
-                .map(|b| vocab_inv.get(std::slice::from_ref(b)).unwrap().0 as u8)
-                .collect();
+                .map(|b| {
+                    vocab_inv
+                        .get(std::slice::from_ref(b))
+                        .map(|id| id.0 as u8)
+                        .ok_or_else(|| {
+                            eyre::eyre!("byte {b} missing from vocab at token {token_idx}")
+                        })
+                })
+                .collect::<Result<Vec<u8>>>()?;
             let tokenized = simple_bpe_merge(&merges, &byte_symbols);
-            assert_eq!(tokenized.len(), 2);
+            if tokenized.len() != 2 {
+                return Err(eyre::eyre!(
+                    "token {token_idx}: rank-ordered merges reduced {} symbols to {}, expected 2",
+                    byte_symbols.len(),
+                    tokenized.len()
+                ));
+            }
             merges.insert((tokenized[0], tokenized[1]), TokenId::from(token_idx));
         }
 
@@ -980,7 +1001,9 @@ impl Tokenizer {
             if !(1..=15).contains(&bytes.len()) {
                 continue;
             }
-            let key = pack_pretoken_key(bytes).expect("length checked <= 15");
+            let Some(key) = pack_pretoken_key(bytes) else {
+                continue;
+            };
             let h = pretoken_key_hash(key);
             let n = Self::seed_symbols_any(
                 self.byte_remapping.as_ref(),
@@ -1130,7 +1153,11 @@ impl Tokenizer {
                 .iter()
                 .map(|(&key, &(_, rank))| ((key >> 32) as u32, key as u32, rank))
                 .collect(),
-            None => self.merges.iter().map(|(&(a, b), &m)| (a.0, b.0, m.0)).collect(),
+            None => self
+                .merges
+                .iter()
+                .map(|(&(a, b), &m)| (a.0, b.0, m.0))
+                .collect(),
         };
         ranked.sort_unstable_by_key(|&(.., priority)| priority);
         ranked
@@ -1204,7 +1231,11 @@ impl Tokenizer {
                 Some((end, id, _, rstrip)) => {
                     f(self, Piece::Added(id));
                     // An rstrip added token absorbs the whitespace after it.
-                    pos = if rstrip { end + trim_ws_start(&bytes[end..]) } else { end };
+                    pos = if rstrip {
+                        end + trim_ws_start(&bytes[end..])
+                    } else {
+                        end
+                    };
                 }
                 None => break,
             }
@@ -1326,7 +1357,9 @@ impl Tokenizer {
     /// Callers reborrow it at the input lifetime via [`Self::scratch_view`]
     /// and return it to `self.span_scratch` when done.
     fn take_span_scratch(&mut self) -> SpanScratch {
-        self.span_scratch.take().unwrap_or_else(|| SpanScratch(Box::new(SpanBatch::new())))
+        self.span_scratch
+            .take()
+            .unwrap_or_else(|| SpanScratch(Box::new(SpanBatch::new())))
     }
 
     /// Local modification (vendoring): reborrow the storage-lifetime scratch
@@ -1481,8 +1514,7 @@ impl Tokenizer {
                         let start = (val >> 32) as usize;
                         // SAFETY: recorded right after appending `len`
                         // tokens at `start`; the arena never shrinks.
-                        let toks =
-                            unsafe { self.token_arena.get_unchecked(start..start + len) };
+                        let toks = unsafe { self.token_arena.get_unchecked(start..start + len) };
                         out.extend_from_slice(token_ids_as_u32s(toks));
                     }
                 }
@@ -1496,9 +1528,8 @@ impl Tokenizer {
                 Some(&(offset, len)) => {
                     let start = offset as usize;
                     // SAFETY: as above.
-                    let toks = unsafe {
-                        self.token_arena.get_unchecked(start..start + len as usize)
-                    };
+                    let toks =
+                        unsafe { self.token_arena.get_unchecked(start..start + len as usize) };
                     out.extend_from_slice(token_ids_as_u32s(toks));
                 }
                 None => self.encode_pretoken_miss(bytes, 0, 0, 0, out),
@@ -1521,7 +1552,10 @@ impl Tokenizer {
         slot: usize,
         out: &mut Vec<u32>,
     ) {
-        let rm = self.ranked_merges.clone().expect("caller checked ranked_merges");
+        let rm = self
+            .ranked_merges
+            .clone()
+            .expect("caller checked ranked_merges");
         if key != 0 {
             let mut buf = [TokenId(0); SHORT_MERGE_MAX];
             let n = Self::seed_symbols_ranked(
@@ -1823,7 +1857,11 @@ mod tests {
                     .merges
                     .get(&(TokenId(a), TokenId(b)))
                     .map_or(u32::MAX, |m| m.0);
-                assert_eq!(table.rank(TokenId(a), TokenId(b)), expected, "pair ({a}, {b})");
+                assert_eq!(
+                    table.rank(TokenId(a), TokenId(b)),
+                    expected,
+                    "pair ({a}, {b})"
+                );
             }
         }
 
@@ -1952,7 +1990,7 @@ mod tests {
                 let (base64_token, id_str) = line.split_once(' ').unwrap();
                 let id = id_str.trim().parse::<u32>().unwrap();
                 assert!(id == i as u32);
-                
+
                 BASE64_STANDARD.decode(base64_token).unwrap()
             })
             .collect();
@@ -2114,7 +2152,8 @@ mod verify_heavy {
     /// built WITHOUT `find_added_token`, so the Aho-Corasick split itself
     /// is under test, not just mirrored.
     fn join_differential(tok: &mut Tokenizer, corpus: &[u8], label: &str) {
-        let Some((sep, sep_id)) = tok.added_tokens.first().map(|t| (t.content.to_vec(), t.id)) else {
+        let Some((sep, sep_id)) = tok.added_tokens.first().map(|t| (t.content.to_vec(), t.id))
+        else {
             eprintln!("{label}: no added tokens registered; skipping join differential");
             return;
         };
@@ -2182,7 +2221,10 @@ mod verify_heavy {
                 &cached[i..(i + 8).min(cached.len())],
             );
         }
-        assert!(pieces > 0, "{label}: join differential ran on zero pieces (vacuous)");
+        assert!(
+            pieces > 0,
+            "{label}: join differential ran on zero pieces (vacuous)"
+        );
         eprintln!(
             "{label}: join differential ok — {pieces} pieces, {} tokens, sep {:?} id {}",
             cached.len(),
@@ -2205,10 +2247,9 @@ mod verify_heavy {
         let input = &all[..];
 
         let mut cached: Vec<TokenId> = Vec::new();
-        tokenizer
-            .memoized_encode(crate::pretokenize::pretokenize_as_iter(input), |tokens| {
-                cached.extend_from_slice(tokens)
-            });
+        tokenizer.memoized_encode(crate::pretokenize::pretokenize_as_iter(input), |tokens| {
+            cached.extend_from_slice(tokens)
+        });
 
         // Uncached reference: remap bytes and run the plain merge loop.
         let encode_reference = |pretoken: Pretoken| -> Vec<TokenId> {
@@ -2245,10 +2286,18 @@ mod verify_heavy {
     fn verify_gpt2_public_encode_matches_reference_owt_1g() {
         let mut tok = load_hf_bpe(gpt2_path()).expect("load GPT-2 tokenizer");
         let input = load_owt(1_000_000_000);
-        assert!(input.len() > 900_000_000, "corpus too small: {}", input.len());
+        assert!(
+            input.len() > 900_000_000,
+            "corpus too small: {}",
+            input.len()
+        );
         compare_cached_vs_reference(&mut tok, &input, "gpt2-raw-1g", true);
         let mut tok2 = load_hf_bpe(gpt2_path()).unwrap();
-        join_differential(&mut tok2, cut_at_newline(&input, 100_000_000), "gpt2-join-100m");
+        join_differential(
+            &mut tok2,
+            cut_at_newline(&input, 100_000_000),
+            "gpt2-join-100m",
+        );
     }
 
     /// ~200 MB of OWT through the public encode path of every non-GPT2
@@ -2260,7 +2309,11 @@ mod verify_heavy {
     #[ignore = "reads 200 MB of OWT per tokenizer; run explicitly in release mode"]
     fn verify_multi_public_encode_matches_reference_owt_200m() {
         let input = load_owt(200_000_000);
-        assert!(input.len() > 190_000_000, "corpus too small: {}", input.len());
+        assert!(
+            input.len() > 190_000_000,
+            "corpus too small: {}",
+            input.len()
+        );
         let mut ran = 0usize;
         // qwen3_5 is the load-bearing tokenizer here: its vocab has ~200
         // merge-unreachable entries (CJK phrases, " Jap\u{f3}n", …) that
@@ -2297,7 +2350,10 @@ mod verify_heavy {
             join_differential(&mut tok2, cut_at_newline(&input, 25_000_000), name);
             ran += 1;
         }
-        assert!(ran >= 3, "only {ran} tokenizers loaded — expected at least olmo3/qwen2/deepseek_v3");
+        assert!(
+            ran >= 3,
+            "only {ran} tokenizers loaded — expected at least olmo3/qwen2/deepseek_v3"
+        );
     }
 
     /// Regression test for the vocab-seeded cache (commit d39bca2 originally
@@ -2406,7 +2462,15 @@ mod verify_alignment {
         // straddling batch edges, contractions, digit groups.
         let mut inputs: Vec<Vec<u8>> = Vec::new();
         for n in [63usize, 64, 65, 127, 128, 129, 255, 256, 300, 4096] {
-            for fill in [&b"a"[..], b"5", b" ", b"!", b"\n", "\u{e9}".as_bytes(), "\u{597d}".as_bytes()] {
+            for fill in [
+                &b"a"[..],
+                b"5",
+                b" ",
+                b"!",
+                b"\n",
+                "\u{e9}".as_bytes(),
+                "\u{597d}".as_bytes(),
+            ] {
                 let mut v = Vec::new();
                 while v.len() < n {
                     v.extend_from_slice(fill);
@@ -2416,8 +2480,24 @@ mod verify_alignment {
         }
         let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
         const PIECES: &[&str] = &[
-            " the", " a", "word", "05", "  ", "\n", "'s", "n't", ",", " \u{e9}t\u{e9}",
-            "\u{597d}\u{597d}", " 123", "...", "\t", " I'm", "\u{2014}", "e", " ",
+            " the",
+            " a",
+            "word",
+            "05",
+            "  ",
+            "\n",
+            "'s",
+            "n't",
+            ",",
+            " \u{e9}t\u{e9}",
+            "\u{597d}\u{597d}",
+            " 123",
+            "...",
+            "\t",
+            " I'm",
+            "\u{2014}",
+            "e",
+            " ",
         ];
         for _ in 0..200 {
             let target = 80 + (rng.next_u64() % 400) as usize;
@@ -2463,7 +2543,10 @@ mod verify_alignment {
                 }
             }
         }
-        eprintln!("alignment invariance: {} inputs x 64 offsets ok", inputs.len());
+        eprintln!(
+            "alignment invariance: {} inputs x 64 offsets ok",
+            inputs.len()
+        );
     }
 }
 
@@ -2486,11 +2569,7 @@ mod walker_edge {
     /// Assert a scheme's pretokens are a contiguous, non-empty, in-bounds
     /// partition of `span` (required for encode correctness; also catches
     /// walkers running past the buffer on truncated UTF-8).
-    fn check_partition<'a>(
-        span: &'a [u8],
-        it: impl Iterator<Item = Pretoken<'a>>,
-        scheme: &str,
-    ) {
+    fn check_partition<'a>(span: &'a [u8], it: impl Iterator<Item = Pretoken<'a>>, scheme: &str) {
         let mut off = 0usize;
         for p in it {
             assert!(
@@ -2640,7 +2719,11 @@ mod walker_edge {
         let mut tok = load_hf_bpe(gpt2_path()).expect("load GPT-2 tokenizer");
         let mut rng = XorShift64(0x243F_6A88_85A3_08D3);
         const CHARS: &[&str] = &["é", "ü", "好", "日", "🙂", "ß", "—", "\u{0301}", "٣", "क"];
-        let iters = if cfg!(debug_assertions) { 2_000 } else { 12_000 };
+        let iters = if cfg!(debug_assertions) {
+            2_000
+        } else {
+            12_000
+        };
         for iter in 0..iters {
             let len = (rng.next_u64() % 65) as usize;
             let pad = (rng.next_u64() % 17) as usize;
@@ -2723,8 +2806,8 @@ mod walker_edge {
     fn walker_edge_length_pretokens() {
         let mut tok = load_hf_bpe(gpt2_path()).expect("load GPT-2 tokenizer");
         let lens: &[usize] = &[
-            1, 2, 7, 8, 14, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 255, 256, 4095, 4096,
-            4097, 65_535, 65_536, 65_537, 70_003,
+            1, 2, 7, 8, 14, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 255, 256, 4095, 4096, 4097,
+            65_535, 65_536, 65_537, 70_003,
         ];
         let fills: &[&[u8]] = &[
             b"a",
@@ -2744,7 +2827,11 @@ mod walker_edge {
                 if reps == 0 {
                     continue;
                 }
-                let exact = if fill.len() == 1 { n } else { reps * fill.len() };
+                let exact = if fill.len() == 1 {
+                    n
+                } else {
+                    reps * fill.len()
+                };
                 let mut buf: Vec<u8> = Vec::with_capacity(exact);
                 while buf.len() < exact {
                     buf.extend_from_slice(fill);
@@ -2834,8 +2921,7 @@ mod walker_edge {
             match &reference {
                 None => reference = Some(got),
                 Some(r) => assert_eq!(
-                    r,
-                    &got,
+                    r, &got,
                     "round {round}: partition changed between rounds (nondeterminism)"
                 ),
             }

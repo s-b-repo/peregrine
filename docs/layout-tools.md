@@ -142,6 +142,11 @@ peregrine-prune "$COLI_MODEL" --trace routes.json --dry-run
 peregrine-prune "$COLI_MODEL" /path/glm52_pruned25 --trace routes.json
 ```
 
+Flags: `--frac <f>` fraction of each layer's experts to drop (default 0.25),
+`--keep-min <n>` floor on surviving experts per layer (default: top-k),
+`--shard-gb <f>` output shard size in GiB (default 4), `--force` to proceed
+past the safety warning above 25% dropped.
+
 ### What it buys, and what it does not
 
 **Pruning does not reduce bytes per token.** Top-k is unchanged, so the same

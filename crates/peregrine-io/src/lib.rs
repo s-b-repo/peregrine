@@ -22,9 +22,18 @@
 /// they must never abort inference — but they should not vanish either:
 /// set `COLI_DEBUG=1` to surface them on stderr.
 pub fn note_advisory_err(op: &str, err: &dyn std::fmt::Display) {
-    if std::env::var_os("COLI_DEBUG").is_some() {
+    if debug_enabled() {
         eprintln!("[peregrine advisory] {op}: {err}");
     }
+}
+
+/// `COLI_DEBUG`, resolved once: advisory reporting sits on failure paths
+/// across the whole engine, and re-checking the environment per failure was
+/// a syscall-shaped cost for a process-lifetime constant. Startup knob —
+/// set it before launch (the usual way it is set).
+fn debug_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("COLI_DEBUG").is_some())
 }
 
 /// Whether `/proc` and `/sys` reads go through the ring (`COLI_IO_PROCFS`,

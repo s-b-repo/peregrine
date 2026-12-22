@@ -1774,6 +1774,23 @@ extern "C" int coli_cuda_pipe_download(int device,const void *src,void *dst,size
     return cuda_ok(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToHost,ctx->stream),"pipe download")
         && cuda_ok(cudaStreamSynchronize(ctx->stream),"pipe download sync");
 }
+/* Async twins of the two staging primitives above: queued on ctx->stream with
+ * NO drain, so a chain of pipe ops (and the uploads feeding it) overlaps
+ * instead of serializing on a sync between every op — and, unlike the
+ * syncing forms, they are legal inside a graph capture. The caller owns
+ * ordering: host code must not read a download's dst (or overwrite an
+ * upload's src) until the stream is drained (coli_cuda_pipe_sync /
+ * stream_sync), exactly the obligation upload_int4_async documents. This is
+ * the staging half of wiring a device-resident decode chain; the syncing
+ * forms above stay for one-shot callers. */
+extern "C" int coli_cuda_pipe_upload_async(int device,void *dst,const void *src,size_t bytes){
+    DeviceContext *ctx=find_ctx(device); if(!dst||!src||!select_ctx(ctx)) return 0;
+    return cuda_ok(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyHostToDevice,ctx->stream),"pipe upload async");
+}
+extern "C" int coli_cuda_pipe_download_async(int device,const void *src,void *dst,size_t bytes){
+    DeviceContext *ctx=find_ctx(device); if(!dst||!src||!select_ctx(ctx)) return 0;
+    return cuda_ok(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToHost,ctx->stream),"pipe download async");
+}
 /* Every `pipe_*` op below runs on `ctx->stream`. That is not a style choice.
  *
  * `ctx->stream` is created with `cudaStreamNonBlocking` (see coli_cuda_init),
@@ -1874,6 +1891,21 @@ extern "C" int coli_cuda_pipe_rows_add(int device,float *x_dev,const float *part
     DeviceContext *ctx=find_ctx(device); if(nrows<1||D<1||!select_ctx(ctx)) return 0;
     pipe_rows_add<<<nrows,256,0,ctx->stream>>>(x_dev,partial_dev,rows_dev,D);
     return cuda_ok(cudaGetLastError(),"pipe rows add");
+}
+/* Single-row GEMV with device-resident activations: the decode twin of
+ * coli_cuda_w4_matvec (same w4_gemv_rows kernel), minus the staging buffers,
+ * both transfers and the per-call synchronize. Zero host traffic, ordered on
+ * ctx->stream like every pipe_* op, and therefore capturable into a graph —
+ * this is the per-projection op a device-resident decode chain needs, where
+ * coli_cuda_w4_matvec's sync-per-call made chaining pointless. */
+extern "C" int coli_cuda_pipe_w4_gemv(ColiCudaTensor *w,float *y_dev,const float *x_dev){
+    if(!w||!x_dev||!y_dev||w->fmt!=2) return 0;
+    DeviceContext *ctx=find_ctx(w->device); if(!select_ctx(ctx)) return 0;
+    const int I=w->I,O=w->O;
+    if(I<2||O<1||(I&1)) return 0;                  /* packed nibbles need an even width */
+    w4_gemv_rows<<<(unsigned)O,256,0,ctx->stream>>>(y_dev,x_dev,
+        (const uint8_t*)w->weights,w->scales,I);
+    return cuda_ok(cudaGetLastError(),"pipe w4 gemv");
 }
 /* GEMM with device-resident activations: same quant_matmul kernel as
  * coli_cuda_matmul, zero host transfers. */

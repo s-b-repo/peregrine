@@ -84,9 +84,9 @@ bench-data/**/kvstore/
 *.pgkv
 
 # Peregrine auto-improve loop watchdog state files (managed by loop-watchdog.sh + systemd timer)
+# (loop-watchdog.sh itself is committed — cron/crontab callers depend on it.
 /.watchdog-start.time
 /auto-improve-loop.pid
-/scripts/loop-watchdog.sh
 qwen-cache/
 
 # Side-branch build junk that must not land on main: a compiled probe binary,
@@ -95,3 +95,15 @@ qwen-cache/
 /tmp/
 *.aria2
 /model-bench/results/*.json
+/model-bench/results/*.log
+scripts/*.log
+coverage.xml
+.env.local
+
+# Machine-local runtime config (copy peregrine.env.example); the example is
+# the committable template, the real file carries absolute local paths.
+/peregrine.env
+
+# Real-Step5 download/convert pipeline scratch (scripts/download-step5-convert.sh):
+# hundreds of GiB of HF shards and the converted container — never committable.
+/step5-work/

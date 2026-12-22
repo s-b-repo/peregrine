@@ -2,14 +2,14 @@
 
 # Testing & quality gates
 
-**1060 tests passing (18 ignored), 0 clippy warnings, 0 audit hits** (debug
+**1103 tests listed (18 ignored), 0 clippy warnings, 0 audit hits** (debug
 + release), plus a strict bad-patterns audit. This page is what to run, what
 each gate enforces, and the correctness philosophy behind the test suite.
 
 ## The gates
 
 ```bash
-cargo test --workspace                     # 1060 tests, CPU-only, no GPU needed
+cargo test --workspace                     # 1103 tests listed, CPU-only, no GPU needed
 cargo clippy --workspace --all-targets     # 0 warnings (the documented baseline was 3)
 scripts/audit-bad-patterns.sh --strict     # panic / UB / suppression / Cargo gate (CI)
 scripts/audit-reachability.py --list       # [R] shipped-but-unreachable pass
@@ -200,8 +200,10 @@ The suite is built around **bit-identity anchors** rather than tolerances:
   all six execute. Extending the same gate to the read tests is the obvious
   follow-up.
 - **Tokenizer parity.** Id-for-id equality with the HF `tokenizers` oracle
-  over an edge-case corpus (`crates/peregrine-serve/tests/tokenizer_parity.rs`);
-  the HF crate exists *only* as this test oracle.
+  over an edge-case corpus (`crates/peregrine-serve/tests/tokenizer_parity.rs`).
+  The HF crate is also a **runtime dependency** of `peregrine-serve`: ByteLevel
+  BPE goes through gigatoken, other `tokenizer.json` formats through the HF
+  fallback lane (`TokenBackend::HuggingFace` in `serve/src/tok.rs`).
 - **The lossy-container gate, gated itself**
   (`crates/peregrine-tools/tests/flip_rate_gate.rs`). `prediction_flip_rate` is
   the repo's only non-equality check, which makes it the one gate whose
@@ -274,10 +276,23 @@ via a shared reporter that `COLI_DEBUG=1` surfaces on stderr.
 
 ## Toolchain
 
-Stable Rust, edition 2021 (the vendored `peregrine-token` is edition 2024
-crate-locally for let-chains — still stable toolchain). Release profile:
-`opt-level 3`, fat LTO, single codegen unit, `panic = "abort"`. `clippy.toml`
+Stable Rust ≥ 1.95 (declared `rust-version` workspace-wide), edition 2021
+(the vendored `peregrine-token` is edition 2024 crate-locally for
+let-chains — still stable toolchain). Release profile:
+`opt-level 3`, fat LTO, single codegen unit, `panic = "unwind"` (a panic on
+the serving thread isolates to it instead of aborting the process and
+skipping Drop-time flushes; the deny-lint gate is what keeps panics at zero
+in production code, not the abort). `clippy.toml`
 at the workspace root tightens the lint set.
+
+**CI is four hard-gated jobs** (`ci-automation.yml`, all blocking — nothing
+is `continue-on-error`): the workspace job (source audit + doc links, fmt
+check, full test suite, clippy, `cargo audit`, coverage), release-profile
+tests for the fast crates (the shipped profile's semantics exercised where
+they ship), an aarch64 compile check for the NEON paths, and a CUDA job
+that installs a real `nvcc` and compile-checks the backend plus every
+`cfg(cuda)` caller — the host-gated code that previously compiled only on
+the author's box. CodeQL runs rust+python+actions (build-mode `none`).
 
 ## Writing new code
 

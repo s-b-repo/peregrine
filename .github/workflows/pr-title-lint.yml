@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   lint:
-    uses: s-b-repo/release-automation/.github/workflows/pr-title-lint.yml@v1
+    uses: s-b-repo/release-automation/.github/workflows/pr-title-lint.yml@af4eab1ada8d7d9afbf67b822fe790fb43b0d779 # v1

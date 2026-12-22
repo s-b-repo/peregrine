@@ -2,7 +2,7 @@
 # compute-release.sh — derive the next SemVer tag from Conventional Commits made
 # since the most recent vX.Y.Z tag. Language-agnostic; needs only git.
 #
-# Usage:   scripts/compute-release.sh [force]
+# Usage:   .github/release/compute-release.sh [force]
 #   force (optional): major | minor | patch | none | vX.Y.Z
 #
 # Prints three KEY=VALUE lines on stdout (consumed by the Release workflow):

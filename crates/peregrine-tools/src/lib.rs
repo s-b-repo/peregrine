@@ -11,11 +11,13 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod basis;
+pub mod graded;
 pub mod import;
 pub mod prune;
 pub mod requant;
 pub mod reshard;
 pub mod skipbound;
+pub mod step5_import;
 pub mod stwrite;
 pub mod surrogate;
 

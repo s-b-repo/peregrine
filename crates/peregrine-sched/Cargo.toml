@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-sched"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "colibrì concurrent MoE scheduler: overlap io_uring expert streaming (SSD) with CPU expert compute (RAM)"
@@ -16,4 +17,4 @@ peregrine-io = { path = "../peregrine-io" }
 # `ForwardCtx::reactors` is `&[parking_lot::Mutex<Reactor>]`, so the oracle test
 # has to build the same mutex type the production path uses. Dev-only: nothing
 # in this crate's own lanes locks anything.
-parking_lot = "0.13"
+parking_lot.workspace = true

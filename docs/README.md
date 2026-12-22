@@ -16,7 +16,7 @@ engine that drives CPU, GPU, RAM, and SSD concurrently. New here? Start with
 | [sPTC — speculative tool calling](sptc.md) | hosted tools executed while the model is still streaming the call: the pure-by-construction decorator, exact-key verification, the shadow executor, the `peregrine_result` wire extension |
 | [Layout tools](layout-tools.md) | `peregrine-layout-reorg` and `peregrine-prune`: routing traces → disk schedules → physical checkpoint rewrite |
 | [Tools](tools.md) | `peregrine-gen` (watch and time generation), `peregrine-requantize` (fewer bytes per expert), `peregrine-skipbound`, `peregrine-basisfit` (cross-expert factorization, priced as rate–distortion on activations) |
-| [Configuration](configuration.md) | the complete env-var reference — every tuning knob, none of which can change the token stream |
+| [Configuration](configuration.md) | the complete env-var reference — every tuning knob, with the token-changing ones called out at the top |
 | [Performance tuning](performance-tuning.md) | "decode is slow, what do I check" — the levers in **measured** order, including the ones that look like levers and are not |
 | [GLM-5.3-Flash deployment](deployment-glm53-flash.md) | native `glm5_next` support (KDA + NoPE MLA + k-pool DSA + mHC + clamped SwiGLU), the FP8 import pipeline, 4-SSD deployment, and issue #9's bytes/token arithmetic |
 | [Step 5 Preview (StepFun)](step5-preview.md) | native `step5` support: the 3:1 SWA/Sparse-GQA schedule, the region-merge indexer, the sigmoid router with a selection-only bias, what runs and what is refused |
@@ -43,7 +43,8 @@ engine that drives CPU, GPU, RAM, and SSD concurrently. New here? Start with
 
 | Page | What's in it |
 |---|---|
-| [Testing & quality gates](testing-and-quality.md) | the 604-test suite, bit-identity philosophy, the bad-patterns audit, contribution ground rules |
+| [Testing & quality gates](testing-and-quality.md) | the workspace test suite (count kept only there), bit-identity philosophy, the bad-patterns audit, contribution ground rules |
+| [Gaps & improvements audit (2026-12-14)](gaps-and-improvements-2026-12-14.md) | four-subagent audit: what this pass fixed (code + docs + hygiene) and the ranked remainder, with reasons it was deferred |
 | [Bad-pattern catalogue](BAD_PATTERNS.md) | the panic-vector / UB audit gate in detail |
 | [Roadmap & status](roadmap.md) | completion dashboard, what shipped in which wave, the hardware-gated remainder |
 | [Scale-out designs](scale-out-design.md) | the five items needing a second GPU, a second host, or a GDS stack — what each would be, and the `file:line` seam it hooks into |
@@ -67,6 +68,7 @@ take.
 | [Expert decomposition](expert-decomposition.md) · [Token-equivalence adaptive precision](token-equivalence-adaptive-precision.md) · [Residual algebra](residual-algebra.md) · [Speed vs bytes](speed-vs-bytes.md) | moving fewer bytes at the representation level |
 | [Expert address prediction](expert-address-prediction.md) · [Compute before read](compute-before-read.md) · [Geometric cache](geometric-cache.md) · [Physical checkpoint](physical-checkpoint.md) | prediction, staging and layout |
 | [Three most promising ideas](three-most-promising-ideas.md) · [Advanced optimization directions](advanced-optimization-directions.md) | the two summary pages |
+| [Other current systems cross-read (2026-12-14)](research-other-systems-2026-12-14.md) | llama.cpp, KTransformers, vLLM, SGLang, TensorRT-LLM, LMDeploy, LMCache/Mooncake/Dynamo, HOBBIT, PowerInfer-2 (and archived TGI/ExLlamaV2): what transfers to a disk-streamed MoE engine, ranked, with peregrine seams and kill tests |
 | [What peregrine took from DFlash](dflash.md) | the 2026-08-22 cross-read of [z-lab/dflash](https://github.com/z-lab/dflash): three mechanisms shipped (sparse draft distributions, `top_k`, a truncation that is no longer a full vocabulary sort), the measurements, and why block-diffusion drafting is buildable on the *resident* track and not the streaming one — plus the 2026-09-02 [AngelSpec](https://arxiv.org/abs/2607.25852) cross-read: six drafter architectures (DFly/DFlash/DFlare/EAGLE-3/DSpark/MTP) behind one training config, DFly's composed-drafter numbers, D-cut verification budgeting vs `COLI_SPEC_UNION_MAX`, and the checkpoint-scarcity reading of the 74:1 attention gap |
 
 ## Long-form working documents

@@ -96,9 +96,61 @@ pub fn siluf(x: f32) -> f32 {
 /// by 4–12 ULP from libm).
 pub fn silu_mul(g: &mut [f32], u: &[f32]) {
     let n = g.len().min(u.len());
+    if dead_measure_enabled() {
+        let (zeros, total) = silu_mul_counted(&mut g[..n], &u[..n]);
+        DEAD_ZEROS.fetch_add(zeros, std::sync::atomic::Ordering::Relaxed);
+        DEAD_TOTAL.fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        for (gi, &ui) in g[..n].iter_mut().zip(&u[..n]) {
+            *gi = siluf(*gi) * ui;
+        }
+    }
+}
+
+/// [`silu_mul`] plus an exact-zero count of its outputs (`COLI_DEAD_MEASURE=1`).
+fn silu_mul_counted(g: &mut [f32], u: &[f32]) -> (u64, u64) {
+    let (mut zeros, mut total) = (0u64, 0u64);
+    let n = g.len().min(u.len());
     for (gi, &ui) in g[..n].iter_mut().zip(&u[..n]) {
         *gi = siluf(*gi) * ui;
+        total += 1;
+        if *gi == 0.0 {
+            zeros += 1;
+        }
     }
+    (zeros, total)
+}
+
+/// Process-global dead-intermediate counters (`COLI_DEAD_MEASURE=1`).
+/// Relaxed atomics: these are measurement, not synchronization — a lost
+/// increment under contention only understates the fraction slightly, and
+/// the counters are read at calib-sidecar write time, never in a decision.
+static DEAD_ZEROS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEAD_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn dead_measure_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("COLI_DEAD_MEASURE").ok().as_deref(),
+            Some("1") | Some("true")
+        )
+    })
+}
+
+/// `(exact-zero outputs, total outputs)` counted by [`silu_mul`] since
+/// process start (or the last [`reset_dead_stats`]). Both zero when the
+/// measurement was never enabled.
+pub fn dead_stats() -> (u64, u64) {
+    (
+        DEAD_ZEROS.load(std::sync::atomic::Ordering::Relaxed),
+        DEAD_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub fn reset_dead_stats() {
+    DEAD_ZEROS.store(0, std::sync::atomic::Ordering::Relaxed);
+    DEAD_TOTAL.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Row-batched [`silu_mul`] over `rows` rows of `width`: `g[r, :] =
@@ -334,6 +386,29 @@ mod tests {
         );
         // Empty rows are a no-op rather than a panic.
         softmax(&mut []);
+    }
+
+    #[test]
+    fn silu_mul_counted_counts_exact_zeros_and_matches_silu_mul() {
+        // Dead-intermediate instrument: exact zeros come from u == 0 or
+        // g == 0 (silu(0) == 0); generic dense values must not count. The
+        // counted path must also be bit-identical to the plain one — it is
+        // the same loop with a comparison added, and a measurement that
+        // moved bits would invalidate every number taken with it.
+        let mut g = vec![0.0f32, 1.5, -2.0, 3.25, 0.0, -0.5];
+        let u = vec![2.0f32, 0.0, 1.0, -1.0, 4.0, 3.0];
+        let want: Vec<f32> = g.iter().zip(&u).map(|(&gi, &ui)| siluf(gi) * ui).collect();
+        let (zeros, total) = silu_mul_counted(&mut g, &u);
+        assert_eq!(total, 6);
+        assert_eq!(zeros, 3, "indices 0 (g=0), 1 (u=0), 4 (g=0) are dead");
+        assert!(
+            g.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "counted path must not move a bit"
+        );
+        // Global counters start consistent: silu_mul (measurement off in
+        // tests unless COLI_DEAD_MEASURE is set) never reports zeros>total.
+        let (z, t) = dead_stats();
+        assert!(z <= t, "dead counters incoherent: {z}/{t}");
     }
 
     #[test]

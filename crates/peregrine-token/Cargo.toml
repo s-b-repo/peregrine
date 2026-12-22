@@ -9,8 +9,9 @@
 # workspace stays on 2021.
 [package]
 name = "peregrine-token"
-version = "0.2.0"
+version = "0.2.9"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 repository.workspace = true
 description = "vendored gigatoken BPE subset: GB/s tokenization for peregrine-serve (HF tokenizers fallback)"
@@ -22,7 +23,7 @@ itertools = "0.15"
 memchr = "2.8"
 rayon = "1.11"
 rustc-hash = "2.1"
-serde = { version = "1", features = ["derive"] }
+serde.workspace = true
 sonic-rs = "0.5"
 winnow = { version = "1", features = ["simd"] }
 base64 = "0.22"

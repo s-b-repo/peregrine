@@ -11,15 +11,15 @@
 # loop-watchdog.timer, which is the primary scheduling mechanism.
 set -euo pipefail
 
-ROOT="/home/cortix/peregrine"
+ROOT="${PEREGRINE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 LOG="$ROOT/auto-improve-loop.log"
 PID_FILE="$ROOT/cron-watchdog-loop.pid"
 START_MARKER="$ROOT/.watchdog-start.time"
 ONE_WEEK_SECONDS=604800
 INTERVAL_SECONDS=120
 
-export PATH="/home/cortix/.local/bin:/home/cortix/.bun/bin:/home/cortix/.cargo/bin:/home/cortix/.opencode/bin:/home/cortix/.local/cronie/usr/bin:/usr/bin:/usr/local/bin:/bin"
-export HOME="/home/cortix"
+export HOME="${HOME:-$(dirname "$ROOT")}"
+export PATH="$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.opencode/bin:$HOME/.local/cronie/usr/bin:/usr/bin:/usr/local/bin:/bin"
 
 # Write our own PID file so we can be managed/killed
 echo $$ > "$PID_FILE"

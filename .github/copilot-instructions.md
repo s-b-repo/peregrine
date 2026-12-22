@@ -49,8 +49,16 @@ This repository is versioned automatically by **Release Please**. Every commit o
 
 ## Release flow (do not fight the bot)
 
-- On every push to `main`, the release workflow runs.
-- When there are releasable commits since the last tag, Release Please opens a PR titled `chore(main): release <version>` that updates the manifest and `CHANGELOG.md`.
+- **Release Please is the single push-triggered release system.** There must
+  never be a second workflow that tags or releases on push to `main` — in
+  December 2026 two competing push taggers produced empty `v0.2.1`–`v0.2.9`
+  tags while the manifest stayed at 0.2.0; see the 0.2.9 entry in
+  `CHANGELOG.md`. The manual-dispatch workflow (`release.yml`, no push
+  trigger) is the deliberate escape hatch; the helpers in `.github/release/`
+  are exercised by CI's release-consistency job — keep them working.
+- On every push to `main`, `.github/workflows/release-please.yml` runs
+  (validate via `ci-automation.yml`, then Release Please).
+- When there are releasable commits since the last tag, Release Please opens a PR titled `chore(main): release <version>` that updates the manifest, `CHANGELOG.md`, crate versions, `Cargo.lock` and `version.txt`.
 - **Do not edit that PR's branch by hand.** Review, then merge it. Merging creates the Git tag and GitHub Release.
 
 ## Files

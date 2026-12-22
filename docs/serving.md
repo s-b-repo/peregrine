@@ -229,7 +229,9 @@ and without them startup, routes and response bodies are unchanged. See
 ### `GET /health`
 
 No auth. `200` →
-`{"status":"ok","tokenizer":"gigatoken","memo":{"hits":0,"misses":0,"entries":0,"bytes":0}}`.
+`{"status":"ok","tokenizer":"gigatoken","memo":{"hits":0,"misses":0,"entries":0,"bytes":0}}`
+(the `tokenizer` value names the lane actually in use — `huggingface` when the
+HF fallback serves the checkpoint).
 
 `memo.hits` counts requests answered from the [response memo](#response-memo) without
 entering the model at all — the one rate here that measures work *not* done.
@@ -241,6 +243,17 @@ Auth required when an API key is configured. Returns one model card:
 ```json
 {"object":"list","data":[{"id":"glm-5.2","object":"model","owned_by":"peregrine"}]}
 ```
+
+### `POST /v1/debug/tokenize`
+
+Auth required when an API key is configured (like every `/v1/*` route). A
+debugging aid for prompt/markup bugs: accepts the same `messages` body as
+chat completions, runs the exact prompt-building + encoding path, and
+returns `{"prompt": …, "ids": […], "pieces": […], "n_tokens": N}` —
+per-token-id decoded pieces alongside the ids (an id that renders to nothing
+is often the signature that matters). **The prompt is echoed verbatim,
+control markup included** — that is the point, but it means the response
+contains whatever you sent it, so keep auth on.
 
 ### `POST /v1/chat/completions`
 
@@ -257,9 +270,10 @@ except that `messages` must be non-empty; unknown fields are ignored):
 | `top_p` | float | `0.95` | clamped to `[0.0, 1.0]` |
 | `top_k` | int | `0` (off) | rank cutoff, applied **before** `top_p` and renormalized — the order DFlash and the Qwen/GLM model cards use. Not an OpenAI field; accepted because every client talking to those model families sends it. `0` is off, as in vLLM/SGLang |
 | `stream` | bool | `false` | SSE streaming when `true` |
+| `response_format` | `{"type": "json_object"}` | none | constrain the completion to a valid JSON **object**, enforced per token by an incremental prefix automaton — see [Structured output](#structured-output). `{"type": "text"}` and an absent field are identical |
 
-`model`, `n`, `stop`, `seed`, `logprobs`, penalties,
-`response_format`, and `stream_options` are not supported (ignored). Stop ids
+`model`, `n`, `stop`, `seed`, `logprobs`, penalties, and
+`stream_options` are not supported (ignored). Stop ids
 come from the model's `config.json` `eos_token_id` and are never emitted.
 Non-greedy sampling is seeded from the clock, so it is not reproducible;
 `temperature: 0` is deterministic.
@@ -360,6 +374,35 @@ high priority; anything else, or absence, → normal. Each engine tick drains
 the high queue first. Priority reorders **admission only** — it never changes
 any request's token stream.
 
+## Structured output
+
+`response_format: {"type": "json_object"}` constrains a completion to a valid
+JSON object. The constraint is applied to the sampler's logits token by token —
+an invalid continuation has probability zero rather than merely being
+discouraged — by a hand-rolled prefix automaton (`serve/src/jsonmask.rs`, no
+new dependency): a context stack for nested objects/arrays plus one scalar
+sub-state. A token survives only if the text so far remains a prefix of *some*
+valid JSON object document; incomplete is fine, dead is not.
+
+What it guarantees and what it does not:
+
+- **Guarantees:** the completion parses as a JSON object, or the request ends
+  with an explicit error (`response_format: no token can continue this JSON
+  document`) if the tokenizer has no piece the automaton requires. A document
+  that has closed ends the run as a normal stop.
+- **Does not:** schema conformance. `json_schema` is **refused with a 400**
+  rather than silently ignored — the same rule `tool_choice` follows, because a
+  caller that asked for constrained JSON and got prose has no way to notice.
+- **Speculation is suppressed** for a constrained sequence: `accept_run`
+  decides by the model's own argmax over the *unmasked* logits, so masking only
+  the commit would break the greedy identity speculation exists to preserve.
+  `/metrics` reports `spec.json_masked_tokens` and
+  `spec.json_spec_suppressed` beside it.
+
+The automaton is tokenizer-agnostic (it sees each token's text), so it needs
+the server's tokenizer to advance — wired at spawn, and if it is unavailable
+the request is refused rather than served unconstrained.
+
 ## Response memo
 
 `COLI_MEMO_ENTRIES` (default 32) and `COLI_MEMO_MB` (default 64) bound a cache of
@@ -429,14 +472,25 @@ gain at B=16 on the real 744B model. See [Benchmarks](benchmarks.md).
 ## Observability: `GET /metrics`
 
 Unauthenticated JSON snapshot, published by the engine thread once per tick
-(the thread owns the `Model`; handlers only clone the latest snapshot). Fields
-beyond the lane timings and cache counters documented in
-[configuration.md](configuration.md): `spec` (MTP drafts
+(the thread owns the `Model`; handlers only clone the latest snapshot).
+**Native mode only** — the Omni-suite and Nina module-store routers do not
+serve `/metrics`. Fields beyond the lane timings and cache counters documented
+in [configuration.md](configuration.md): `spec` (MTP drafts
 `proposed`/`accepted`/`accept_rate` — each proposed draft is a verify row of
 expert reads, so the accept rate is what says whether `COLI_DRAFT`'s depth
 pays), `rlm` (recursive-refinement passes and tokens, `COLI_RLM`),
 `io_slab_in_use` (O_DIRECT landing buffers in flight; pinned at the pool cap
-means reads are serializing on buffers), and `memo` (response-memo counters).
+means reads are serializing on buffers), `memo` (response-memo counters),
+`mtp_pinned` (`cache`/`vram` bytes of MTP experts held resident — both zero
+with `COLI_MTP_PIN_MB`/`COLI_MTP_PIN_VRAM_MB` unset), `kvstore`
+(`saved`/`loaded`/`tokens_restored`, `null` unless `COLI_KV_STORE_DIR` is
+set), `sptc` (hosted-tool speculation counters and shadow-table occupancy;
+`null` unless `--host-tool` names a tool), `moe_engine` (the dispatch the
+engine actually took, read from the dispatch path itself), `routing_entropy_ewma`,
+and `gpu` (`calls`/`experts`/`rows`/`transfer_fraction` plus the CUDA-graph
+cache counters `graph_captures`/`graph_replays`/`graph_invalidations`/
+`graph_uncacheable` — zero replays with nonzero captures means the
+launch-shape key is churning and `COLI_CUDA_GRAPH` is costing throughput).
 On a recurrent arch under `COLI_SPEC_GDN`, `spec` also carries
 `gdn_snapshot_bytes` / `gdn_replays` / `gdn_replay_rows` — the cost side of that
 rollback, which is what decides whether it pays at a given batch width.

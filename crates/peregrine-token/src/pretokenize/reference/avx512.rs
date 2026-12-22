@@ -448,7 +448,16 @@ mod tests {
     #[test]
     fn avx512_matches_state_machine() {
         let data_dir = std::env::home_dir().unwrap().join("data");
-        let input = std::match fs::read(data_dir.join("TinyStoriesV2-GPT4-valid.txt")) { Ok(b) => b, Err(_) => { eprintln!("skipping: test data {:?} absent", data_dir.join("TinyStoriesV2-GPT4-valid.txt")); return; } };
+        let input = match fs::read(data_dir.join("TinyStoriesV2-GPT4-valid.txt")) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!(
+                    "skipping: test data {:?} absent",
+                    data_dir.join("TinyStoriesV2-GPT4-valid.txt")
+                );
+                return;
+            }
+        };
         let standard = crate::pretokenize::pretokenize_as_iter(&input);
         let avx512 = Avx512PretokenizerIter::new(&input);
 
@@ -473,8 +482,16 @@ mod tests {
     #[test]
     fn avx512_matches_state_machine_owt() {
         let data_dir = std::env::home_dir().unwrap().join("data");
-        let all_bytes =
-            std::match fs::read(data_dir.join("owt_train.txt")) { Ok(b) => b, Err(_) => { eprintln!("skipping: test data {:?} absent", data_dir.join("owt_train.txt")); return; } };
+        let all_bytes = match fs::read(data_dir.join("owt_train.txt")) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!(
+                    "skipping: test data {:?} absent",
+                    data_dir.join("owt_train.txt")
+                );
+                return;
+            }
+        };
         let max = 5_000_000.min(all_bytes.len());
         let mut end = max;
         while end > 0 && std::str::from_utf8(&all_bytes[..end]).is_err() {
@@ -506,8 +523,16 @@ mod tests {
     #[test]
     fn avx512_count_matches() {
         let data_dir = std::env::home_dir().unwrap().join("data");
-        let all_bytes =
-            std::match fs::read(data_dir.join("owt_train.txt")) { Ok(b) => b, Err(_) => { eprintln!("skipping: test data {:?} absent", data_dir.join("owt_train.txt")); return; } };
+        let all_bytes = match fs::read(data_dir.join("owt_train.txt")) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!(
+                    "skipping: test data {:?} absent",
+                    data_dir.join("owt_train.txt")
+                );
+                return;
+            }
+        };
         let max = 5_000_000.min(all_bytes.len());
         let mut end = max;
         while end > 0 && std::str::from_utf8(&all_bytes[..end]).is_err() {

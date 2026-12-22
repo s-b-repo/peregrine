@@ -22,9 +22,12 @@ STRICT=0
 
 # peregrine-token is vendored third-party code (marcelroed/gigatoken, MIT):
 # it keeps upstream style (unwrap/expect in tests + engine internals, unsafe
-# SIMD), so it is exempt from the engine crates' panic-free gate. The thin
-# facade in its lib.rs is covered by the parity + round-trip test suite
-# instead. See docs/BAD_PATTERNS.md.
+# SIMD), so it is exempt from the engine crates' panic-free gate — but not
+# uncounted: section [T] below ratchets its panic/UB surface against a
+# committed baseline (scripts/audit-token-baseline.txt), so the vendored
+# surface can only shrink. Production-reachable fixes land with baseline
+# decrements; the facade's parity + round-trip + adversarial-fuzz tests in
+# its lib.rs cover the serve-facing encode path. See docs/BAD_PATTERNS.md.
 mapfile -t FILES < <(find crates -path '*/src/*' -name '*.rs' -type f ! -path 'crates/peregrine-token/*' | sort)
 
 # scan <regex>: matching non-comment lines as "file:line:code"
@@ -127,7 +130,9 @@ echo "[I] unsafe outside peregrine-io/cuda/kernels (INFO): $I_TOTAL"
 # matches at every site. See docs/BAD_PATTERNS.md.
 LETELSE="$(scan '\blet[[:space:]]+Ok\(' | grep -vE '(if|while)[[:space:]]+let[[:space:]]+Ok\(' || true)"
 L_TOTAL="$(printf '%s' "$LETELSE" | grep -c . || true)"
-echo "[L] let-else Ok(..) err-discards (INFO): $L_TOTAL"
+L_BASELINE=0
+[ -f scripts/audit-letelse-baseline.txt ] && L_BASELINE="$(cat scripts/audit-letelse-baseline.txt)"
+echo "[L] let-else Ok(..) err-discards (INFO, baseline $L_BASELINE): $L_TOTAL"
 [ "$L_TOTAL" -gt 0 ] && [ "$STRICT" -eq 0 ] && printf '%s\n' "$LETELSE" | sed 's/^/      /'
 
 # C: suppression attributes — hiding a lint instead of fixing it. The workspace
@@ -150,6 +155,35 @@ Q_TOTAL="$(printf '%s' "$QHITS" | grep -c . || true)"
 echo "[Q] Cargo.toml hygiene          (STRICT): $Q_TOTAL"
 [ "$Q_TOTAL" -gt 0 ] && [ "$STRICT" -eq 0 ] && printf '%s\n' "$QHITS" | sed 's/^/      /'
 
+# T: vendored-tokenizer ratchet. Count the panic/UB pattern surface in
+# peregrine-token (exempt from [P]/[U] above) and fail strict mode if it
+# grows past the committed baseline. Shrinking it is a deliberate, reviewed
+# edit to scripts/audit-token-baseline.txt — never a silent creep. The count
+# includes test code (grep cannot separate it reliably in vendored files),
+# which makes the ratchet conservative: upstream test unwraps are in the
+# baseline, production fixes still take it down.
+mapfile -t TFILES < <(find crates/peregrine-token/src -name '*.rs' -type f | sort)
+scan_token() {
+  grep -rEn -- "$1" "${TFILES[@]}" 2>/dev/null \
+    | grep -vE ':[0-9]+:[[:space:]]*(//|///|\*)' \
+    | grep -v 'audit-allow:'
+}
+T_TOTAL=0
+for re in "${P_PATTERNS[@]}" "${U_PATTERNS[@]}"; do
+  hits="$(scan_token "$re")"
+  c="$(printf '%s' "$hits" | grep -c . || true)"
+  T_TOTAL=$((T_TOTAL + c))
+done
+T_BASELINE=0
+[ -f scripts/audit-token-baseline.txt ] && T_BASELINE="$(cat scripts/audit-token-baseline.txt)"
+echo "[T] vendored tokenizer panic/UB surface (RATCHET baseline $T_BASELINE): $T_TOTAL"
+T_FAIL=0
+if [ "$T_TOTAL" -gt "$T_BASELINE" ]; then
+  T_FAIL=1
+  echo "  token surface GREW past baseline — fix the site or re-baseline deliberately (scripts/audit-token-baseline.txt)"
+  [ "$STRICT" -eq 0 ] && { for re in "${P_PATTERNS[@]}" "${U_PATTERNS[@]}"; do scan_token "$re" | sed 's/^/      /'; done; }
+fi
+
 # R: reachability — code that compiles, passes its own tests, is documented as
 # live, and no production path reaches it. Grep cannot see this class; it needs a
 # definition/reference pass, so it lives in a companion script. Informational: a
@@ -164,10 +198,13 @@ if command -v python3 >/dev/null 2>&1 && [ -x scripts/audit-reachability.py ]; t
 else
   echo "[R] reachability (INFO): skipped (needs python3)"
 fi
+R_BASELINE=0
+[ -f scripts/audit-reachability-baseline.txt ] && R_BASELINE="$(cat scripts/audit-reachability-baseline.txt)"
+echo "[R] baseline $R_BASELINE (ratchet: new unreachable pub fns must be wired or the baseline re-justified)"
 
 echo "---"
-echo "P=$P_TOTAL (strict)  B=$B_TOTAL (strict)  U=$U_TOTAL (strict)  C=$C_TOTAL (strict)  Q=$Q_TOTAL (strict)  I=$I_TOTAL (info)  L=$L_TOTAL (info)  R=$R_TOTAL (info)"
-if [ "$STRICT" -eq 1 ] && { [ "$P_TOTAL" -gt 0 ] || [ "$B_TOTAL" -gt 0 ] || [ "$U_TOTAL" -gt 0 ] || [ "$C_TOTAL" -gt 0 ] || [ "$Q_TOTAL" -gt 0 ]; }; then
+echo "P=$P_TOTAL (strict)  B=$B_TOTAL (strict)  U=$U_TOTAL (strict)  C=$C_TOTAL (strict)  Q=$Q_TOTAL (strict)  T=$T_TOTAL/$T_BASELINE (ratchet)  I=$I_TOTAL (info)  L=$L_TOTAL (info)  R=$R_TOTAL (info)"
+if [ "$STRICT" -eq 1 ] && { [ "$P_TOTAL" -gt 0 ] || [ "$B_TOTAL" -gt 0 ] || [ "$U_TOTAL" -gt 0 ] || [ "$C_TOTAL" -gt 0 ] || [ "$Q_TOTAL" -gt 0 ] || [ "$T_FAIL" -gt 0 ] || [ "$L_TOTAL" -gt "$L_BASELINE" ] || [ "$R_TOTAL" -gt "$R_BASELINE" ]; }; then
   echo "FAIL: strict-section hits present"; exit 1
 fi
 echo "OK"

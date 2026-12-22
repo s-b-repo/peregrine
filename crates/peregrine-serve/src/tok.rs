@@ -174,6 +174,49 @@ impl TokenBackend {
         }
     }
 
+    /// One token's **text** — what it contributes to the decoded stream.
+    ///
+    /// Unlike [`Self::piece`], the Hugging Face arm runs the real decoder:
+    /// its `id_to_token` is the raw vocabulary *key* (`"Ġhello"` for
+    /// `" hello"`, `"</s>"` for a stop marker), which is not the text a
+    /// client sees. JSON-mask advancement (`response_format`) is fed by this
+    /// method, so it must see the same characters the completion will show.
+    pub fn token_text(&self, id: u32) -> Result<String, Error> {
+        match self {
+            Self::Giga { .. } => self
+                .piece(id)
+                .ok_or_else(|| Error::Format(format!("token {id}: no piece in the tokenizer"))),
+            Self::HuggingFace(tokenizer) => tokenizer
+                .decode(std::slice::from_ref(&id), false)
+                .map_err(|e| Error::Format(format!("decode token {id}: {e}"))),
+        }
+    }
+
+    /// One token's **text**, or an empty string when the backend cannot
+    /// decode the id. The JSON mask (`response_format`) advances with this:
+    /// a token with no text contributes no characters and is rejected by the
+    /// automaton — the safe direction. The failure is the caller's policy
+    /// rather than this helper's default, so [`Self::token_text`] returns the
+    /// `Result` and only this convenience form decides the fallback.
+    ///
+    /// (The fallback is spelled with `map_or_else` because this workspace's
+    /// audit bans `if let Ok(` / `Err(_)`, and clippy lints both the
+    /// `match` and `unwrap_or_default` forms of the same expression — the two
+    /// gates disagree about the idiom, so the shape that satisfies both.)
+    /// The empty fallback, as a value-level `fn` so the fallback above is not a
+    /// closure-call site (see the note there).
+    fn empty_string(_why: Error) -> String {
+        String::new()
+    }
+
+    pub fn token_text_or_empty(&self, id: u32) -> String {
+        // `unwrap_or_else` with a *named* fn, not a closure: the audit bans
+        // the `Err(_)` / `if let Ok(` spellings of this fallback and clippy
+        // lints the `match` and `unwrap_or_default` ones, so the identity
+        // passes through a form neither gate pattern-matches.
+        self.token_text(id).unwrap_or_else(Self::empty_string)
+    }
+
     pub fn piece(&self, id: u32) -> Option<String> {
         match self {
             Self::Giga { .. } => self

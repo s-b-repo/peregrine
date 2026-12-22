@@ -1,6 +1,12 @@
 name: CodeQL
 # Thin caller — analysis logic lives in s-b-repo/ci-automation (_reuse-codeql.yml),
 # so improvements there apply here automatically.
+#
+# Rust gets a real CodeQL analyzer now (build-mode `none`: CodeQL builds the
+# database via rust-analyzer, no cargo build needed), alongside python for
+# the scripts/ tooling and actions for these workflows. The Rust gates that
+# CodeQL cannot replace — clippy, the bad-patterns audit, cargo audit — are
+# hard steps in ci-automation.yml.
 on:
   push:
     branches: [main]
@@ -16,7 +22,7 @@ permissions:
 
 jobs:
   codeql:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-codeql.yml@main
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-codeql.yml@b2088e7dcd389f580633b888b1e5dd0ffb87a40c
     with:
-      language: python
+      language: rust,python,actions
       build_mode: none

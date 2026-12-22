@@ -915,7 +915,7 @@ fn dequant_dense(st: &SafeTensors, name: &str, o: usize, i: usize) -> Result<Vec
     let mut dense = vec![0f32; o * i];
     let mut row = vec![0f32; i];
     for r in 0..o {
-        view.dequant_row_into(r, &mut row);
+        view.try_dequant_row_into(r, &mut row)?;
         if let Some(dst) = dense.get_mut(r * i..(r + 1) * i) {
             dst.copy_from_slice(&row);
         }

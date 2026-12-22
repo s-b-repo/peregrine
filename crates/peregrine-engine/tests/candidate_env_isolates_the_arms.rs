@@ -87,7 +87,10 @@ fn a_key_the_parent_also_holds_is_refused() -> Result<(), peregrine_core::Error>
         ])
         .output()?;
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "an ambiguous env split must not produce a number");
+    assert!(
+        !out.status.success(),
+        "an ambiguous env split must not produce a number"
+    );
     assert!(
         stderr.contains("set in this environment"),
         "the refusal should name the hazard:\n{stderr}"

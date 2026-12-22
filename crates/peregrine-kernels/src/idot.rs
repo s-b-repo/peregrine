@@ -201,13 +201,11 @@ pub fn dot_i8i8(w: &[i8], x: &[i8], n: usize) -> i32 {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: each branch calls a target_feature fn only after detecting the
-        // exact features it requires at runtime.
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { aarch64::dot_i8i8_dotprod(w, x, n) };
+            return dot_i8i8_dotprod_w;
         }
         if std::arch::is_aarch64_feature_detected!("neon") {
-            return unsafe { aarch64::dot_i8i8_neon(w, x, n) };
+            return dot_i8i8_neon_w;
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -226,10 +224,10 @@ pub fn dot_i4i8(w4: &[u8], x: &[i8], n: usize) -> i32 {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { aarch64::dot_i4i8_dotprod(w4, x, n) };
+            return dot_i4i8_dotprod_w;
         }
         if std::arch::is_aarch64_feature_detected!("neon") {
-            return unsafe { aarch64::dot_i4i8_neon(w4, x, n) };
+            return dot_i4i8_neon_w;
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -435,12 +433,24 @@ pub mod aarch64 {
         let mut acc1 = vdupq_n_s32(0);
         let mut i = 0usize;
         while i + 32 <= n {
-            acc0 = sdot(acc0, vld1q_s8(w.as_ptr().add(i)), vld1q_s8(x.as_ptr().add(i)));
-            acc1 = sdot(acc1, vld1q_s8(w.as_ptr().add(i + 16)), vld1q_s8(x.as_ptr().add(i + 16)));
+            acc0 = sdot(
+                acc0,
+                vld1q_s8(w.as_ptr().add(i)),
+                vld1q_s8(x.as_ptr().add(i)),
+            );
+            acc1 = sdot(
+                acc1,
+                vld1q_s8(w.as_ptr().add(i + 16)),
+                vld1q_s8(x.as_ptr().add(i + 16)),
+            );
             i += 32;
         }
         while i + 16 <= n {
-            acc0 = sdot(acc0, vld1q_s8(w.as_ptr().add(i)), vld1q_s8(x.as_ptr().add(i)));
+            acc0 = sdot(
+                acc0,
+                vld1q_s8(w.as_ptr().add(i)),
+                vld1q_s8(x.as_ptr().add(i)),
+            );
             i += 16;
         }
         let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
@@ -1974,7 +1984,11 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             {
                 if std::arch::is_aarch64_feature_detected!("neon") {
-                    assert_eq!(unsafe { aarch64::dot_i8i8_neon(&w, &x, n) }, reference, "neon n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i8i8_neon(&w, &x, n) },
+                        reference,
+                        "neon n={n}"
+                    );
                 }
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
                     assert_eq!(
@@ -2002,7 +2016,11 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") {
-                    assert_eq!(unsafe { x86::dot_i4i8_avx2(&w4, &x, n) }, reference, "avx2 i4 n={n}");
+                    assert_eq!(
+                        unsafe { x86::dot_i4i8_avx2(&w4, &x, n) },
+                        reference,
+                        "avx2 i4 n={n}"
+                    );
                 }
                 if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
                 {
@@ -2012,7 +2030,11 @@ mod tests {
             #[cfg(target_arch = "aarch64")]
             {
                 if std::arch::is_aarch64_feature_detected!("neon") {
-                    assert_eq!(unsafe { aarch64::dot_i4i8_neon(&w4, &x, n) }, reference, "neon i4 n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i4i8_neon(&w4, &x, n) },
+                        reference,
+                        "neon i4 n={n}"
+                    );
                 }
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
                     assert_eq!(

@@ -1,0 +1,27 @@
+BENCH build_ms=1824.487 scale=bench
+peregrine: [ram] avail 4.6 GB | resident 0.1 + KV 0.0 + stream 0.0 + slack 0.1 + cache 0.0 -> peak 0.1 GB
+BENCH load_resident_ms=36.596
+BENCH teacher_forcing_512 median_ms=3031.309
+BENCH generate_512x1_prefill median_ms=2964.367
+BENCH generate_512x32 median_ms=3290.542
+BENCH forward_hidden_chunked_256 median_ms=1323.052
+BENCH forward_hidden_stepwise_256 median_ms=2264.813
+BENCH generate_ctx64x16 median_ms=431.467
+BENCH generate_ctx256x16 median_ms=1465.833
+BENCH generate_ctx1024x16 median_ms=6888.286
+BENCH batched_attempt refused: step5: batched / concurrent serving (per-sequence indexer key caches have no multi-sequence counterpart yet) is not supported on this architecture
+peregrine: [ram] avail 4.2 GB | resident 0.0 + KV 0.0 + stream 0.2 + slack 0.1 + cache 0.4 -> peak 0.7 GB
+peregrine: [io] rings=4 sqpoll=off fixed_files=registered
+peregrine: [workingset] one token routes 0.01 GB of experts against a 0.39 GB cache (3302% of a pass) — recency alone can hold a pass; prefetch-protect off
+BENCH load_streamed_ms=17.795
+BENCH streamed_generate_256x16 median_ms=1532.674
+BENCH resident_eq_streamed=false
+BENCH resident_tokens=[3142, 1057, 1113, 470, 1057, 1113, 2365, 299, 3221, 322, 2641, 3556, 1744, 3872, 1422, 2045]
+BENCH streamed_tokens=[3142, 1057, 1113, 470, 1057, 1113, 2365, 299, 3221, 322, 2641, 3556, 1744, 3872, 1574, 1862]
+BENCH resident_repeat_eq=true
+BENCH streamed_repeat_eq=true
+BENCH teacher_forcing_first_diff=Some(269)
+BENCH hidden_first_diff=Some(263)
+BENCH hidden_diff_at_first max_abs=1.530e-2 scale=6.699e-1
+peregrine: [ram] avail 4.2 GB | resident 0.1 + KV 0.0 + stream 0.0 + slack 0.1 + cache 0.0 -> peak 0.1 GB
+BENCH demand_eq_resident=false

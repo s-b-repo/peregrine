@@ -1,7 +1,8 @@
 [package]
 name = "peregrine-cuda"
-version = "0.2.0"
+version = "0.2.9"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "GPU lane FFI to the validated ../c/backend_cuda.cu kernels (feature = cuda): nvcc for NVIDIA, hipify+hipcc for AMD ROCm"

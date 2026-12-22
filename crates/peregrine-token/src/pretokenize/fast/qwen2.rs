@@ -18,11 +18,11 @@ use super::cl100k_family::batch_masks;
 use super::cl100k_family::batch_masks_x86;
 use super::mask::{MaskScheme, MaskState};
 use super::{
-    decode_cp, is_ascii_ws, is_digit, is_letter, letter_end_at, scan_letters_from,
-    scan_newlines, scan_other_from,
+    decode_cp, is_ascii_ws, is_digit, is_letter, letter_end_at, scan_letters_from, scan_newlines,
+    scan_other_from,
 };
-use crate::pretokenize::unicode::{self, CharClass};
 use crate::pretokenize::Pretoken;
+use crate::pretokenize::unicode::{self, CharClass};
 
 pub(crate) struct Qwen2Scheme;
 
@@ -70,7 +70,10 @@ impl<'a> FastQwen2Pretokenizer<'a> {
     /// Resume iteration at a byte offset previously returned by [`Self::pos`].
     #[inline]
     pub fn with_pos(bytes: &'a [u8], pos: usize) -> Self {
-        Self { bytes, state: MaskState::new(pos) }
+        Self {
+            bytes,
+            state: MaskState::new(pos),
+        }
     }
 
     /// Current position as a byte offset into the input.
@@ -260,8 +263,7 @@ mod tests {
 
     /// The Qwen2 pattern verbatim — it contains no possessive quantifiers,
     /// so it runs directly under fancy-regex.
-    const QWEN2_REF_REGEX: &str =
-        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    const QWEN2_REF_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
     fn regex_tokens(s: &str) -> Vec<String> {
         let re = fancy_regex::Regex::new(QWEN2_REF_REGEX).unwrap();
@@ -407,9 +409,13 @@ mod tests {
                         recent.remove(0);
                     }
                     assert_eq!(
-                        fast_str, re_str,
+                        fast_str,
+                        re_str,
                         "Mismatch at token {token_idx} (byte ~{}).\n  fast:  {:?}\n  regex: {:?}\n  recent tokens: {:?}",
-                        re_match.start(), fast_str, re_str, recent
+                        re_match.start(),
+                        fast_str,
+                        re_str,
+                        recent
                     );
                 }
                 (None, None) => break,

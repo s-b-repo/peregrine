@@ -19,6 +19,7 @@ pub mod concurrent;
 pub mod devices;
 pub mod draftdist;
 pub mod dsa;
+pub mod engine_config;
 pub mod gdn;
 pub mod gpu;
 pub mod hyper;
@@ -83,6 +84,7 @@ pub use attention::{
     KvDtype, KvSpan, LayerKv, RowAttn, RowLayout,
 };
 pub use draftdist::DraftDist;
+pub use engine_config::{engine_config, EngineConfig};
 pub use iotune::{IoTuner, IowqCap};
 pub use lane::{Bias, BubbleTuner, LaneBalancer, LaneTimings, LaneTimingsAccum, Placement};
 pub use learn::{learn_mode, BanditScheduler, KnobArm, LearnMode, QAction, QScheduler, QState};

@@ -179,6 +179,7 @@ fn engine_generate(
         priority: Priority::Normal,
         class: peregrine_model::TokenClass::Prose,
         attribution: Some(Arc::clone(&attribution)),
+        json_object: false,
     })?;
     Ok((rx, attribution))
 }

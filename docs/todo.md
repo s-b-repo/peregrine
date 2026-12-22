@@ -173,6 +173,76 @@ benchmark, synthetic IO sweep, GDS probe, and checkpoint gate landed as scripts 
 every real-checkpoint/real-shard measurement — the dashboard above was regenerated from the
 checkboxes, which is how the stale §5/§12 headers (7/8, 4/7) were caught.*
 
+*2026-12-14 wave (+0 checkboxes, dashboard counts unchanged — from the
+[other-current-systems cross-read](research-other-systems-2026-12-14.md): llama.cpp,
+KTransformers, vLLM, SGLang, TensorRT-LLM, LMDeploy, the LMCache/Mooncake/Dynamo
+KV cluster, HOBBIT and PowerInfer-2, with TGI (archived 2026-03-21) and ExLlamaV2
+(archived) checked and rejected. The ranked residue, in the file's own terms:
+byte-priced speculation admission between `COLI_SPEC_CONF` and
+`COLI_SPEC_UNION_MAX` (vLLM adaptive verification + SGLang adaptive EMA, priced
+in marginal union bytes — output-neutral); segmented/ghost-admission warm cache
+(PowerInfer-2 regions + HOBBIT LHU + TinyLFU ghosts — lossless, offline replay
+first); selective+budgeted disk-KV promotion (HiCache/vLLM — lossless with
+recompute-tail); residency-gated O_DIRECT choice (llama.cpp #33698 crossover is
+rig-dependent, never hardcode it); and the shelved calibrated-int3 measurement
+night, which two independent allocation schemes (imatrix `--target-bpw`, EXL2
+minimax) now corroborate as the right next experiment — tooling already exists.
+HOBBIT's skip tier and KT's deferred/6-of-8 expert tricks are recorded as
+non-transfers (closed negatives). Full per-system verdicts, seams, kill tests
+and claims hygiene are in the linked page; no line-item opens or closes.*
+
+*2026-12-14 wave (implementation of the
+[other-current-systems cross-read](research-other-systems-2026-12-14.md);
+dashboard counts unchanged — 0 checkboxes closed, none opened). Six of the
+ranked items landed behind their gates, every one default-off and
+bit-identical when off, each carrying its own kill test:
+
+- **`COLI_SPEC_BYTEPRICE`** — byte-priced speculation: per-sequence acceptance
+  EMA prices each draft position `g` by `accept_ema^g` against the floor,
+  between the shipped `COLI_SPEC_CONF` floor and `COLI_SPEC_UNION_MAX`
+  ceiling. Depth-only, greedy stream bit-identical by the same construction
+  (`the_byteprice_gate_is_depth_only_and_changes_no_token`), counter on
+  `/metrics` `spec.byteprice_stops`.
+- **`COLI_CACHE_GHOST`** — segmented warm cache: first-touch experts are
+  probationary (evicted before proven residents), and a bounded ghost record
+  of evicted keys readmits a recurring expert hot on its second life. Lossless
+  admission change; victim ranking keeps `PIN_PRIORITY`, sweep, LFRU and joint
+  eviction untouched.
+- **`COLI_KV_STORE_MIN_DEMAND` / `_MAX_LOAD_TOKENS`** — selective, budgeted
+  disk-KV: persist only prefixes whose prompt head has been demanded twice,
+  cap restores and recompute the tail. Exact-token verification unchanged;
+  `kvstore.{lookups,misses,saves_skipped_demand,evictions,redemands_after_eviction}`
+  now on `/metrics` (the demand a bigger budget or smarter policy would serve).
+- **`COLI_DIRECT_AUTO`** — residency-gated O_DIRECT. llama.cpp's #33698 showed
+  the lane winning ~5× at working-set ≫ RAM and *losing* when page cache holds
+  it, with a rig-dependent crossover — so this encodes the shape
+  (`routed_expert_bytes / min(MemAvailable, cgroup)`), not their constant:
+  1.2 default, telemetry-first, explicit `COLI_DIRECT=1` still wins.
+- **`COLI_KV_DTYPE=f8`** — FP8-E4M3 KV latents, a quarter of the f32 cache.
+  Saturating encoder (±448, never NaN), RNE, exhaustive round-trip gate, and
+  an end-to-end fidelity test (`f8_kv_quarters_the_bytes_and_tracks_f32_closely`):
+  cosine > 0.95 absorb / 0.85 dense at fixtures. Token-changing, so the
+  flip-rate gate is named rather than assumed.
+- **`response_format: json_object`** — per-token JSON-object masking by a
+  dependency-free prefix automaton (hand-rolled, no new crate): invalid
+  continuations have probability zero, a closed document stops the run, and
+  `json_schema` is refused with a 400 rather than silently ignored.
+  Speculation is suppressed for a masked sequence (accept_run's unmasked argmax
+  would otherwise commit a token the constraint forbids), counted on
+  `/metrics`.
+
+Shipped alongside as instruments rather than knobs: **`COLI_DEAD_MEASURE`**
+(exact-zero SwiGLU fraction in the `calib-capture` sidecar — the gate that
+decides whether PowerInfer-2's two-phase sub-expert fetch is worth building)
+and **`peregrine-replay`** (offline graded-fetch threshold curves + LRU/LFU/
+sweep/ghost cache-policy replay over a weighted trace or a synthetic one).
+Running the mask found two real defects reading could not: the first token
+bypassed the mask entirely (prefill sampler was unwired), and the
+nothing-allowed fallback silently emitted an unconstrained token after a
+completed document. Still owed, unchanged: the calibrated mixed-bpw gate
+itself (needs a checkpoint this box lacks) and CacheBlend-style non-prefix KV
+reuse (MLA/RoPE unverified; measure prefix-hit rate first).
+
 ## Edge0 / DeepSelect follow-up (2026-09-17)
 
 This separately tracked follow-up does not revise the historical dashboard above.

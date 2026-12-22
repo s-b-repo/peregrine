@@ -1,5 +1,11 @@
 # Rust rewrite of colibrì: true CPU∥GPU∥SSD∥RAM concurrency
 
+> **Historical snapshot.** This design was written before implementation;
+> milestones and present-tense claims below describe the plan at writing
+> time, not current status. For what shipped, see
+> [Roadmap](roadmap.md) / [todo](todo.md); for current knobs and defaults,
+> [Configuration](configuration.md).
+
 > This is the design document for **peregrine** — the Rust spin-off of colibrì.
 > It is preserved as originally written; references to `rust/` map to this repo's
 > root and references to `c/` are to the upstream [colibrì](https://github.com/JustVugg/colibri)

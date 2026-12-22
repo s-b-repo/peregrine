@@ -289,8 +289,7 @@ fn parse_tokenizer_json(data: &[u8]) -> Result<TokenizerJson> {
 
 fn read_tokenizer_json(path: impl AsRef<Path>) -> Result<TokenizerJson> {
     let path = path.as_ref();
-    let data =
-        std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let data = std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
     parse_tokenizer_json(&data).with_context(|| format!("Failed to parse {}", path.display()))
 }
 
@@ -307,7 +306,6 @@ pub fn load_hf_slice(data: &[u8]) -> Result<HfTokenizer> {
         Ok(HfTokenizer::Bpe(build_bpe(&tj)?))
     }
 }
-
 
 /// Determine whether the tokenizer's normalizer is NFC (the only kind we
 /// support for ByteLevel BPE). Returns `true` for NFC, `false` for no
@@ -343,7 +341,9 @@ fn detect_pretokenizer_type(
 
     fn collect_split_regexes<'a>(pt: &'a PreTokenizerJson, out: &mut Vec<&'a str>) {
         if pt.kind == "Split"
-            && let Some(PatternJson { regex: Some(re), .. }) = &pt.pattern
+            && let Some(PatternJson {
+                regex: Some(re), ..
+            }) = &pt.pattern
         {
             out.push(re);
         }

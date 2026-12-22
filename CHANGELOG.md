@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file by [Release Please].
 
+## [0.2.9](https://github.com/s-b-repo/peregrine/compare/v0.2.8...v0.2.9) (2026-12-14)
+
+Reconciliation release. Tags `v0.2.1`–`v0.2.9` were created by two competing
+release workflows firing on every push to `main` (a reusable-workflow tagger
+and Release Please); the intervening versions contained only CI/dependency
+chore commits (`ci: add CodeQL analysis`, dependabot action/dependency bumps)
+and no functional changes, and the crate manifest stayed at 0.2.0 throughout.
+The reusable-workflow tagger and its orphaned release helpers are removed;
+Release Please is now the single release system. Versions in the manifest,
+`version.txt`, crate manifests and lockfile are reconciled to 0.2.9.
+
 ## [0.2.0](https://github.com/s-b-repo/peregrine/compare/v0.1.6...v0.2.0) (2026-12-05)
 
 
@@ -10,6 +21,10 @@ All notable changes to this project are documented in this file by [Release Plea
 * land the Qwen4 (`qwen4_exp`) architecture with AirLLM-style routed-expert streaming: only the experts each forward selects are read, one at a time, bounding peak expert RAM ([fc71c43](https://github.com/s-b-repo/peregrine/commit/fc71c43d21077af6a7b0ed90f5d9a37b38e1a88b))
 * add Step 5 Preview (StepFun, `model_type: step5`) support: the 3:1 sliding-window / Sparse-GQA schedule, the region-merge indexer, the sigmoid router with a selection-only correction bias, four dense FFN layers, and the single-stream forward with bit-identical chunked-prefill vs stepwise decode
 * keep the stacked branch's GLM-5.3-Flash (`glm5_next`) support, sPTC hosted tools (`--host-tool`) and the sharded tokenizer pool (`COLI_TOKENIZER_WORKERS`)
+
+## [0.1.6](https://github.com/s-b-repo/peregrine/compare/v0.1.5...v0.1.6)
+
+* **CI:** add automated releases + quality/security workflows (backfilled section; this release contained only that CI commit).
 
 ## [0.1.5](https://github.com/s-b-repo/peregrine/compare/v0.1.4...v0.1.5) (2026-11-29)
 

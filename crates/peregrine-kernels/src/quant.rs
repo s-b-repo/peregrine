@@ -12,7 +12,9 @@
 /// Scalar reference: quantize `x[0..I]` into `q[0..I]`, returning `(scale, sum_q)`.
 #[inline]
 pub fn qrow_i8_with_sum_scalar(x: &[f32], q: &mut [i8]) -> (f32, i32) {
-    debug_assert_eq!(x.len(), q.len());
+    // A real `assert!`, not `debug_assert!`: in release a length mismatch would
+    // otherwise silently truncate via `zip` while the scale covers the full row.
+    assert_eq!(x.len(), q.len(), "qrow_i8_with_sum_scalar: x and q length mismatch");
     let mut amax = 0.0f32;
     for &v in x {
         let a = v.abs();
