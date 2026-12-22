@@ -5,23 +5,14 @@
 use peregrine_core::Cfg;
 
 /// RMSNorm: `out[i] = x[i] * rsqrt(mean(x²) + eps) * w[i]`. Port of `rmsnorm`
-/// (`c/glm.c:1208`) — the sum of squares is accumulated in f64.
+/// (`c/glm.c:1208`) — accumulates sum-of-squares in `f64` via
+/// [`peregrine_kernels::rmsnorm_f32`] (AVX2+FMA on x86_64, `<= 1` ULP vs
+/// sequential `f64` scalar).
 pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
     // An empty row has no mean square to normalize by (0/0 = NaN); a norm
     // weight shorter than the row would index out of bounds. Both mean the
     // caller passed mismatched tensors, so leave `out` untouched.
-    let d = x.len();
-    if d == 0 || w.len() < d || out.len() < d {
-        return;
-    }
-    let mut ms = 0f64;
-    for &v in x {
-        ms += v as f64 * v as f64;
-    }
-    let r = 1.0 / ((ms / d as f64) as f32 + eps).sqrt();
-    for i in 0..d {
-        out[i] = x[i] * r * w[i];
-    }
+    peregrine_kernels::rmsnorm_f32(x, w, eps, out);
 }
 
 /// In-place RMSNorm — identical arithmetic to [`rmsnorm`] with `out == x`, but
@@ -29,18 +20,7 @@ pub fn rmsnorm(out: &mut [f32], x: &[f32], w: &[f32], eps: f32) {
 /// The sum of squares is accumulated over the whole row before any element is
 /// written, so reading and writing the same buffer is safe.
 pub fn rmsnorm_inplace(v: &mut [f32], w: &[f32], eps: f32) {
-    let d = v.len();
-    if d == 0 || w.len() < d {
-        return;
-    }
-    let mut ms = 0f64;
-    for &x in v.iter() {
-        ms += x as f64 * x as f64;
-    }
-    let r = 1.0 / ((ms / d as f64) as f32 + eps).sqrt();
-    for i in 0..d {
-        v[i] = v[i] * r * w[i];
-    }
+    peregrine_kernels::rmsnorm_inplace_f32(v, w, eps);
 }
 
 /// Classic LayerNorm (mean + variance, weight + bias) — used by the DSA indexer
@@ -111,8 +91,12 @@ pub fn siluf(x: f32) -> f32 {
 
 /// SwiGLU elementwise: `g[i] = silu(g[i]) * u[i]`, in place — the fused
 /// gate/up activation used by every MLP (`c/glm.c:3097`, etc.).
+/// Keeps exact libm `exp()` (vectorized `peregrine_kernels::silu_mul_f32` and
+/// `softmax_f32` remain opt-in because their Cody-Waite minimax `exp` differs
+/// by 4–12 ULP from libm).
 pub fn silu_mul(g: &mut [f32], u: &[f32]) {
-    for (gi, &ui) in g.iter_mut().zip(u) {
+    let n = g.len().min(u.len());
+    for (gi, &ui) in g[..n].iter_mut().zip(&u[..n]) {
         *gi = siluf(*gi) * ui;
     }
 }
@@ -164,6 +148,67 @@ impl RopeTable {
     pub fn pairs(&self) -> usize {
         self.inv.len()
     }
+
+    /// Fill `cos_out[..half]` and `sin_out[..half]` for position `pos`, so
+    /// callers rotating many heads at the same position compute `cos`/`sin`
+    /// once per position instead of once per head.
+    pub fn fill_cos_sin(&self, pos: usize, cos_out: &mut [f32], sin_out: &mut [f32]) {
+        let half = self.inv.len();
+        if half == 0 || cos_out.len() < half || sin_out.len() < half {
+            return;
+        }
+        let p = pos as f32;
+        for ((&inv, cs), sn) in self
+            .inv
+            .iter()
+            .zip(&mut cos_out[..half])
+            .zip(&mut sin_out[..half])
+        {
+            let ang = p * inv;
+            *cs = ang.cos();
+            *sn = ang.sin();
+        }
+    }
+}
+
+/// Apply interleaved RoPE using precomputed per-position `(cos, sin)` tables.
+/// Bit-identical to [`rope_interleave_with`]; uses a 256-float stack buffer so
+/// common head dimensions allocate nothing.
+pub fn rope_interleave_cs(v: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = cos.len().min(sin.len());
+    if half == 0 || v.len() < 2 * half {
+        return;
+    }
+    let mut stack = [0.0f32; 256];
+    let heap;
+    let inp: &[f32] = if 2 * half <= stack.len() {
+        stack[..2 * half].copy_from_slice(&v[..2 * half]);
+        &stack[..2 * half]
+    } else {
+        heap = v[..2 * half].to_vec();
+        &heap
+    };
+    for j in 0..half {
+        let (cs, sn) = (cos[j], sin[j]);
+        let (a, b) = (inp[2 * j], inp[2 * j + 1]);
+        v[j] = a * cs - b * sn;
+        v[half + j] = b * cs + a * sn;
+    }
+}
+
+/// Apply rotate-half ("neox") RoPE using precomputed per-position `(cos, sin)`
+/// tables. Bit-identical to [`rope_neox_with`].
+pub fn rope_neox_cs(v: &mut [f32], cos: &[f32], sin: &[f32]) {
+    let half = cos.len().min(sin.len());
+    if half == 0 || v.len() < 2 * half {
+        return;
+    }
+    for j in 0..half {
+        let (cs, sn) = (cos[j], sin[j]);
+        let (a, b) = (v[j], v[half + j]);
+        v[j] = a * cs - b * sn;
+        v[half + j] = b * cs + a * sn;
+    }
 }
 
 /// Interleaved RoPE on the first `qk_rope` lanes of `v` at position `pos`.
@@ -187,8 +232,9 @@ pub fn rope_neox_with(v: &mut [f32], pos: usize, table: &RopeTable) {
     if half == 0 || v.len() < 2 * half {
         return;
     }
+    let p = pos as f32;
     for (j, &inv) in table.inv.iter().enumerate() {
-        let ang = pos as f32 * inv;
+        let ang = p * inv;
         let (cs, sn) = (ang.cos(), ang.sin());
         let (a, b) = (v[j], v[half + j]);
         v[j] = a * cs - b * sn;
@@ -198,7 +244,8 @@ pub fn rope_neox_with(v: &mut [f32], pos: usize, table: &RopeTable) {
 
 /// [`rope_interleave`] against a precomputed [`RopeTable`] — the hot-path form.
 /// Rotating `2*pairs` lanes, this is bit-identical to the `powf`-per-call
-/// version (same frequencies, same order of operations).
+/// version (same frequencies, same order of operations). Uses a 256-float stack
+/// buffer with heap fallback only when `2*pairs > 256`.
 pub fn rope_interleave_with(v: &mut [f32], pos: usize, table: &RopeTable) {
     let half = table.inv.len();
     // A row shorter than the rotated span would leave the rotation half-applied
@@ -206,9 +253,18 @@ pub fn rope_interleave_with(v: &mut [f32], pos: usize, table: &RopeTable) {
     if half == 0 || v.len() < 2 * half {
         return;
     }
-    let inp: Vec<f32> = v[..2 * half].to_vec();
+    let mut stack = [0.0f32; 256];
+    let heap;
+    let inp: &[f32] = if 2 * half <= stack.len() {
+        stack[..2 * half].copy_from_slice(&v[..2 * half]);
+        &stack[..2 * half]
+    } else {
+        heap = v[..2 * half].to_vec();
+        &heap
+    };
+    let p = pos as f32;
     for (j, &inv) in table.inv.iter().enumerate() {
-        let ang = pos as f32 * inv;
+        let ang = p * inv;
         let (cs, sn) = (ang.cos(), ang.sin());
         let (a, b) = (inp[2 * j], inp[2 * j + 1]);
         v[j] = a * cs - b * sn;
@@ -383,5 +439,28 @@ mod tests {
             assert!((e_in - e_out).abs() < 1e-4, "pair {j}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn rope_cs_matches_with_including_heap_fallback_over_256() {
+        for qk in [8usize, 256, 260] {
+            let table = RopeTable::new(qk, 10000.0);
+            let half = table.pairs();
+            let orig: Vec<f32> = (0..qk).map(|k| (k as f32 * 0.13).sin()).collect();
+            let mut a = orig.clone();
+            let mut b = orig.clone();
+            rope_interleave_with(&mut a, 17, &table);
+            let mut cos = vec![0.0f32; half];
+            let mut sin = vec![0.0f32; half];
+            table.fill_cos_sin(17, &mut cos, &mut sin);
+            rope_interleave_cs(&mut b, &cos, &sin);
+            assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()));
+
+            let mut c = orig.clone();
+            let mut d = orig;
+            rope_neox_with(&mut c, 17, &table);
+            rope_neox_cs(&mut d, &cos, &sin);
+            assert!(c.iter().zip(&d).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
     }
 }

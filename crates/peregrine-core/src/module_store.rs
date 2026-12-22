@@ -58,13 +58,18 @@
 //! verification off is available ([`Verify::Skip`]) only because a caller
 //! that has just verified the same file at startup should not pay twice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
+use parking_lot::Mutex;
+use peregrine_io::Reactor;
 use serde_json::Value;
 
-use crate::safetensors::{SafeTensors, TensorInfo};
-use crate::Error;
+use crate::dtype::Dtype;
+use crate::safetensors::{convert_f32, SafeTensors, TensorInfo};
+use crate::sha256::Sha256;
+use crate::{Context, Error};
 
 /// Every `*.safetensors` file a store owns, with the role it plays.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,11 +183,21 @@ pub(crate) fn read_index(root: &Path) -> Result<Vec<IndexEntry>, Error> {
 /// `(Expert { group: "coding", key: "rust" }, Some(1))`;
 /// `base/embed.safetensors` is `(Base, None)`. A path inside no part directory
 /// is not a module-store path at all.
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains("..")
+        && !s.contains('\0')
+}
+
 fn classify(relative: &str) -> Option<(PartRole, Option<usize>)> {
     if let Some(rest) = relative.strip_prefix("experts/") {
         let (group, rest) = rest.split_once('/')?;
         let (key, file) = rest.split_once('/')?;
-        if group.is_empty() || key.is_empty() {
+        if !valid_segment(group) || !valid_segment(key) || !valid_segment(file) {
             return None;
         }
         let role = PartRole::Expert {
@@ -195,6 +210,9 @@ fn classify(relative: &str) -> Option<(PartRole, Option<usize>)> {
         return layer_of(file).map(|layer| (role, Some(layer)));
     }
     let rest = relative.strip_prefix("base/")?;
+    if !valid_segment(rest) {
+        return None;
+    }
     if rest == "embed.safetensors" || rest == "head.safetensors" || rest == "norm.safetensors" {
         return Some((PartRole::Base, None));
     }
@@ -220,21 +238,44 @@ pub struct ModuleStore {
     root: PathBuf,
     parts: Vec<Part>,
     indexes: Vec<SafeTensors>,
+    /// Single shared io_uring reactor for all parts (instead of one per part).
+    reactor: Option<Mutex<Reactor>>,
+    /// Parts already verified by [`Self::read_parts_session`].
+    verified: Mutex<HashSet<usize>>,
 }
 
 impl ModuleStore {
     /// Open the store at `root`, indexing every part listed in its
-    /// `manifest.json`.
-    ///
-    /// A part's own `*.json` (`base/base.json`, `experts/.../expert.json`) is
-    /// the store's format, not safetensors, so it is not indexed here; the
-    /// merged `manifest.json` is the complete list.
+    /// `manifest.json` without spawning one ring or O_DIRECT probe per part.
     pub fn open(root: &Path) -> Result<Self, Error> {
+        let canonical_root = root
+            .canonicalize()
+            .ctx(|| format!("canonicalize {}", root.display()))?;
         let entries = read_index(root)?;
         let mut parts = Vec::with_capacity(entries.len());
         let mut indexes = Vec::with_capacity(entries.len());
         for entry in entries {
-            let index = SafeTensors::open_single(&entry.path)?;
+            let link_meta = std::fs::symlink_metadata(&entry.path)
+                .ctx(|| format!("lstat {}", entry.path.display()))?;
+            if link_meta.file_type().is_symlink() {
+                return Err(Error::Format(format!(
+                    "store '{}': refusing symlink part '{}'",
+                    root.display(),
+                    entry.path.display()
+                )));
+            }
+            let canonical_part = entry
+                .path
+                .canonicalize()
+                .ctx(|| format!("canonicalize {}", entry.path.display()))?;
+            if !canonical_part.starts_with(&canonical_root) {
+                return Err(Error::Format(format!(
+                    "store '{}': part '{}' escapes store root",
+                    root.display(),
+                    entry.path.display()
+                )));
+            }
+            let index = SafeTensors::open_single_no_reactor(&canonical_part)?;
             parts.push(Part {
                 path: entry.path,
                 role: entry.role,
@@ -250,10 +291,22 @@ impl ModuleStore {
                 root.display()
             )));
         }
+        let reactor = match Reactor::new(256) {
+            Ok(r) => Some(Mutex::new(r)),
+            Err(e) => {
+                peregrine_io::note_advisory_err(
+                    "ModuleStore io_uring init (using threaded pread)",
+                    &e,
+                );
+                None
+            }
+        };
         Ok(Self {
             root: root.to_path_buf(),
             parts,
             indexes,
+            reactor,
+            verified: Mutex::new(HashSet::new()),
         })
     }
 
@@ -291,6 +344,45 @@ impl ModuleStore {
     /// The result is identical, bit for bit, to reading each tensor through
     /// [`SafeTensors::read_f32`] — which the certificates check, because a
     /// fast path that returns different numbers is not a fast path.
+    /// Read tensors named by `requests` (`(part index, tensor name)`),
+    /// verifying each touched part at most once per `ModuleStore` session.
+    /// Already-verified parts go straight through the cross-part batched lane.
+    pub fn read_parts_session(
+        &self,
+        requests: &[(usize, &str)],
+        threads: usize,
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let resolved = self.resolve_batch(requests)?;
+        let mut buffers = Self::alloc_buffers(&resolved)?;
+        let mut unverified_slots: Vec<usize> = Vec::new();
+        let mut batched_slots: Vec<usize> = Vec::new();
+        {
+            let verified = self.verified.lock();
+            for (slot, (part, _)) in resolved.iter().enumerate() {
+                if verified.contains(part) {
+                    batched_slots.push(slot);
+                } else {
+                    unverified_slots.push(slot);
+                }
+            }
+        }
+        if !unverified_slots.is_empty() {
+            let done_parts =
+                self.read_and_verify_once(&resolved, &unverified_slots, &mut buffers)?;
+            let mut verified = self.verified.lock();
+            for p in done_parts {
+                verified.insert(p);
+            }
+        }
+        if !batched_slots.is_empty() {
+            self.read_batched_cross_part(&resolved, &batched_slots, &mut buffers, threads)?;
+        }
+        self.convert_all(&resolved, &buffers)
+    }
+
     pub fn read_parts(
         &self,
         requests: &[(usize, &str)],
@@ -300,8 +392,38 @@ impl ModuleStore {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        // Resolve every request against its part's index first, so an unknown
-        // tensor or part is an error before any byte is read.
+        let resolved = self.resolve_batch(requests)?;
+        let mut buffers = Self::alloc_buffers(&resolved)?;
+        let all_slots: Vec<usize> = (0..resolved.len()).collect();
+        match verify {
+            Verify::Full => {
+                // Hash-once from the already-open fd while copying requested
+                // tensor spans in the same single pass (zero 2x read, zero TOCTOU).
+                let done_parts = self.read_and_verify_once(&resolved, &all_slots, &mut buffers)?;
+                let mut verified = self.verified.lock();
+                for p in done_parts {
+                    verified.insert(p);
+                }
+            }
+            Verify::Skip => {
+                self.read_batched_cross_part(&resolved, &all_slots, &mut buffers, threads)?;
+            }
+        }
+        self.convert_all(&resolved, &buffers)
+    }
+
+    fn alloc_buffers(resolved: &[(usize, TensorInfo)]) -> Result<Vec<Vec<u8>>, Error> {
+        let mut buffers = Vec::with_capacity(resolved.len());
+        for (_, info) in resolved {
+            let n = usize::try_from(info.nbytes).map_err(|e| {
+                Error::Format(format!("tensor '{}' nbytes overflows: {e}", info.name))
+            })?;
+            buffers.push(vec![0u8; n]);
+        }
+        Ok(buffers)
+    }
+
+    fn resolve_batch(&self, requests: &[(usize, &str)]) -> Result<Vec<(usize, TensorInfo)>, Error> {
         let mut resolved: Vec<(usize, TensorInfo)> = Vec::with_capacity(requests.len());
         for (part, name) in requests {
             let tensor = self.tensor(*part, name).ok_or_else(|| {
@@ -311,68 +433,213 @@ impl ModuleStore {
                     part
                 ))
             })?;
+            if tensor.dtype == Dtype::U8 {
+                return Err(Error::Format(format!(
+                    "read_parts on quantized (U8) tensor '{name}' — use read_f32"
+                )));
+            }
+            if tensor.dtype == Dtype::I64 {
+                return Err(Error::Format(format!(
+                    "read_parts on I64 tensor '{name}' — use read_i64"
+                )));
+            }
+            if !matches!(tensor.compression, crate::compress::Compression::None) {
+                return Err(Error::Format(format!(
+                    "read_parts '{name}': tensor is compressed — use read_one"
+                )));
+            }
             resolved.push((*part, tensor.clone()));
         }
-        if verify == Verify::Full {
-            self.verify_touched(&resolved)?;
-        }
-
-        // One read batch per part, in request order: a part is one file, so a
-        // request that spans the base and several experts is one batched
-        // submission per drive rather than one positioned read per tensor.
-        let mut out: Vec<Vec<f32>> = Vec::with_capacity(requests.len());
-        let mut cursor = 0usize;
-        while cursor < resolved.len() {
-            let part = resolved[cursor].0;
-            let mut end = cursor;
-            while end < resolved.len() && resolved[end].0 == part {
-                end += 1;
-            }
-            let index = &self.indexes[part];
-            let shard = 0usize;
-            let names: Vec<(usize, &str)> = (cursor..end)
-                .map(|slot| (shard, requests[slot].1))
-                .collect();
-            let values = index.read_many_f32(&names, threads)?;
-            out.extend(values);
-            cursor = end;
-        }
-        Ok(out)
+        Ok(resolved)
     }
 
-    /// Re-compute the SHA-256 of every file a set of tensors touches and
-    /// refuse the request on any mismatch, naming the file and both digests.
-    fn verify_touched(&self, touched: &[(usize, TensorInfo)]) -> Result<(), Error> {
-        let mut parts: BTreeMap<usize, ()> = BTreeMap::new();
-        for (part, _) in touched {
-            parts.insert(*part, ());
+    /// Stream each touched open part file once: compute SHA-256 over the exact
+    /// bytes being copied into `buffers[slot]` for every requested span.
+    fn read_and_verify_once(
+        &self,
+        resolved: &[(usize, TensorInfo)],
+        slots: &[usize],
+        buffers: &mut [Vec<u8>],
+    ) -> Result<Vec<usize>, Error> {
+        let mut by_part: BTreeMap<usize, Vec<(usize, u64, u64)>> = BTreeMap::new();
+        for &slot in slots {
+            let (part, ref info) = resolved[slot];
+            let end = info.off.checked_add(info.nbytes as u64).ok_or_else(|| {
+                Error::Format(format!("tensor '{}' range overflows", info.name))
+            })?;
+            by_part.entry(part).or_default().push((slot, info.off, end));
         }
-        for part in parts.keys() {
-            let meta = &self.parts[*part];
-            if meta.bytes == 0
-                || std::fs::metadata(&meta.path).map(|m| m.len()).unwrap_or(0) != meta.bytes
-            {
+        let mut chunk = vec![0u8; 1 << 20];
+        let mut verified_parts = Vec::with_capacity(by_part.len());
+        for (part, spans) in by_part {
+            let meta = &self.parts[part];
+            let file = self.indexes[part].file_at(0).ok_or_else(|| {
+                Error::Format(format!("store '{}': part {part} has no open file", self.root.display()))
+            })?;
+            let fsz = file
+                .metadata()
+                .ctx(|| format!("stat {}", meta.path.display()))?
+                .len();
+            if meta.bytes == 0 || fsz != meta.bytes {
                 return Err(Error::Format(format!(
-                    "store '{}': '{}' is {} bytes, the index records {}",
+                    "store '{}': '{}' is {fsz} bytes, the index records {}",
                     self.root.display(),
                     meta.path.display(),
-                    std::fs::metadata(&meta.path).map(|m| m.len()).unwrap_or(0),
                     meta.bytes
                 )));
             }
-            let (digest, hashed_bytes) = crate::sha256::sha256_file_hex(&meta.path)
-                .map_err(|e| Error::Format(format!("{}: {e}", meta.path.display())))?;
+            for &(_, _, end) in &spans {
+                if end > fsz {
+                    return Err(Error::Format(format!(
+                        "store '{}': span end {end} exceeds '{}' length {fsz}",
+                        self.root.display(),
+                        meta.path.display()
+                    )));
+                }
+            }
+            let mut hasher = Sha256::new();
+            let mut pos = 0u64;
+            while pos < fsz {
+                let want = ((fsz - pos) as usize).min(chunk.len());
+                let n = std::os::unix::fs::FileExt::read_at(file, &mut chunk[..want], pos)
+                    .map_err(|e| Error::Format(format!("{}: {e}", meta.path.display())))?;
+                if n == 0 {
+                    return Err(Error::Format(format!(
+                        "store '{}': '{}' hit EOF at {pos} of {fsz} bytes",
+                        self.root.display(),
+                        meta.path.display()
+                    )));
+                }
+                let chunk_end = pos + n as u64;
+                hasher.update(&chunk[..n]);
+                for &(slot, off, end) in &spans {
+                    if end > pos && off < chunk_end {
+                        let lo = off.max(pos);
+                        let hi = end.min(chunk_end);
+                        let src_lo = (lo - pos) as usize;
+                        let src_hi = (hi - pos) as usize;
+                        let dst_lo = (lo - off) as usize;
+                        let dst_hi = (hi - off) as usize;
+                        buffers[slot][dst_lo..dst_hi].copy_from_slice(&chunk[src_lo..src_hi]);
+                    }
+                }
+                pos = chunk_end;
+            }
+            let digest = hasher.finalize_hex();
             if digest != meta.sha256 {
                 return Err(Error::Format(format!(
-                    "store '{}': '{}' ({hashed_bytes} bytes) hashes to {digest} but the index records \
+                    "store '{}': '{}' ({pos} bytes) hashes to {digest} but the index records \
                      {} — refusing to serve a weight that is not the weight that was written",
                     self.root.display(),
                     meta.path.display(),
                     meta.sha256
                 )));
             }
+            verified_parts.push(part);
+        }
+        Ok(verified_parts)
+    }
+
+    /// True cross-part batched read: submits all requested spans across every
+    /// part in a single `Reactor::read_many` (or `pread_many_threaded`).
+    fn read_batched_cross_part(
+        &self,
+        resolved: &[(usize, TensorInfo)],
+        slots: &[usize],
+        buffers: &mut [Vec<u8>],
+        threads: usize,
+    ) -> Result<(), Error> {
+        let mut sorted = slots.to_vec();
+        sorted.sort_unstable();
+        let mut progress: Vec<(usize, std::os::unix::io::RawFd, u64, usize, usize, String)> =
+            Vec::with_capacity(sorted.len());
+        for &slot in &sorted {
+            let (part, ref info) = resolved[slot];
+            let fd = self.indexes[part]
+                .file_at(0)
+                .ok_or_else(|| Error::Format(format!("part {part} has no open file")))?
+                .as_raw_fd();
+            let want = usize::try_from(info.nbytes).map_err(|e| {
+                Error::Format(format!("tensor '{}' nbytes overflows: {e}", info.name))
+            })?;
+            progress.push((slot, fd, info.off, 0usize, want, info.name.clone()));
+        }
+        // Loop to complete legal short reads (each pass submits only incomplete tails).
+        while progress.iter().any(|p| p.3 < p.4) {
+            let mut active_indices: Vec<usize> = Vec::new();
+            let mut slice_ptrs: Vec<(std::os::unix::io::RawFd, u64, &mut [u8])> = Vec::new();
+            let mut cursor = 0usize;
+            let mut rest: &mut [Vec<u8>] = buffers;
+            for (pi, &(slot, fd, off, done, want, _)) in progress.iter().enumerate() {
+                let skip = slot - cursor;
+                let (_before, after) = rest.split_at_mut(skip);
+                let (head, tail) = after.split_at_mut(1);
+                if done < want {
+                    active_indices.push(pi);
+                    slice_ptrs.push((fd, off + done as u64, &mut head[0][done..want]));
+                }
+                rest = tail;
+                cursor = slot + 1;
+            }
+            let mut reqs: Vec<peregrine_io::ReadReq<'_>> = slice_ptrs
+                .into_iter()
+                .enumerate()
+                .map(|(k, (fd, offset, buf))| peregrine_io::ReadReq {
+                    fd,
+                    offset,
+                    buf,
+                    tag: k as u64,
+                })
+                .collect();
+            let results = match self.reactor.as_ref() {
+                Some(r) => r
+                    .lock()
+                    .read_many(&mut reqs)
+                    .ctx(|| "ModuleStore batched io_uring read".to_string())?,
+                None => peregrine_io::pread_many_threaded(&mut reqs, threads.max(1)),
+            };
+            for (k, &pi) in active_indices.iter().enumerate() {
+                let got = results.get(k).copied().unwrap_or(-1);
+                let (_, _, _, done, want, ref name) = progress[pi];
+                let remaining = want - done;
+                if got < 0 {
+                    return Err(Error::Format(format!(
+                        "batched read of '{name}' returned error {got}"
+                    )));
+                }
+                if got == 0 {
+                    return Err(Error::Format(format!(
+                        "batched read of '{name}' hit EOF after {done} of {want} bytes"
+                    )));
+                }
+                let n = usize::try_from(got)
+                    .ok()
+                    .filter(|&n| n <= remaining)
+                    .ok_or_else(|| {
+                        Error::Format(format!(
+                            "batched read of '{name}' returned invalid count {got} for {remaining} remaining bytes"
+                        ))
+                    })?;
+                progress[pi].3 += n;
+            }
         }
         Ok(())
+    }
+
+    fn convert_all(
+        &self,
+        resolved: &[(usize, TensorInfo)],
+        buffers: &[Vec<u8>],
+    ) -> Result<Vec<Vec<f32>>, Error> {
+        let mut out = Vec::with_capacity(resolved.len());
+        for (slot, (_, info)) in resolved.iter().enumerate() {
+            let n = usize::try_from(info.numel)
+                .map_err(|e| Error::Format(format!("tensor '{}' numel overflows: {e}", info.name)))?;
+            let mut values = vec![0.0f32; n];
+            convert_f32(info.dtype, &buffers[slot], &mut values)?;
+            out.push(values);
+        }
+        Ok(out)
     }
 
     /// Read one tensor through the flat reader, for the certificates:
@@ -385,8 +652,9 @@ impl ModuleStore {
                 part
             ))
         })?;
-        let count = tensor.uncompressed_nbytes / 4;
-        let mut out = vec![0.0f32; count.max(0) as usize];
+        let count = usize::try_from(tensor.numel)
+            .map_err(|e| Error::Format(format!("tensor '{name}' numel overflows: {e}")))?;
+        let mut out = vec![0.0f32; count];
         self.indexes[part].read_f32(name, &mut out[..])?;
         Ok(out)
     }
@@ -676,6 +944,79 @@ mod tests {
             .err()
             .ok_or_else(|| Error::Format("an unknown tensor was read".into()))?;
         assert!(format!("{error:?}").contains("not-a-tensor"));
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn classify_rejects_path_traversal() {
+        assert!(classify("base/layer-000.safetensors").is_some());
+        assert!(classify("experts/coding/rust/layer-001.safetensors").is_some());
+        assert!(classify("experts/../base/layer-000.safetensors").is_none());
+        assert!(classify("experts/coding/../layer-000.safetensors").is_none());
+        assert!(classify("experts/coding/rust/../../x.safetensors").is_none());
+        assert!(classify("experts/coding/a\\b/layer-000.safetensors").is_none());
+        assert!(classify("base/../base/embed.safetensors").is_none());
+        assert!(classify("experts/./rust/probe.safetensors").is_none());
+    }
+
+    #[test]
+    fn read_one_and_read_parts_handle_bf16_and_f16() -> Result<(), Error> {
+        use crate::dtype::f32_to_f16;
+        use crate::safetensors::test_support::{bf16_bytes, write_safetensors_named, Blob};
+        let dir = tmpdir("bf16_f16");
+        let base_dir = dir.join("base");
+        std::fs::create_dir_all(&base_dir)?;
+        let vals = [1.0f32, -2.5, 3.0, 0.5, -1.25];
+        let f16_raw: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| f32_to_f16(v).to_le_bytes())
+            .collect();
+        write_safetensors_named(
+            &base_dir,
+            "layer-000.safetensors",
+            &[
+                Blob {
+                    name: "w_bf16",
+                    dtype: "BF16",
+                    shape: vec![5],
+                    bytes: bf16_bytes(&vals),
+                },
+                Blob {
+                    name: "w_f16",
+                    dtype: "F16",
+                    shape: vec![5],
+                    bytes: f16_raw,
+                },
+            ],
+        )?;
+        let path = base_dir.join("layer-000.safetensors");
+        let (sha256, bytes) = crate::sha256::sha256_file_hex(&path)?;
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "format": "unifur-modules/1",
+                "files": [{
+                    "path": "base/layer-000.safetensors",
+                    "role": "base",
+                    "layer": 0,
+                    "sha256": sha256,
+                    "bytes": bytes
+                }]
+            }))?,
+        )?;
+        let store = ModuleStore::open(&dir)?;
+        let bf = store.read_one(0, "w_bf16")?;
+        let hf = store.read_one(0, "w_f16")?;
+        assert_eq!(bf, vals);
+        assert_eq!(hf, vals);
+        let batch = store.read_parts(&[(0, "w_bf16"), (0, "w_f16")], Verify::Full, 2)?;
+        assert_eq!(batch[0], bf);
+        assert_eq!(batch[1], hf);
+        let sess = store.read_parts_session(&[(0, "w_bf16"), (0, "w_f16")], 2)?;
+        assert_eq!(sess, batch);
+        let sess2 = store.read_parts_session(&[(0, "w_bf16"), (0, "w_f16")], 2)?;
+        assert_eq!(sess2, batch);
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }

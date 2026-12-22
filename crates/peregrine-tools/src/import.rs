@@ -657,17 +657,21 @@ fn qwen4_write_ple(
     outdir: &Path,
     rep: &mut ImportReport,
 ) -> Result<(), Error> {
-    use crate::stwrite::{write_streaming, PieceMeta};
-    use std::io::{Seek, SeekFrom, Write};
+    use crate::stwrite::{write_streaming, PieceMeta, COPY_CHUNK};
+    use std::io::{Read, Seek, SeekFrom, Write};
     let name = format!("{}.ngram_embedding.weight", plan.prefix);
     let path = outdir.join(format!("model-ple-{}.safetensors", plan.prefix));
     let spool_path = path.with_extension("scales.part");
-    let mut spool = std::fs::OpenOptions::new()
+    let spool_cap = (plan.rows.max(0) as u64)
+        .saturating_mul(4)
+        .clamp(1, COPY_CHUNK as u64) as usize;
+    let spool_file = std::fs::OpenOptions::new()
         .create_new(true)
         .read(true)
         .write(true)
         .open(&spool_path)?;
     std::fs::remove_file(&spool_path)?;
+    let mut spool = std::io::BufWriter::with_capacity(spool_cap, spool_file);
     let pieces = [
         PieceMeta {
             name: name.clone(),
@@ -694,11 +698,19 @@ fn qwen4_write_ple(
         |piece, output| {
             if piece == 1 {
                 spool.seek(SeekFrom::Start(0))?;
-                std::io::copy(&mut spool, output)?;
+                let mut copy_buf = vec![0u8; spool_cap];
+                loop {
+                    let n = spool.get_mut().read(&mut copy_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    output.write_all(&copy_buf[..n])?;
+                }
                 return Ok(());
             }
             let chunk_rows = (262144 / plan.cols).max(1);
             let mut dense = vec![0f32; (chunk_rows * plan.cols) as usize];
+            let mut scale_bytes = Vec::with_capacity(chunk_rows as usize * 4);
             for (source, rows) in &plan.shards {
                 let mut row = 0;
                 while row < *rows {
@@ -712,8 +724,11 @@ fn qwen4_write_ple(
                     }
                     let (packed, scales) = quant_i8(values, count as usize, plan.cols as usize);
                     output.write_all(&packed)?;
-                    let bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    spool.write_all(&bytes)?;
+                    scale_bytes.clear();
+                    for v in &scales {
+                        scale_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    spool.write_all(&scale_bytes)?;
                     row += count;
                 }
             }
@@ -771,7 +786,10 @@ fn qwen4_write_experts(
         )))?
     ];
     let projections: &[&str] = if gate_up { &["gate", "up"] } else { &["down"] };
+    let mut pending_scales: Vec<(String, Vec<i64>, Vec<u8>)> =
+        Vec::with_capacity(projections.len());
     for expert in 0..cfg.n_experts {
+        pending_scales.clear();
         for (part, projection) in projections.iter().enumerate() {
             let offset = (expert * projections.len() as i64 + part as i64) * count;
             st.read_slice_f32(name, offset, count, &mut dense)?;
@@ -784,14 +802,17 @@ fn qwen4_write_experts(
             let output = format!("{prefix}.{expert}.{projection}_proj.weight");
             rep.imported_int4 += 1;
             rep.bytes_out += (packed.len() + scales.len() * 4) as u64;
-            writer.push(&output, "U8", vec![rows, (cols + 1) / 2], packed)?;
-            writer.push(
-                &format!("{output}.qs"),
-                "F32",
-                vec![rows],
-                scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            )?;
+            writer.push_no_flush(&output, "U8", vec![rows, (cols + 1) / 2], packed);
+            let mut s_bytes = Vec::with_capacity(scales.len() * 4);
+            for v in &scales {
+                s_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            pending_scales.push((format!("{output}.qs"), vec![rows], s_bytes));
         }
+        for (qs_name, qs_shape, s_bytes) in pending_scales.drain(..) {
+            writer.push_no_flush(&qs_name, "F32", qs_shape, s_bytes);
+        }
+        writer.flush_if_full()?;
     }
     Ok(())
 }
@@ -805,23 +826,16 @@ fn read_dense_dequant(st: &SafeTensors, name: &str, shape: &[i64]) -> Result<Vec
     let mut dense = vec![0f32; numel];
     st.read_f32(name, &mut dense)?;
     let scale_name = format!("{name}_scale_inv");
-    if !st.has(&scale_name) {
+    let Some(scale_info) = st.find(&scale_name) else {
         return Ok(dense);
-    }
+    };
     let (&[o, i], true) = (shape, shape.len() == 2) else {
         return Err(Error::Format(format!(
             "'{name}': carries FP8 block scales but its shape {shape:?} is not a 2-D matrix"
         )));
     };
     let (o, i) = (o.max(0) as usize, i.max(0) as usize);
-    let st_shape = match st.tensors().iter().find(|t| t.name == scale_name) {
-        Some(t) => t.shape.clone(),
-        None => {
-            return Err(Error::Format(format!(
-                "'{scale_name}': present by `has` but absent from the index — corrupt header"
-            )))
-        }
-    };
+    let st_shape = &scale_info.shape;
     let (&[so, si], true) = (st_shape.as_slice(), st_shape.len() == 2) else {
         return Err(Error::Format(format!(
             "'{scale_name}': expected a 2-D block-scale tensor, got {st_shape:?}"
@@ -946,12 +960,65 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
         .collect();
     let qwen4_tensors = qwen4.as_ref().map(qwen4_contract).transpose()?;
 
-    let meta: Vec<(String, Vec<i64>)> = st
+    // Order non-experts first in source order, and group routed experts by
+    // (layer, expert, EXPERT_REGION_ORDER) so gate/up/down weights abut and
+    // their .qs scales abut.
+    struct ImportMeta {
+        name: String,
+        shape: Vec<i64>,
+        sort_key: (u8, usize, usize, usize, String, usize),
+    }
+    let mut meta: Vec<ImportMeta> = st
         .tensors()
         .iter()
-        .map(|t| (t.name.clone(), t.shape.clone()))
+        .enumerate()
+        .map(|(orig_idx, t)| {
+            let sort_key = if qwen4.is_some() {
+                (0u8, 0usize, 0usize, 0usize, String::new(), orig_idx)
+            } else {
+                let renamed = if glm5next {
+                    glm5next_rename(&t.name)
+                } else {
+                    Some(t.name.clone())
+                };
+                match renamed
+                    .as_deref()
+                    .and_then(crate::requant::expert_coords)
+                {
+                    Some((l, e)) => {
+                        let out_ref = renamed.as_deref().unwrap_or(t.name.as_str());
+                        let (rank, suffix) = crate::stwrite::expert_region_rank(out_ref);
+                        (1u8, l, e, rank, suffix.to_string(), orig_idx)
+                    }
+                    None => (0u8, 0usize, 0usize, 0usize, String::new(), orig_idx),
+                }
+            };
+            ImportMeta {
+                name: t.name.clone(),
+                shape: t.shape.clone(),
+                sort_key,
+            }
+        })
         .collect();
-    for (name, shape) in &meta {
+    meta.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+
+    let mut current_expert: Option<(usize, usize)> = None;
+    let mut pending_expert_scales: Vec<(String, Vec<i64>, Vec<u8>)> = Vec::new();
+    let flush_expert = |w: &mut ShardWriter,
+                        pending: &mut Vec<(String, Vec<i64>, Vec<u8>)>|
+     -> Result<(), Error> {
+        if !pending.is_empty() {
+            for (qs_name, qs_shape, s_bytes) in pending.drain(..) {
+                w.push_no_flush(&qs_name, "F32", qs_shape, s_bytes);
+            }
+            w.flush_if_full()?;
+        }
+        Ok(())
+    };
+
+    for entry in &meta {
+        let name = &entry.name;
+        let shape = &entry.shape;
         rep.tensors_total += 1;
         rep.bytes_in += st.uncompressed_nbytes(name).unwrap_or(0).max(0) as u64;
         // Resolve the output name and family per contract.
@@ -999,6 +1066,11 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
             Family::SkipScale => continue,
             _ => {}
         }
+        let coords = crate::requant::expert_coords(&out_name);
+        if coords != current_expert {
+            flush_expert(&mut w, &mut pending_expert_scales)?;
+            current_expert = coords;
+        }
         // One dense read covers every family: `read_f32` widens bf16/f16/fp8
         // exactly, and `read_dense_dequant` folds FP8 block scales back in.
         let dense = read_dense_dequant(&st, name, shape)?;
@@ -1025,25 +1097,41 @@ pub fn import_hf(indir: &Path, outdir: &Path, shard_bytes: u64) -> Result<Import
                 };
                 *count += 1;
                 rep.bytes_out += (q.len() + s.len() * 4) as u64;
-                w.push(&out_name, "U8", vec![o as i64, out_cols], q)?;
-                let s_bytes: Vec<u8> = s.iter().flat_map(|v| v.to_le_bytes()).collect();
-                w.push(
-                    &format!("{out_name}.qs"),
-                    "F32",
-                    vec![s.len() as i64],
-                    s_bytes,
-                )?;
+                let mut s_bytes = Vec::with_capacity(s.len() * 4);
+                for v in &s {
+                    s_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                if coords.is_some() {
+                    w.push_no_flush(&out_name, "U8", vec![o as i64, out_cols], q);
+                    pending_expert_scales.push((
+                        format!("{out_name}.qs"),
+                        vec![s.len() as i64],
+                        s_bytes,
+                    ));
+                } else {
+                    w.push_no_flush(&out_name, "U8", vec![o as i64, out_cols], q);
+                    w.push_no_flush(&format!("{out_name}.qs"), "F32", vec![s.len() as i64], s_bytes);
+                    w.flush_if_full()?;
+                }
             }
             Family::Float => {
                 // Original shape preserved — conv1d stays 3-D.
                 rep.imported_float += 1;
                 rep.bytes_out += (dense.len() * 4) as u64;
-                let bytes: Vec<u8> = dense.iter().flat_map(|v| v.to_le_bytes()).collect();
-                w.push(&out_name, "F32", shape.clone(), bytes)?;
+                let mut bytes = Vec::with_capacity(dense.len() * 4);
+                for v in &dense {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                if coords.is_some() {
+                    w.push_no_flush(&out_name, "F32", shape.clone(), bytes);
+                } else {
+                    w.push(&out_name, "F32", shape.clone(), bytes)?;
+                }
             }
             Family::SkipVisual | Family::SkipScale => {}
         }
     }
+    flush_expert(&mut w, &mut pending_expert_scales)?;
     w.flush()?;
 
     // Same rule as requantize: shards alone are not a model. The HF config is
@@ -2475,6 +2563,22 @@ mod tests {
             !st.has("model.language_model.embed_tokens.weight"),
             "no language_model stem survives"
         );
+        // Routed expert regions must form the two abutting runs in
+        // EXPERT_REGION_ORDER (weights then scales).
+        {
+            let prefix = "model.layers.1.mlp.experts.0.";
+            let mut prev_end: Option<(usize, u64)> = None;
+            for suffix in crate::stwrite::EXPERT_REGION_ORDER {
+                let info = st
+                    .find(&format!("{prefix}{suffix}"))
+                    .ok_or_else(|| Error::Format(format!("{prefix}{suffix} missing")))?;
+                if let Some((fidx, end)) = prev_end {
+                    assert_eq!(info.file_idx, fidx, "{prefix}{suffix} same shard");
+                    assert_eq!(info.off, end, "{prefix}{suffix} abutting EXPERT_REGION_ORDER");
+                }
+                prev_end = Some((info.file_idx, info.off + info.nbytes as u64));
+            }
+        }
 
         let mut m = peregrine_model::Model::load(&out)?;
         let mut greedy = peregrine_model::Sampler::new(0.0, 0.9, 1);

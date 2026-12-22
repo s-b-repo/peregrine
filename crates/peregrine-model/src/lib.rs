@@ -38,6 +38,7 @@ pub mod predeval;
 pub mod predict;
 pub mod qwen4;
 pub mod ram;
+pub mod remote;
 pub mod rlm;
 pub mod router;
 pub mod sample;
@@ -92,7 +93,7 @@ pub use math::{
 pub use mlp::{moe_forward, Mlp, MoeCfg};
 pub use model::{
     accept_run, accept_run_sampled, io_rings, kv_dtype, lookahead_issued, save_automaton,
-    save_macrostates, KvExport, KvLayerExport, Model, SeqKv, Verified,
+    save_macrostates, KvExport, KvLayerExport, Model, PrefixCheckpoint, SeqKv, Verified,
 };
 pub use mtp::{speculative_sample, speculative_sample_at};
 pub use ngram::NgramDrafter;
@@ -144,6 +145,9 @@ pub fn startup_banner() -> String {
         topo.logical_cpus,
         topo.numa.len().max(1)
     );
+    if let Some(h) = peregrine_io::topo::hybrid_cores() {
+        s.push_str(&format!(", {}P+{}E hybrid", h.p_cores.len(), h.e_cores.len()));
+    }
     // The GPU half is cfg-split rather than absent off-CUDA: "not built" is a
     // fact worth printing, and it is the one people misread as "no GPU here".
     #[cfg(feature = "cuda")]

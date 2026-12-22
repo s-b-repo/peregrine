@@ -10,11 +10,20 @@
 //! dequantized) bytes also keeps the RAM footprint small (docs/todo.txt "quantized RAM
 //! cache").
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::Bytes;
+
+/// Guard against corrupt frame headers inflating memory before decode fails.
+const MAX_REGION_BYTES: usize = 1 << 30;
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+}
 
 /// One expert's streamed bytes: `(weight, scale)` for each of gate, up, down —
 /// exactly what the I/O lane reads and hands to `rebuild`. Each region is a
@@ -62,10 +71,33 @@ impl CompressedSlab {
     /// re-streams from disk — a miss is the correct degradation.
     pub fn materialize(&self) -> Option<ExpertSlab> {
         let decode = |i: usize| -> Option<Bytes> {
-            match zstd::stream::decode_all(&self.six[i][..]) {
-                Ok(v) if v.len() == self.orig_lens[i] => Some(Bytes::from(v)),
-                _ => None,
+            let want = self.orig_lens[i];
+            if want > MAX_REGION_BYTES {
+                return None;
             }
+            if want == 0 {
+                let empty = ZSTD_DECOMPRESSOR.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if slot.is_none() {
+                        *slot = zstd::bulk::Decompressor::new().ok();
+                    }
+                    let dec = slot.as_mut()?;
+                    let mut probe = [0u8; 1];
+                    matches!(dec.decompress_to_buffer(&self.six[i], &mut probe[..]), Ok(0))
+                        .then_some(())
+                })?;
+                let () = empty;
+                return Some(Bytes::from(Vec::new()));
+            }
+            let raw = ZSTD_DECOMPRESSOR.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = zstd::bulk::Decompressor::new().ok();
+                }
+                let dec = slot.as_mut()?;
+                dec.decompress(&self.six[i], want).ok()
+            })?;
+            (raw.len() == want).then(|| Bytes::from(raw))
         };
         Some([
             (decode(0)?, decode(1)?),
@@ -80,25 +112,32 @@ impl CompressedSlab {
     }
 }
 
-/// Compress each of a slab's six regions. Returns `None` on a codec failure
-/// (the caller then stores the raw slab).
+/// Compress each of a slab's six regions using a thread-local zstd `CCtx`.
+/// Returns `None` on a codec failure (the caller then stores the raw slab).
 fn encode_slab(s: &ExpertSlab) -> Option<CompressedSlab> {
-    let mut six: [Vec<u8>; 6] = Default::default();
-    let mut orig: [usize; 6] = [0; 6];
-    let mut idx = 0usize;
-    for (w, sc) in s.iter() {
-        let ew = zstd::stream::encode_all(&w[..], 3).ok()?;
-        orig[idx] = w.len();
-        six[idx] = ew;
-        idx += 1;
-        let es = zstd::stream::encode_all(&sc[..], 3).ok()?;
-        orig[idx] = sc.len();
-        six[idx] = es;
-        idx += 1;
-    }
-    Some(CompressedSlab {
-        six,
-        orig_lens: orig,
+    ZSTD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(3).ok();
+        }
+        let comp = slot.as_mut()?;
+        let mut six: [Vec<u8>; 6] = Default::default();
+        let mut orig: [usize; 6] = [0; 6];
+        let mut idx = 0usize;
+        for (w, sc) in s.iter() {
+            let ew = comp.compress(&w[..]).ok()?;
+            orig[idx] = w.len();
+            six[idx] = ew;
+            idx += 1;
+            let es = comp.compress(&sc[..]).ok()?;
+            orig[idx] = sc.len();
+            six[idx] = es;
+            idx += 1;
+        }
+        Some(CompressedSlab {
+            six,
+            orig_lens: orig,
+        })
     })
 }
 
@@ -106,13 +145,11 @@ fn encode_slab(s: &ExpertSlab) -> Option<CompressedSlab> {
 /// `Compressed` shrinks resident footprint at the cost of one zstd decode per
 /// hit; the choice per slot is fixed at admission time by `COLI_CACHE_COMPRESS`.
 /// Callers never observe the difference — [`WarmCache::get`] materializes a
-/// byte-identical [`ExpertSlab`] either way, and [`WarmCache::get_hit`] hands
-/// the refcounted frames out for the caller to materialize off the lock.
-/// `Raw` is boxed so the enum stays pointer-sized next to the `Arc` variant
-/// (an inline `ExpertSlab` is ~288 bytes of `Bytes` headers); slots are
-/// long-lived, so the one admission-time allocation is noise.
+/// byte-identical [`ExpertSlab`] either way, [`WarmCache::get_hit_arc`] hands
+/// out a single `Arc` clone with zero allocation, and [`WarmCache::get_hit`]
+/// remains for legacy callers expecting `Box<ExpertSlab>`.
 enum SlotBytes {
-    Raw(Box<ExpertSlab>),
+    Raw(Arc<ExpertSlab>),
     Compressed(Arc<CompressedSlab>),
 }
 
@@ -121,22 +158,32 @@ enum SlotBytes {
 /// compressed frames — decoded on a CPU worker, not on the I/O lane under the
 /// cache lock. Byte-identical to [`WarmCache::get`] either way.
 pub enum CacheHit {
-    /// Boxed for the same size-parity reason as `SlotBytes::Raw` — the box is
-    /// the clone [`WarmCache::get_hit`] hands out, not an extra copy.
+    /// Legacy boxed variant kept for downstream compatibility; prefer
+    /// [`WarmCache::get_hit_arc`] to avoid the per-hit `Box` allocation.
     Raw(Box<ExpertSlab>),
     Compressed(Arc<CompressedSlab>),
 }
 
+/// Allocation-free warm-cache hit returned by [`WarmCache::get_hit_arc`]:
+/// one `Arc` refcount bump under the cache lock for both raw and compressed slots.
+pub enum CacheHitArc {
+    Raw(Arc<ExpertSlab>),
+    Compressed(Arc<CompressedSlab>),
+}
+
 /// A slab prepared for admission **off the lock**: shared (refcounted) regions,
-/// already encoded when compression is on, plus the footprint numbers
-/// [`WarmCache::insert_prepared`] books. Built by [`WarmCache::prepare_insert`]
-/// on a compute worker so the zstd encode never runs under the cache mutex.
+/// already encoded when compression is on and actually shrinks the slab, plus
+/// the footprint numbers [`WarmCache::insert_prepared`] books. Built by
+/// [`WarmCache::prepare_insert`] on a compute worker so zstd never runs under
+/// the cache mutex.
 pub struct PreparedInsert {
     data: SlotBytes,
     /// resident footprint the eviction policy sees.
     incoming: usize,
     /// pre-encode footprint (compression-ratio accounting).
     raw_bytes: usize,
+    /// `true` when compression was tried and failed or failed to shrink the slab.
+    incompressible: bool,
 }
 
 struct Slot {
@@ -167,6 +214,9 @@ struct Slot {
     /// the same reason `ever_hit` is: the payload is a fresh fetch and its
     /// predecessor's popularity is not evidence about it.
     heat: u32,
+    /// Set once zstd encoding failed or did not shrink this raw slot, so
+    /// [`WarmCache::recompress_one_cold`] moves on instead of retrying forever.
+    incompressible: bool,
 }
 
 /// Lock-free residency hint over currently-resident `(layer, expert)` keys: a
@@ -393,10 +443,14 @@ pub struct WarmCache {
     /// (`COLI_JOINT_EVICTION=1`). Fixed at construction; pairs arrive live via
     /// [`Self::set_joint_pairs`]. Off = the historical tuple, bit-for-bit.
     joint_eviction: bool,
-    /// Co-firing pair counts `(layer, lo, hi) -> count`, published by the model
-    /// from its `CoActivation` tracker. Read-only from eviction's perspective;
-    /// replaced wholesale by [`Self::set_joint_pairs`].
-    joint_pairs: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// Co-firing adjacency index `(layer, expert) -> [(partner, count)]`,
+    /// pre-filtered to `count >= JOINT_PAIR_MIN_COUNT` when published by
+    /// [`Self::set_joint_pairs`]. Keeps `joint_survival_bonus` O(degree) instead
+    /// of scanning the whole pair table per candidate victim.
+    joint_index: HashMap<(u32, u32), Vec<(u32, u32)>>,
+    /// Resident slot counts per layer, so sweep-mode `admission_refused` reads
+    /// the highest resident layer in O(log layers) instead of scanning all slots.
+    layer_counts: BTreeMap<u32, usize>,
     /// Keys evicted since process start (or the last [`Self::clear`]) and not
     /// yet re-read. Membership is exactly "the next disk read of this key is a
     /// **re-read after eviction**"; see [`WarmCache::rereads_after_eviction`].
@@ -462,7 +516,8 @@ impl WarmCache {
             lfru,
             sweep,
             joint_eviction: joint,
-            joint_pairs: HashMap::new(),
+            joint_index: HashMap::new(),
+            layer_counts: BTreeMap::new(),
             hits_since_decay: 0,
             budget: budget_bytes,
             used: 0,
@@ -566,12 +621,13 @@ impl WarmCache {
     /// coldest raw slot didn't shrink). One slot per call keeps the pause
     /// bounded; call repeatedly while idle.
     pub fn recompress_one_cold(&mut self) -> usize {
-        // Coldest = smallest `used` clock among Raw slots. Priority is ignored:
-        // recompression keeps the bytes resident, so protection is unaffected.
+        // Coldest = smallest `used` clock among compressible Raw slots. Priority
+        // is ignored: recompression keeps the bytes resident, so protection is
+        // unaffected.
         let victim = self
             .map
             .iter()
-            .filter(|(_, s)| matches!(s.data, SlotBytes::Raw(_)))
+            .filter(|(_, s)| matches!(s.data, SlotBytes::Raw(_)) && !s.incompressible)
             .min_by_key(|(_, s)| s.used)
             .map(|(k, _)| *k);
         let Some(key) = victim else { return 0 };
@@ -582,10 +638,12 @@ impl WarmCache {
             return 0;
         };
         let Some(compressed) = encode_slab(slab) else {
+            slot.incompressible = true;
             return 0;
         };
         let new_bytes = compressed.nbytes();
         if new_bytes >= slot.bytes {
+            slot.incompressible = true;
             return 0; // incompressible — leave raw (decode cost for no gain)
         }
         let saved = slot.bytes - new_bytes;
@@ -660,9 +718,9 @@ impl WarmCache {
     /// a CPU worker; this form remains for callers that want the slab in hand
     /// (prefetch verify, tests, the sched oracle).
     pub fn get(&mut self, key: (u32, u32)) -> Option<ExpertSlab> {
-        match self.get_hit(key)? {
-            CacheHit::Raw(slab) => Some(*slab),
-            CacheHit::Compressed(frames) => match frames.materialize() {
+        match self.get_hit_arc(key)? {
+            CacheHitArc::Raw(slab) => Some((*slab).clone()),
+            CacheHitArc::Compressed(frames) => match frames.materialize() {
                 Some(slab) => Some(slab),
                 None => {
                     self.remove_corrupt(key);
@@ -672,16 +730,9 @@ impl WarmCache {
         }
     }
 
-    /// Look up an expert slab without decoding: a `Raw` hit clones six
-    /// refcounts, a `Compressed` hit clones one `Arc` — either way the lock
-    /// hold is O(1) in slab size, which is the whole point ([`CacheHit`]).
-    /// Recency/heat bookkeeping is identical to [`Self::get`].
-    ///
-    /// The hit is counted here, when the payload is handed out. A compressed
-    /// payload that later fails to decode is re-booked as a miss by
-    /// [`Self::remove_corrupt`]; the `prefetch_used` bump is not retracted on
-    /// that (rare, corruption-only) path.
-    pub fn get_hit(&mut self, key: (u32, u32)) -> Option<CacheHit> {
+    /// Look up an expert slab without decoding or allocating: one `Arc` clone
+    /// under the cache lock for both raw and compressed slots.
+    pub fn get_hit_arc(&mut self, key: (u32, u32)) -> Option<CacheHitArc> {
         self.clock += 1;
         // Filter fast-miss: skip the HashMap probe entirely on "definitely absent".
         if !self.hint.might_contain(key) {
@@ -693,18 +744,14 @@ impl WarmCache {
         let (hit, first_prefetch_hit) = match self.map.get_mut(&key) {
             Some(slot) => {
                 slot.used = now;
-                // Frequency half of LFRU. Bumped unconditionally, not under the
-                // `lfru` gate: the counter costs one add on a path that is about
-                // to hand out an expert slab, and gating it would make the
-                // knob's behavior depend on when it was switched on.
                 slot.heat = slot.heat.saturating_add(1);
                 let first = slot.from_prefetch && !slot.ever_hit;
                 if first {
                     slot.ever_hit = true;
                 }
                 let hit = match &slot.data {
-                    SlotBytes::Raw(s) => CacheHit::Raw(s.clone()),
-                    SlotBytes::Compressed(c) => CacheHit::Compressed(Arc::clone(c)),
+                    SlotBytes::Raw(s) => CacheHitArc::Raw(Arc::clone(s)),
+                    SlotBytes::Compressed(c) => CacheHitArc::Compressed(Arc::clone(c)),
                 };
                 (hit, first)
             }
@@ -721,22 +768,48 @@ impl WarmCache {
         Some(hit)
     }
 
+    /// Legacy lookup wrapper returning [`CacheHit`]; prefer
+    /// [`Self::get_hit_arc`] to skip the per-hit `Box` allocation on raw hits.
+    pub fn get_hit(&mut self, key: (u32, u32)) -> Option<CacheHit> {
+        match self.get_hit_arc(key)? {
+            CacheHitArc::Raw(s) => Some(CacheHit::Raw(Box::new((*s).clone()))),
+            CacheHitArc::Compressed(c) => Some(CacheHit::Compressed(c)),
+        }
+    }
+
     /// A hit whose compressed payload would not decode, reported by whichever
     /// thread tried ([`CompressedSlab::materialize`] → `None`). A resident slot
     /// that cannot decode is worse than no slot at all: drop it so the next
     /// lookup re-streams clean bytes, and re-book the optimistic hit
-    /// [`Self::get_hit`] counted as the miss it turned out to be.
+    /// [`Self::get_hit`] / [`Self::get_hit_arc`] counted as the miss it turned
+    /// out to be. Duplicate reports for an already-removed key are ignored so
+    /// counters are adjusted once per corrupt slot.
     pub fn remove_corrupt(&mut self, key: (u32, u32)) {
-        crate::note_advisory_err(
-            "warm cache: undecodable slot dropped",
-            &"zstd decode failed or wrong length",
-        );
-        self.decode_failures += 1;
-        self.hits = self.hits.saturating_sub(1);
-        self.misses += 1;
         if let Some(s) = self.map.remove(&key) {
+            crate::note_advisory_err(
+                "warm cache: undecodable slot dropped",
+                &"zstd decode failed or wrong length",
+            );
             self.used = self.used.saturating_sub(s.bytes);
             self.hint.remove(key);
+            self.dec_layer(key.0);
+            self.decode_failures += 1;
+            self.hits = self.hits.saturating_sub(1);
+            self.misses += 1;
+        }
+    }
+
+    fn inc_layer(&mut self, layer: u32) {
+        *self.layer_counts.entry(layer).or_insert(0) += 1;
+    }
+
+    fn dec_layer(&mut self, layer: u32) {
+        if let Some(cnt) = self.layer_counts.get_mut(&layer) {
+            if *cnt <= 1 {
+                self.layer_counts.remove(&layer);
+            } else {
+                *cnt -= 1;
+            }
         }
     }
 
@@ -862,6 +935,7 @@ impl WarmCache {
     /// cold cache so the prefetch lane's contribution is observable in isolation.
     pub fn clear(&mut self) {
         self.map.clear();
+        self.layer_counts.clear();
         self.used = 0;
         self.hint.reset();
         self.hint.fast_misses.store(0, Ordering::Relaxed);
@@ -908,30 +982,30 @@ impl WarmCache {
         self.compress_on_admit
     }
 
-    /// The lock-free half of an admission: share the slab (every later hit is a
-    /// refcount bump instead of a full copy) and, when `compress` is set, run
-    /// the zstd encode. An encode failure degrades to storing raw, exactly as
-    /// [`Self::insert`] always has (correctness-neutral). An associated
-    /// function on purpose — it must be callable without the cache lock.
+    /// The lock-free half of an admission: when `compress` is set, runs zstd
+    /// encode directly on `data` (skipping `share_slab` when compression wins)
+    /// and rejects incompressible results (`nbytes >= raw_bytes`), falling back
+    /// to zero-copy shared raw bytes marked `incompressible`. An associated
+    /// function on purpose — callable without the cache lock.
     pub fn prepare_insert(data: ExpertSlab, compress: bool) -> PreparedInsert {
-        let data = share_slab(data);
         let raw_bytes = slab_bytes(&data);
         // `incoming` counts the resident footprint the eviction policy sees.
-        let (slot_data, incoming) = if compress {
+        let (slot_data, incoming, incompressible) = if compress {
             match encode_slab(&data) {
-                Some(cs) => {
+                Some(cs) if cs.nbytes() < raw_bytes => {
                     let n = cs.nbytes();
-                    (SlotBytes::Compressed(Arc::new(cs)), n)
+                    (SlotBytes::Compressed(Arc::new(cs)), n, false)
                 }
-                None => (SlotBytes::Raw(Box::new(data)), raw_bytes),
+                _ => (SlotBytes::Raw(Arc::new(share_slab(data))), raw_bytes, true),
             }
         } else {
-            (SlotBytes::Raw(Box::new(data)), raw_bytes)
+            (SlotBytes::Raw(Arc::new(share_slab(data))), raw_bytes, false)
         };
         PreparedInsert {
             data: slot_data,
             incoming,
             raw_bytes,
+            incompressible,
         }
     }
 
@@ -939,6 +1013,23 @@ impl WarmCache {
     /// map insert + eviction only — no codec work runs under the caller's lock.
     pub fn insert_prepared(&mut self, key: (u32, u32), prepared: PreparedInsert) {
         self.insert_slot(key, prepared, false);
+    }
+
+    /// Lock-free preparation for a speculative prefetch admission (encodes off
+    /// the cache lock when `compress` is set, rejecting incompressible slabs
+    /// with `incompressible = true`). Pair with
+    /// [`Self::insert_prepared_prefetched`] so `prefetch_worker` never runs
+    /// zstd under `cache.lock()`.
+    pub fn prepare_insert_prefetched(data: ExpertSlab, compress: bool) -> PreparedInsert {
+        Self::prepare_insert(data, compress)
+    }
+
+    /// The locked half of a prefetch admission prepared off-lock by
+    /// [`Self::prepare_insert_prefetched`] (or [`Self::prepare_insert`]): map
+    /// insert + eviction only, preserving `from_prefetch = true` accounting and
+    /// the `incompressible` flag.
+    pub fn insert_prepared_prefetched(&mut self, key: (u32, u32), prepared: PreparedInsert) {
+        self.insert_slot(key, prepared, true);
     }
 
     /// Sweep-mode admission control, and the eviction rule does not work without
@@ -960,10 +1051,10 @@ impl WarmCache {
             && self.used >= self.budget
             && !self.map.contains_key(&key)
             && self
-                .map
+                .layer_counts
                 .keys()
-                .map(|k| k.0)
-                .max()
+                .next_back()
+                .copied()
                 .is_some_and(|top| key.0 > top)
     }
 
@@ -988,6 +1079,7 @@ impl WarmCache {
             data: slot_data,
             incoming,
             raw_bytes,
+            incompressible,
         } = prepared;
         self.uncompressed_bytes_seen = self
             .uncompressed_bytes_seen
@@ -1011,6 +1103,7 @@ impl WarmCache {
                 slot.from_prefetch = from_prefetch;
                 slot.ever_hit = false;
                 slot.heat = 0;
+                slot.incompressible = incompressible;
                 false
             }
             None => {
@@ -1025,6 +1118,7 @@ impl WarmCache {
                         ever_hit: false,
                         prio: 0,
                         heat: 0,
+                        incompressible,
                     },
                 );
                 true
@@ -1032,6 +1126,7 @@ impl WarmCache {
         };
         if was_new {
             self.hint.add(key);
+            self.inc_layer(key.0);
         }
         // Removals decrement the counting filter inline (`evict_to_budget`), so
         // there is no longer a rebuild pass here — the old flat Bloom cost an
@@ -1084,34 +1179,29 @@ impl WarmCache {
     /// same snapshot cadence as prefetch. Replaces the map wholesale — the
     /// tracker's counts are cumulative and monotone within a decay window.
     pub fn set_joint_pairs(&mut self, pairs: std::collections::HashMap<(u32, u32, u32), u32>) {
-        self.joint_pairs = pairs;
-    }
-
-    /// The joint-survival bonus for one candidate victim.
-    ///
-    /// Nonzero only when this expert is co-firing with another **resident**
-    /// expert of the same layer above `JOINT_PAIR_MIN_COUNT`: evicting it would
-    /// very plausibly force that partner's reload, so the pair's expected cost
-    /// is charged to this slot rather than split between two independent
-    /// recency scores. The bonus is capped so no realistic count can push a
-    /// slot past an LFRU score's frequency range (`heat << 8`) — the mechanism
-    /// reorders *within* a class; it does not outrank genuine heat.
-    fn joint_survival_bonus(&self, layer: u32, expert: u32) -> u32 {
-        let mut bonus = 0u32;
-        for (&(l, lo, hi), &c) in &self.joint_pairs {
-            if l != layer || c < JOINT_PAIR_MIN_COUNT {
+        let mut idx: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+        for ((l, lo, hi), c) in pairs {
+            if c < JOINT_PAIR_MIN_COUNT {
                 continue;
             }
-            let partner = if lo == expert {
-                hi
-            } else if hi == expert {
-                lo
-            } else {
-                continue;
-            };
-            // Only pairs whose other half is actually resident earn the bonus:
-            // protecting an expert whose partner was already evicted buys
-            // nothing — the reload it prevents cannot happen twice.
+            idx.entry((l, lo)).or_default().push((hi, c));
+            if hi != lo {
+                idx.entry((l, hi)).or_default().push((lo, c));
+            }
+        }
+        self.joint_index = idx;
+    }
+
+    /// The joint-survival bonus for one candidate victim, in O(degree).
+    ///
+    /// Nonzero only when this expert is co-firing with another **resident**
+    /// expert of the same layer above `JOINT_PAIR_MIN_COUNT`.
+    fn joint_survival_bonus(&self, layer: u32, expert: u32) -> u32 {
+        let Some(partners) = self.joint_index.get(&(layer, expert)) else {
+            return 0;
+        };
+        let mut bonus = 0u32;
+        for &(partner, c) in partners {
             if self.map.contains_key(&(layer, partner)) {
                 bonus = bonus.saturating_add(c).min(JOINT_BONUS_CAP);
             }
@@ -1217,6 +1307,7 @@ impl WarmCache {
                 if let Some(s) = self.map.remove(&k) {
                     self.used = self.used.saturating_sub(s.bytes);
                     self.hint.remove(k);
+                    self.dec_layer(k.0);
                     // The negative-TTL pass is an eviction too: a re-read of this
                     // key counts against the ledger's re-read column.
                     self.evicted_since_load.insert(k);
@@ -1271,16 +1362,10 @@ impl WarmCache {
                     // true age for any age below 2^32 — i.e. always.
                     let (rank, tie) = if sweep {
                         ((u32::MAX - k.0) as u64, s.used)
-                    } else if lfru {
-                        (crate::tier::lfru_score(s.heat, s.used as u32, clock), 0)
                     } else if joint {
-                        // Joint survival (`COLI_JOINT_EVICTION`): the base rank —
-                        // recency, or LFRU when that knob is also on — is raised
-                        // by the slot's co-firing bonus, so an expert coupled to
-                        // another *resident* expert survives a pass that would
-                        // otherwise evict one half and force its partner's
-                        // reload. Priority stays primary; this only reorders
-                        // within an unprotected class.
+                        // Joint survival (`COLI_JOINT_EVICTION`): checked before
+                        // `else if lfru` so both flags compose — the base rank is
+                        // LFRU when that knob is also on, else recency.
                         let base = if lfru {
                             crate::tier::lfru_score(s.heat, s.used as u32, clock)
                         } else {
@@ -1292,6 +1377,8 @@ impl WarmCache {
                             base.saturating_add(u64::from(self.joint_survival_bonus(k.0, k.1))),
                             s.used,
                         )
+                    } else if lfru {
+                        (crate::tier::lfru_score(s.heat, s.used as u32, clock), 0)
                     } else {
                         (s.used, 0)
                     };
@@ -1302,6 +1389,7 @@ impl WarmCache {
             if let Some(s) = self.map.remove(&vk) {
                 self.used = self.used.saturating_sub(s.bytes);
                 self.hint.remove(vk);
+                self.dec_layer(vk.0);
                 // The ledger's re-read column keys off this set: a later disk
                 // read of `vk` is then counted as a re-read after eviction.
                 self.evicted_since_load.insert(vk);
@@ -2209,5 +2297,168 @@ mod tests {
             !on.contains((7, 0)),
             "an unpartnered LRU slot gets no survival bonus"
         );
+    }
+
+    #[test]
+    fn joint_eviction_combines_with_lfru() {
+        // Previously `else if lfru` shadowed `else if joint`, disabling joint
+        // eviction whenever LFRU was enabled. With three equal-heat slots, the
+        // coupled oldest pair must survive and the uncoupled slot must go.
+        let mut c = WarmCache::new(108).with_lfru(true).with_joint(true);
+        c.insert((2, 0), slab(10, 2)); // heat 0, oldest, coupled to (2,1)
+        c.insert((2, 1), slab(10, 2)); // heat 0, coupled to (2,0)
+        c.insert((2, 2), slab(10, 2)); // heat 0, newest, uncoupled
+        let mut pairs = HashMap::new();
+        pairs.insert((2u32, 0u32, 1u32), JOINT_PAIR_MIN_COUNT);
+        c.set_joint_pairs(pairs);
+        c.insert((2, 9), slab(10, 2));
+        assert!(c.contains((2, 0)), "coupled slot survives under LFRU+joint");
+        assert!(c.contains((2, 1)), "coupled partner survives under LFRU+joint");
+        assert!(!c.contains((2, 2)), "uncoupled slot evicted under LFRU+joint");
+    }
+
+    #[test]
+    fn incompressible_slab_is_stored_raw_and_skipped_by_recompress() {
+        // Tiny pseudo-random high-entropy slab: zstd frame overhead makes
+        // compressed size >= raw size.
+        let mut s = 0x1234_5678u32;
+        let mut rand_bytes = |n: usize| -> Bytes {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                v.push((s >> 24) as u8);
+            }
+            Bytes::from(v)
+        };
+        let slab = [
+            (rand_bytes(32), rand_bytes(8)),
+            (rand_bytes(32), rand_bytes(8)),
+            (rand_bytes(32), rand_bytes(8)),
+        ];
+        let raw_bytes = slab_bytes(&slab);
+        let mut c = WarmCache::new(1 << 20).with_compression(true);
+        c.insert((4, 1), slab);
+        let slot = c.map.get(&(4, 1));
+        assert!(
+            matches!(slot.map(|s| &s.data), Some(SlotBytes::Raw(_))),
+            "incompressible slab must remain raw, not bloat RAM"
+        );
+        assert!(slot.is_some_and(|s| s.incompressible));
+        assert_eq!(c.used(), raw_bytes);
+        assert_eq!(c.recompress_one_cold(), 0);
+    }
+
+    #[test]
+    fn remove_corrupt_twice_only_adjusts_stats_once() {
+        let mut c = WarmCache::new(1 << 20).with_compression(true);
+        c.insert((8, 1), patterned_slab(4096, 128));
+        c.corrupt_slot_for_test((8, 1));
+        assert!(c.get_hit_arc((8, 1)).is_some());
+        let hits_before = c.hits;
+        let misses_before = c.misses;
+        c.remove_corrupt((8, 1));
+        c.remove_corrupt((8, 1));
+        assert_eq!(c.decode_failures(), 1);
+        assert_eq!(c.hits, hits_before.saturating_sub(1));
+        assert_eq!(c.misses, misses_before + 1);
+    }
+
+    #[test]
+    fn insert_prepared_prefetched_tracks_compressed_and_incompressible() -> Result<(), &'static str>
+    {
+        // Build a pseudo-random incompressible slab whose zstd frame exceeds raw size.
+        let mut s = 0x9e37_79b9u32;
+        let mut rand_bytes = |n: usize| -> Bytes {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                v.push((s >> 24) as u8);
+            }
+            Bytes::from(v)
+        };
+        let incomp = [
+            (rand_bytes(32), rand_bytes(8)),
+            (rand_bytes(32), rand_bytes(8)),
+            (rand_bytes(32), rand_bytes(8)),
+        ];
+        let incomp_raw = slab_bytes(&incomp);
+        let incomp_expected: Vec<(Vec<u8>, Vec<u8>)> = incomp
+            .iter()
+            .map(|(w, sc)| (w.to_vec(), sc.to_vec()))
+            .collect();
+
+        let comp = patterned_slab(4096, 128);
+        let comp_raw = slab_bytes(&comp);
+        let comp_expected: Vec<(Vec<u8>, Vec<u8>)> = comp
+            .iter()
+            .map(|(w, sc)| (w.to_vec(), sc.to_vec()))
+            .collect();
+
+        // Prepare both slabs completely off-lock.
+        let prep_comp = WarmCache::prepare_insert_prefetched(comp, true);
+        let prep_incomp = WarmCache::prepare_insert_prefetched(incomp, true);
+        assert!(prep_comp.incoming < prep_comp.raw_bytes);
+        assert!(!prep_comp.incompressible);
+        assert_eq!(prep_incomp.incoming, incomp_raw);
+        assert!(prep_incomp.incompressible);
+
+        let mut c = WarmCache::new(1 << 20).with_compression(true);
+        c.insert_prepared_prefetched((1, 0), prep_comp);
+        c.insert_prepared_prefetched((1, 1), prep_incomp);
+
+        let s_comp = c.map.get(&(1, 0)).ok_or("compressed slot missing")?;
+        assert!(matches!(s_comp.data, SlotBytes::Compressed(_)));
+        assert!(s_comp.from_prefetch);
+        assert!(!s_comp.ever_hit);
+        assert!(!s_comp.incompressible);
+
+        let s_incomp = c.map.get(&(1, 1)).ok_or("incompressible slot missing")?;
+        assert!(matches!(s_incomp.data, SlotBytes::Raw(_)));
+        assert!(s_incomp.from_prefetch);
+        assert!(!s_incomp.ever_hit);
+        assert!(s_incomp.incompressible);
+
+        assert_eq!(c.uncompressed_bytes_seen, (comp_raw + incomp_raw) as u64);
+        assert_eq!(c.compressed_bytes_seen, c.used() as u64);
+        assert!(c.used() < comp_raw + incomp_raw);
+        assert_eq!(c.speculative_resident(), (c.used(), 2));
+        // Incompressible raw slot must be skipped by background recompress.
+        assert_eq!(c.recompress_one_cold(), 0);
+
+        // First hit on compressed slot round-trips and marks prefetch_used once.
+        let got = c.get((1, 0)).ok_or("compressed prefetch hit missing")?;
+        for (i, (w, sc)) in got.iter().enumerate() {
+            assert_eq!(&w[..], &comp_expected[i].0[..]);
+            assert_eq!(&sc[..], &comp_expected[i].1[..]);
+        }
+        assert!(c.get((1, 0)).is_some());
+        assert_eq!(c.prefetch_used, 1);
+        assert_eq!(c.prefetch_wasted, 0);
+
+        // Evict the unused incompressible prefetched slot and verify prefetch_wasted == 1.
+        let used_incomp = c.map.get(&(1, 1)).ok_or("missing (1,1)")?.bytes;
+        assert_eq!(used_incomp, incomp_raw);
+        let freed = c.shrink_budget(c.used() - 1);
+        assert!(freed >= incomp_raw);
+        assert!(!c.contains((1, 1)));
+        assert_eq!(c.prefetch_wasted, 1);
+        assert_eq!(c.prefetch_used, 1);
+
+        // Refresh a demand slot with a prefetched incompressible slab.
+        let mut r = WarmCache::new(1 << 20).with_compression(true);
+        r.insert((2, 0), patterned_slab(256, 32));
+        assert!(!r.map.get(&(2, 0)).ok_or("missing demand slot")?.from_prefetch);
+        let refresh_bytes = [
+            (Bytes::from(incomp_expected[0].0.clone()), Bytes::from(incomp_expected[0].1.clone())),
+            (Bytes::from(incomp_expected[1].0.clone()), Bytes::from(incomp_expected[1].1.clone())),
+            (Bytes::from(incomp_expected[2].0.clone()), Bytes::from(incomp_expected[2].1.clone())),
+        ];
+        r.insert_prepared_prefetched((2, 0), WarmCache::prepare_insert_prefetched(refresh_bytes, true));
+        let refreshed = r.map.get(&(2, 0)).ok_or("missing refreshed slot")?;
+        assert!(refreshed.from_prefetch);
+        assert!(!refreshed.ever_hit);
+        assert!(refreshed.incompressible);
+        assert_eq!(refreshed.heat, 0);
+        Ok(())
     }
 }

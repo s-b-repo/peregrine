@@ -373,8 +373,15 @@ pub unsafe fn bind_local_if_enabled(ptr: *mut u8, len: usize) -> bool {
     unsafe { mbind_to_node(ptr, len, node) }
 }
 
+/// Single-word NUMA nodemask covering nodes `0..64`. Returns `None` for
+/// `node >= 64` so callers decline rather than passing an empty nodemask.
+#[cfg(any(target_os = "linux", test))]
+fn node_mask(node: u32) -> Option<u64> {
+    (node < 64).then(|| 1u64 << node)
+}
+
 /// Bind `[ptr, ptr+len)` to a specific NUMA node (`MPOL_BIND`). Best-effort;
-/// returns `false` on rejection / non-Linux / disabled.
+/// returns `false` on rejection / non-Linux / disabled / `node >= 64`.
 ///
 /// # Safety
 ///
@@ -392,12 +399,11 @@ pub unsafe fn mbind_to_node(ptr: *mut u8, len: usize, node: u32) -> bool {
     {
         // MPOL_BIND == 2. `mbind` isn't in libc — call it via `syscall`.
         const MPOL_BIND: libc::c_ulong = 2;
-        // The nodemask is a bit-mask indexed by NUMA node id. One u64 covers
-        // 64 nodes — plenty for any single machine.
-        let mut mask: u64 = 0;
-        if node < 64 {
-            mask = 1u64 << node;
-        }
+        // One u64 covers nodes 0..64; passing an empty mask for node >= 64
+        // asks the kernel for a bogus policy instead of declining.
+        let Some(mask) = node_mask(node) else {
+            return false;
+        };
         // SAFETY: caller guarantees the range; the syscall reads `mask` as a
         // 64-bit unsigned; passing a bit width of 64 tells the kernel we only
         // supply one u64.
@@ -702,5 +708,13 @@ mod tests {
         assert!(hugepage_disabled());
         std::env::remove_var("COLI_HUGEPAGE");
         assert!(!hugepage_disabled());
+    }
+
+    #[test]
+    fn node_mask_rejects_nodes_beyond_u64() {
+        assert_eq!(super::node_mask(0), Some(1));
+        assert_eq!(super::node_mask(63), Some(1u64 << 63));
+        assert_eq!(super::node_mask(64), None);
+        assert_eq!(super::node_mask(u32::MAX), None);
     }
 }

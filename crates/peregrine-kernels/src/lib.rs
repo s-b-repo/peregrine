@@ -10,20 +10,31 @@
 // panicking error handling in library code.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod f32_ops;
 pub mod idot;
 pub mod matmul;
 pub mod quant;
 
+pub use f32_ops::{
+    axpy_f16_f32, axpy_f16_f32_scalar, axpy_f32_f32, axpy_f32_f32_scalar, axpy_q8_i8_f32,
+    axpy_q8_i8_f32_scalar, dot_f16_f32, dot_f16_f32_scalar, dot_f32_f32, dot_f32_f32_scalar,
+    dot_q8_i8_f32, dot_q8_i8_f32_scalar, dot_q8_i8_i8, dot_q8_i8_i8_scalar, f16_to_f32_scalar,
+    rmsnorm_f32, rmsnorm_f32_scalar, rmsnorm_inplace_f32, rmsnorm_inplace_f32_scalar,
+    silu_mul_f32, silu_mul_f32_scalar, softmax_f32, softmax_f32_scalar,
+};
 pub use idot::{
-    dot_i2i8, dot_i2i8_g64, dot_i2i8_g64_scalar, dot_i2i8_scalar, dot_i3i8_g64, dot_i3i8_g64_scalar, dot_i4i8, dot_i4i8_grouped, dot_i4i8_grouped_scalar,
-    dot_i4i8_scalar,
-    dot_i8i8, dot_i8i8_scalar,
+    dot_i2i8, dot_i2i8_g64, dot_i2i8_g64_scalar, dot_i2i8_g64_with_sx, dot_i2i8_scalar,
+    dot_i3i8_g64, dot_i3i8_g64_scalar, dot_i3i8_g64_with_sx, dot_i4i8, dot_i4i8_grouped,
+    dot_i4i8_grouped_scalar, dot_i4i8_grouped_with_sx, dot_i4i8_scalar, dot_i8i8, dot_i8i8_scalar,
+    sum_i8, sum_i8_groups, sum_i8_scalar,
 };
 pub use matmul::{
-    matmul_f32, matmul_i4_from_f32, matmul_i4_idot, matmul_i4g_from_f32, matmul_i4g_idot,
-    matmul_i8_from_f32, matmul_q_idot, ActScratch, MatShape,
+    matmul_f32, matmul_f32_scalar, matmul_i4_from_f32, matmul_i4_gemm, matmul_i4_gemm_into,
+    matmul_i4_idot, matmul_i4g_from_f32, matmul_i4g_gemm, matmul_i4g_gemm_into,
+    matmul_i4g_gemm_into_with_sx, matmul_i4g_idot, matmul_i8_from_f32, matmul_q_gemm,
+    matmul_q_gemm_into, matmul_q_idot, sum_i8_rows, ActQuant, ActScratch, GemmOut, MatShape,
 };
-pub use quant::qrow_i8;
+pub use quant::{qrow_i8, qrow_i8_scalar, qrow_i8_with_sum, qrow_i8_with_sum_scalar};
 
 /// Human-readable summary of which SIMD kernel family this CPU will use, for
 /// startup logging and to make the token-exactness caveat visible (batched/GPU
@@ -31,7 +42,7 @@ pub use quant::qrow_i8;
 pub fn cpu_kernel_tier() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avxvnni") {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
             return "x86_64 AVX-VNNI (vpdpbusd)";
         }
         if std::is_x86_feature_detected!("avx2") {
@@ -52,10 +63,6 @@ pub fn cpu_kernel_tier() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    /// A SIMD kernel that is never reached is worse than none — it looks like
-    /// coverage. On aarch64 the dispatcher must land on a vector path, so that
-    /// an equivalence test passing cannot mean "both sides ran the scalar
-    /// reference".
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn aarch64_does_not_silently_fall_back_to_scalar() {

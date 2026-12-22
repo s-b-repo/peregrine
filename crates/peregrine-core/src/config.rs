@@ -229,6 +229,10 @@ fn gf(root: &Value, key: &str, default: f32) -> f32 {
         .unwrap_or(default)
 }
 
+fn checked_stop_id(id: i64) -> Result<i32, Error> {
+    i32::try_from(id).map_err(|e| Error::Format(format!("config: eos_token_id={id} overflows i32: {e}")))
+}
+
 impl Cfg {
     /// Load and validate `<dir>/config.json`, folding in
     /// `<dir>/generation_config.json`'s stop tokens when the checkpoint ships
@@ -239,25 +243,19 @@ impl Cfg {
     /// every id either file declares is kept, same rule as the array parse.
     pub fn load(dir: &Path) -> Result<Cfg, Error> {
         let path = dir.join("config.json");
-        // read through the io_uring lane (no std::fs read path)
         let bytes = peregrine_io::read_file(&path).ctx(|| path.display().to_string())?;
         let root: Value = serde_json::from_slice(&bytes)?;
         let mut cfg = Cfg::from_json(&root)?;
-        // Absent is the normal case (GLM containers ship none), so only an
-        // existing-but-unreadable file is worth saying anything about — and it
-        // is an advisory, not a fatal: the model still runs, it just stops on
-        // config.json's ids alone.
+        // Absent is the normal case (GLM containers ship none), so try opening
+        // directly and skip the redundant `exists()` stat syscall.
         let gen_path = dir.join("generation_config.json");
-        let gen_bytes = if gen_path.exists() {
-            match peregrine_io::read_file(&gen_path) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    peregrine_io::note_advisory_err("generation_config.json read", &e);
-                    None
-                }
+        let gen_bytes = match peregrine_io::read_file(&gen_path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                peregrine_io::note_advisory_err("generation_config.json read", &e);
+                None
             }
-        } else {
-            None
         };
         if let Some(bytes) = gen_bytes {
             match serde_json::from_slice::<Value>(&bytes) {
@@ -268,9 +266,13 @@ impl Cfg {
                         _ => Vec::new(),
                     };
                     for id in extra {
-                        let id = id as i32;
-                        if !cfg.stop_ids.contains(&id) {
-                            cfg.stop_ids.push(id);
+                        match checked_stop_id(id) {
+                            Ok(id) => {
+                                if !cfg.stop_ids.contains(&id) {
+                                    cfg.stop_ids.push(id);
+                                }
+                            }
+                            Err(e) => peregrine_io::note_advisory_err("generation_config.json eos_token_id", &e),
                         }
                     }
                 }
@@ -326,7 +328,7 @@ impl Cfg {
         let mut stop_ids = Vec::new();
         match root.get("eos_token_id") {
             Some(Value::Number(n)) => match n.as_i64() {
-                Some(id) => stop_ids.push(id as i32),
+                Some(id) => stop_ids.push(checked_stop_id(id)?),
                 None => {
                     return Err(Error::Format(format!(
                         "config: eos_token_id={n} is not an integer"
@@ -336,7 +338,7 @@ impl Cfg {
             Some(Value::Array(a)) => {
                 for v in a.iter() {
                     match v.as_i64() {
-                        Some(id) => stop_ids.push(id as i32),
+                        Some(id) => stop_ids.push(checked_stop_id(id)?),
                         None => {
                             return Err(Error::Format(format!(
                                 "config: eos_token_id entry {v} is not an integer"
@@ -775,7 +777,7 @@ impl Cfg {
         let mut stop_ids = Vec::new();
         match root.get("eos_token_id") {
             Some(Value::Number(n)) => match n.as_i64() {
-                Some(id) => stop_ids.push(id as i32),
+                Some(id) => stop_ids.push(checked_stop_id(id)?),
                 None => {
                     return Err(Error::Format(format!(
                         "config: eos_token_id={n} is not an integer"
@@ -785,7 +787,7 @@ impl Cfg {
             Some(Value::Array(a)) => {
                 for v in a.iter() {
                     match v.as_i64() {
-                        Some(id) => stop_ids.push(id as i32),
+                        Some(id) => stop_ids.push(checked_stop_id(id)?),
                         None => {
                             return Err(Error::Format(format!(
                                 "config: eos_token_id entry {v} is not an integer"
@@ -954,14 +956,14 @@ impl Cfg {
         let mut ids = Vec::new();
         match root.get("eos_token_id") {
             Some(Value::Number(n)) => {
-                if let Some(v) = n.as_i64() {
-                    ids.push(v as i32);
+                if let Some(v) = n.as_i64().and_then(|id| i32::try_from(id).ok()) {
+                    ids.push(v);
                 }
             }
             Some(Value::Array(a)) => {
                 for v in a {
-                    if let Some(id) = v.as_i64() {
-                        ids.push(id as i32);
+                    if let Some(id) = v.as_i64().and_then(|id| i32::try_from(id).ok()) {
+                        ids.push(id);
                     }
                 }
             }
@@ -1246,7 +1248,7 @@ impl Cfg {
         let mut stop_ids = Vec::new();
         match root.get("eos_token_id") {
             Some(Value::Number(num)) => match num.as_i64() {
-                Some(id) => stop_ids.push(id as i32),
+                Some(id) => stop_ids.push(checked_stop_id(id)?),
                 None => {
                     return Err(Error::Format(format!(
                         "config: eos_token_id={num} is not an integer"
@@ -1256,7 +1258,7 @@ impl Cfg {
             Some(Value::Array(a)) => {
                 for v in a.iter() {
                     match v.as_i64() {
-                        Some(id) => stop_ids.push(id as i32),
+                        Some(id) => stop_ids.push(checked_stop_id(id)?),
                         None => {
                             return Err(Error::Format(format!(
                                 "config: eos_token_id entry {v} is not an integer"

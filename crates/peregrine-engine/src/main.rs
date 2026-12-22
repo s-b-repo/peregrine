@@ -121,6 +121,59 @@ fn run() -> Result<(), Error> {
             eprintln!("wrote demo model to {dir}");
             Ok(())
         }
+        // `build-hdr-cache <model-dir>`: prebuild `.pghdr` binary header sidecars
+        // for every `*.safetensors` shard in `<model-dir>`.
+        Some("build-hdr-cache") => {
+            let dir = args
+                .get(2)
+                .ok_or_else(|| Error::Format("usage: peregrine build-hdr-cache <model-dir>".into()))?;
+            let dirp = Path::new(dir);
+            let mut shards: Vec<std::path::PathBuf> = Vec::new();
+            for entry in std::fs::read_dir(dirp).ctx(|| format!("read_dir {}", dirp.display()))? {
+                let path = entry.ctx(|| format!("read_dir entry {}", dirp.display()))?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                    shards.push(path);
+                }
+            }
+            shards.sort();
+            if shards.is_empty() {
+                return Err(Error::Format(format!(
+                    "no .safetensors shards found in {}",
+                    dirp.display()
+                )));
+            }
+            for shard in &shards {
+                let out = peregrine_core::safetensors::write_header_sidecar(shard)?;
+                eprintln!("peregrine: wrote {}", out.display());
+            }
+            eprintln!("peregrine: wrote {} header sidecar(s) in {dir}", shards.len());
+            Ok(())
+        }
+        // `serve-remote-moe <model-dir> [bind-addr]`: serve MoE layers over TCP
+        // until stdin closes (default `127.0.0.1:8090`).
+        Some("serve-remote-moe") => {
+            let dir = args.get(2).ok_or_else(|| {
+                Error::Format("usage: peregrine serve-remote-moe <model-dir> [bind-addr]".into())
+            })?;
+            let bind = args.get(3).map(String::as_str).unwrap_or("127.0.0.1:8090");
+            let model = std::sync::Arc::new(Model::load(Path::new(dir))?);
+            let srv = peregrine_model::remote::serve_remote_moe(model, bind)?;
+            eprintln!("peregrine: serving remote MoE on {} (close stdin to stop)", srv.addr());
+            println!("READY {}", srv.addr());
+            std::io::stdout().flush().ctx(|| "flush remote MoE ready line".to_string())?;
+            let mut line = String::new();
+            let stdin = std::io::stdin();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) => return Err(Error::Io(e)).ctx(|| "read stdin".to_string()),
+                }
+            }
+            srv.shutdown();
+            Ok(())
+        }
         // `build-automaton <model-dir> [corpus-len]`: offline pass that runs a corpus
         // through the model, accumulates the expert-transition automaton, and writes
         // `<model-dir>/automaton.json` (auto-loaded on the next model load).
@@ -1460,26 +1513,21 @@ fn run_bench(batch_args: &[String]) -> Result<(), Error> {
                 // Each sequence's first committed row is the starting token
                 // at position 0, so its hidden is row `s`. The next round
                 // decodes `next[s]` at position 1.
-                hlast = (0..b).flat_map(|s| hidden[s * d..s * d + d].iter().copied()).collect();
+                hlast = hidden[..b * d].to_vec();
                 toks = next;
                 pos_of.iter_mut().for_each(|p| *p = 1);
                 verified_tokens += b; // each sequence committed its starting token
             }
             for _step in 0..steps.saturating_sub(1) {
-                // draft γ tokens per sequence off its own last committed hidden.
-                // Each sequence drafts independently — drafts do not touch the main
-                // KV, so this is all `&Model` and could run in parallel across
-                // sequences; a depth-4 draft on GLM-5.2 is ~1 MTP layer vs 78
-                // sparse layers, so the serial cost is well under 1 % of step time.
-                let mut drafts: Vec<Vec<i32>> = Vec::with_capacity(b);
-                for s in 0..b {
-                    let hs = &hlast[s * d..(s + 1) * d];
-                    // No confidence floor on the bench path: `COLI_SPEC_CONF`
-                    // is a serve-engine knob, and the bench measures the fixed
-                    // depth it is told to.
-                    let draft = model.mtp_draft(toks[s], draft, hs, 0.0)?;
-                    drafts.push(draft);
-                }
+                // Draft γ tokens per sequence in one batched forward so the
+                // routed-expert union for the MTP layer is read once per draft
+                // step instead of B disjoint times.
+                let hids: Vec<&[f32]> = (0..b).map(|s| &hlast[s * d..(s + 1) * d]).collect();
+                let depths = vec![draft; b];
+                // No confidence floor on the bench path: `COLI_SPEC_CONF`
+                // is a serve-engine knob, and the bench measures the fixed
+                // depth it is told to.
+                let drafts = model.mtp_draft_batched(&toks, &hids, &depths, 0.0)?;
                 // verify `[next, draft...]` for every sequence in ONE forward —
                 // the union of routed experts is shared across all B sequences
                 // and their drafts, so the per-step disk budget is one read per

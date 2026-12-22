@@ -180,15 +180,30 @@ fn token_str_to_bytes(s: &str) -> Vec<u8> {
 
 /// Added tokens may live outside model.vocab (e.g. Qwen2's <|endoftext|>,
 /// Phi-3's placeholders); extend the vocab so their IDs decode to the
-/// literal content.
-fn extend_vocab_with_added_tokens(vocab: &mut Vec<Arc<[u8]>>, added_tokens: &[AddedToken]) {
+/// literal content, and keep `vocab_inv` in sync with ascending-ID max-id
+/// semantics so `from_hf_tables` never has to rebuild `vocab_inv`.
+fn extend_vocab_with_added_tokens(
+    vocab: &mut Vec<Arc<[u8]>>,
+    vocab_inv: &mut HashMap<Arc<[u8]>, TokenId, FxBuildHasher>,
+    added_tokens: &[AddedToken],
+) {
     for t in added_tokens {
         let id = t.id as usize;
         if id >= vocab.len() {
             vocab.resize(id + 1, Arc::from(Vec::new().as_slice()));
         }
         if vocab[id].is_empty() {
-            vocab[id] = t.content.as_bytes().into();
+            let bytes: Arc<[u8]> = t.content.as_bytes().into();
+            vocab[id] = bytes.clone();
+            let tid = TokenId::from(t.id);
+            vocab_inv
+                .entry(bytes)
+                .and_modify(|cur| {
+                    if tid.0 > cur.0 {
+                        *cur = tid;
+                    }
+                })
+                .or_insert(tid);
         }
     }
 }
@@ -229,28 +244,47 @@ struct ModelTypeOnly {
     max_input_chars_per_word: Option<u64>,
 }
 
+fn unsupported_family_error(family: &str) -> eyre::Report {
+    eyre::eyre!(
+        "Unsupported model type \"{family}\": gigatoken supports BPE tokenizers \
+         (byte-level, or SentencePiece-style with byte_fallback)"
+    )
+}
+
 fn parse_tokenizer_json(data: &[u8]) -> Result<TokenizerJson> {
-    if let Ok(ModelTypeProbe { model: Some(m) }) = sonic_rs::from_slice::<ModelTypeProbe>(data) {
-        let family = match m.model_type.as_deref() {
-            Some("BPE") => None,
-            Some(other) => Some(other.to_string()),
-            None if m.unk_id.is_some() => Some("Unigram (untyped legacy file)".to_string()),
-            None if m.max_input_chars_per_word.is_some() => {
-                Some("WordPiece (untyped legacy file)".to_string())
+    // Parse once on the BPE fast path. Only probe `model.type` if the full BPE
+    // schema rejects the input, so non-BPE families (WordPiece, Unigram, ...)
+    // still report their family name without paying a double JSON parse on
+    // every BPE tokenizer load.
+    match sonic_rs::from_slice::<TokenizerJson>(data) {
+        Ok(tj) => {
+            if tj.model.model_type != "BPE" {
+                return Err(unsupported_family_error(&tj.model.model_type));
             }
-            None => None, // untyped BPE (pre-0.9 GPT-2-style files)
-        };
-        if let Some(family) = family {
-            return Err(eyre::eyre!(
-                "Unsupported model type \"{family}\": gigatoken supports BPE tokenizers \
-                 (byte-level, or SentencePiece-style with byte_fallback)"
-            ));
+            Ok(tj)
+        }
+        Err(e) => {
+            if let Ok(ModelTypeProbe { model: Some(m) }) =
+                sonic_rs::from_slice::<ModelTypeProbe>(data)
+            {
+                let family = match m.model_type.as_deref() {
+                    Some("BPE") => None,
+                    Some(other) => Some(other.to_string()),
+                    None if m.unk_id.is_some() => {
+                        Some("Unigram (untyped legacy file)".to_string())
+                    }
+                    None if m.max_input_chars_per_word.is_some() => {
+                        Some("WordPiece (untyped legacy file)".to_string())
+                    }
+                    None => None,
+                };
+                if let Some(family) = family {
+                    return Err(unsupported_family_error(&family));
+                }
+            }
+            Err(eyre::eyre!("Failed to parse tokenizer JSON: {e}"))
         }
     }
-    // Inline the deserializer's own message (offending field, position,
-    // snippet): the first line is often all that surfaces in test summaries
-    // and short tracebacks.
-    sonic_rs::from_slice(data).map_err(|e| eyre::eyre!("Failed to parse tokenizer JSON: {e}"))
 }
 
 fn read_tokenizer_json(path: impl AsRef<Path>) -> Result<TokenizerJson> {
@@ -354,35 +388,50 @@ fn detect_add_prefix_space(pre_tokenizer: &Option<PreTokenizerJson>) -> bool {
 // GPT-2 / ByteLevel BPE loader
 // ---------------------------------------------------------------------------
 
-/// Build the GPT-2 byte-to-unicode mapping table.
-/// Returns (byte_to_unicode, unicode_to_byte).
-fn build_byte_unicode_tables() -> ([char; 256], HashMap<char, u8>) {
-    let allowed: Vec<u8> = (33..=126).chain(161..=172).chain(174..=255).collect();
-    let mut b2u = ['\0'; 256];
-    for &b in &allowed {
-        b2u[b as usize] = b as char;
+/// Every GPT-2 ByteLevel unicode codepoint sits in `0..=323` (`U+0143`).
+const BYTE_UNICODE_TABLE_LEN: usize = 324;
+
+/// Build a flat unicode-codepoint-to-byte table (`-1` = unmapped) instead of a
+/// `HashMap<char, u8>`. Fits in ~650 bytes in L1 cache.
+fn build_unicode_to_byte_table() -> [i16; BYTE_UNICODE_TABLE_LEN] {
+    let mut b2u = [0u32; 256];
+    let mut used = [false; 256];
+    for b in (33u8..=126).chain(161..=172).chain(174..=255) {
+        b2u[b as usize] = b as u32;
+        used[b as usize] = true;
     }
     let mut n = 0u32;
     for b in 0..=255u8 {
-        if b2u[b as usize] == '\0' {
-            b2u[b as usize] = char::from_u32(256 + n).unwrap();
+        if !used[b as usize] {
+            b2u[b as usize] = 256 + n;
             n += 1;
         }
     }
-    let u2b: HashMap<char, u8> = b2u.iter().enumerate().map(|(i, &c)| (c, i as u8)).collect();
-    (b2u, u2b)
+    let mut u2b = [-1i16; BYTE_UNICODE_TABLE_LEN];
+    for (byte, &cp) in b2u.iter().enumerate() {
+        u2b[cp as usize] = byte as i16;
+    }
+    u2b
 }
 
-/// Decode a GPT-2 ByteLevel unicode string back to raw bytes.
+/// Decode a GPT-2 ByteLevel unicode string back to raw bytes in a single pass
+/// into `out` (zero allocation when `out` is reused).
 ///
 /// Byte-level vocab strings consist solely of table chars; a string with any
 /// other char is stored raw (e.g. DeepSeek V4 keeps its special tokens
 /// unencoded in `model.vocab`) and taken as literal UTF-8 content.
-fn unicode_to_bytes(s: &str, u2b: &HashMap<char, u8>) -> Vec<u8> {
-    if s.chars().all(|c| u2b.contains_key(&c)) {
-        s.chars().map(|c| u2b[&c]).collect()
-    } else {
-        s.as_bytes().to_vec()
+fn unicode_to_bytes_into(s: &str, u2b: &[i16; BYTE_UNICODE_TABLE_LEN], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(s.len());
+    for c in s.chars() {
+        let cp = c as usize;
+        if cp < BYTE_UNICODE_TABLE_LEN && u2b[cp] >= 0 {
+            out.push(u2b[cp] as u8);
+        } else {
+            out.clear();
+            out.extend_from_slice(s.as_bytes());
+            return;
+        }
     }
 }
 
@@ -405,46 +454,73 @@ fn build_bpe(tj: &TokenizerJson) -> Result<bpe::tiktoken::Tokenizer> {
         "byte_fallback tokenizers should use load_hf_sentencepiece instead"
     );
 
-    let (_b2u, u2b) = build_byte_unicode_tables();
+    let u2b = build_unicode_to_byte_table();
+    let mut buf_a = Vec::with_capacity(64);
+    let mut buf_b = Vec::with_capacity(64);
 
-    // Build vocab sorted by ID — each entry is the raw bytes for that token
+    // Build vocab sorted by ID — each entry is the raw bytes for that token.
+    // Resolve byte-string collisions by highest ID to match `vocab.iter().zip(0..)`.
     let max_id = tj.model.vocab.values().max().copied().unwrap_or(0) as usize;
-    let mut vocab: Vec<Arc<[u8]>> = vec![Arc::from(Vec::new().as_slice()); max_id + 1];
+    let empty: Arc<[u8]> = Arc::from([]);
+    let mut vocab: Vec<Arc<[u8]>> = vec![empty; max_id + 1];
     let mut vocab_inv: HashMap<Arc<[u8]>, TokenId, FxBuildHasher> =
         HashMap::with_capacity_and_hasher(tj.model.vocab.len(), FxBuildHasher);
     for (tok_str, &id) in &tj.model.vocab {
-        let bytes: Arc<[u8]> = unicode_to_bytes(tok_str, &u2b).into();
+        unicode_to_bytes_into(tok_str, &u2b, &mut buf_a);
+        let bytes: Arc<[u8]> = Arc::from(buf_a.as_slice());
         vocab[id as usize] = bytes.clone();
-        vocab_inv.insert(bytes, TokenId::from(id));
+        let tid = TokenId::from(id);
+        vocab_inv
+            .entry(bytes)
+            .and_modify(|cur| {
+                if tid.0 > cur.0 {
+                    *cur = tid;
+                }
+            })
+            .or_insert(tid);
     }
 
-    extend_vocab_with_added_tokens(&mut vocab, &tj.added_tokens);
-
-    // Build merges from the merge list. Each merge "a b" means:
-    // look up token IDs for "a" and "b", the merged token is vocab[concat(a,b)].
+    // Build merges from the merge list using reused scratch buffers (zero
+    // per-merge heap allocations).
     let mut entries: Vec<(TokenId, TokenId, TokenId)> = Vec::with_capacity(tj.model.merges.len());
     for [str_a, str_b] in &tj.model.merges {
-        let bytes_a = unicode_to_bytes(str_a, &u2b);
-        let bytes_b = unicode_to_bytes(str_b, &u2b);
-        let id_a = match vocab_inv.get(bytes_a.as_slice()) {
+        unicode_to_bytes_into(str_a, &u2b, &mut buf_a);
+        let id_a = match vocab_inv.get(buf_a.as_slice()) {
             Some(&id) => id,
             None => continue,
         };
-        let id_b = match vocab_inv.get(bytes_b.as_slice()) {
+        unicode_to_bytes_into(str_b, &u2b, &mut buf_b);
+        let id_b = match vocab_inv.get(buf_b.as_slice()) {
             Some(&id) => id,
             None => continue,
         };
-        let mut merged_bytes = bytes_a;
-        merged_bytes.extend_from_slice(&bytes_b);
-        let id_merged = match vocab_inv.get(merged_bytes.as_slice()) {
+        buf_a.extend_from_slice(&buf_b);
+        let id_merged = match vocab_inv.get(buf_a.as_slice()) {
             Some(&id) => id,
             None => continue,
         };
         entries.push((id_a, id_b, id_merged));
     }
 
+    // Match historical order: extend vocab with out-of-vocab added tokens after
+    // resolving merges, and keep `vocab_inv` synchronized so `from_hf_tables`
+    // avoids both the `Arc->Vec->Arc` roundtrip and rebuilding `vocab_inv`.
+    extend_vocab_with_added_tokens(&mut vocab, &mut vocab_inv, &tj.added_tokens);
     let byte_remapping = bpe::ByteRemapping::from_byte_vocab(&vocab)?;
-    let vocab: Vec<Vec<u8>> = vocab.into_iter().map(|a| a.to_vec()).collect();
+
+    // All added tokens (special and non-special) are matched atomically in the
+    // raw input by HF's AddedVocabulary; mirror that, including the
+    // whitespace-stripping flags.
+    let added_tokens = tj
+        .added_tokens
+        .iter()
+        .map(|t| bpe::tiktoken::AddedTokenDef {
+            content: t.content.as_bytes().into(),
+            id: TokenId::from(t.id),
+            lstrip: t.lstrip,
+            rstrip: t.rstrip,
+        })
+        .collect();
 
     // The fast merge loops take the merged token's ID as the merge priority,
     // which is only correct when the merge list produces IDs in rank order
@@ -459,7 +535,15 @@ fn build_bpe(tj: &TokenizerJson) -> Result<bpe::tiktoken::Tokenizer> {
         for (id_a, id_b, id_merged) in entries {
             merges.entry((id_a, id_b)).or_insert(id_merged);
         }
-        bpe::tiktoken::Tokenizer::new(merges, vocab, byte_remapping)
+        bpe::tiktoken::Tokenizer::from_hf_tables(
+            merges,
+            None,
+            vocab,
+            vocab_inv,
+            byte_remapping,
+            tj.model.ignore_merges,
+            added_tokens,
+        )
     } else {
         let mut merges: bpe::tiktoken::RankedMerges =
             HashMap::with_capacity_and_hasher(entries.len(), FxBuildHasher);
@@ -468,25 +552,18 @@ fn build_bpe(tj: &TokenizerJson) -> Result<bpe::tiktoken::Tokenizer> {
                 .entry(bpe::ranked_merge_key(id_a, id_b))
                 .or_insert((id_merged, rank as u32));
         }
-        bpe::tiktoken::Tokenizer::new_ranked(merges, vocab, byte_remapping)
+        bpe::tiktoken::Tokenizer::from_hf_tables(
+            HashMap::default(),
+            Some(merges),
+            vocab,
+            vocab_inv,
+            byte_remapping,
+            tj.model.ignore_merges,
+            added_tokens,
+        )
     };
     tokenizer.set_pretokenizer_type(detect_pretokenizer_type(&tj.pre_tokenizer)?);
     tokenizer.set_normalize_nfc(detect_nfc_normalizer(&tj.normalizer)?);
     tokenizer.set_add_prefix_space(detect_add_prefix_space(&tj.pre_tokenizer));
-    tokenizer.set_ignore_merges(tj.model.ignore_merges);
-    // All added tokens (special and non-special) are matched atomically in the
-    // raw input by HF's AddedVocabulary; mirror that, including the
-    // whitespace-stripping flags.
-    tokenizer.set_added_tokens(
-        tj.added_tokens
-            .iter()
-            .map(|t| bpe::tiktoken::AddedTokenDef {
-                content: t.content.as_bytes().into(),
-                id: TokenId::from(t.id),
-                lstrip: t.lstrip,
-                rstrip: t.rstrip,
-            })
-            .collect(),
-    );
     Ok(tokenizer)
 }

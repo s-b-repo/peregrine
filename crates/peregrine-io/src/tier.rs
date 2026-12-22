@@ -33,6 +33,10 @@ pub fn pick_lfru(heat: &[u32], last: &[u32], clock: u32, pinned: &[usize]) -> Op
     if pinned.iter().any(|&p| p >= heat.len()) {
         return None;
     }
+    let mut is_pinned = vec![false; heat.len()];
+    for &p in pinned {
+        is_pinned[p] = true;
+    }
     // coldest pinned slot
     let mut cold = 0usize;
     for z in 1..pinned.len() {
@@ -46,7 +50,7 @@ pub fn pick_lfru(heat: &[u32], last: &[u32], clock: u32, pinned: &[usize]) -> Op
     let mut hot: Option<usize> = None;
     let mut hs = 0u64;
     for e in 0..heat.len() {
-        if pinned.contains(&e) {
+        if is_pinned[e] {
             continue;
         }
         let score = lfru_score(heat[e], last[e], clock);
@@ -75,6 +79,10 @@ pub fn pick_swap(heat: &[u32], pinned: &[usize]) -> Option<Swap> {
     if heat.is_empty() || pinned.is_empty() || pinned.iter().any(|&p| p >= heat.len()) {
         return None;
     }
+    let mut is_pinned = vec![false; heat.len()];
+    for &p in pinned {
+        is_pinned[p] = true;
+    }
     let mut cold = 0usize;
     for z in 1..pinned.len() {
         if heat[pinned[z]] < heat[pinned[cold]] {
@@ -84,7 +92,7 @@ pub fn pick_swap(heat: &[u32], pinned: &[usize]) -> Option<Swap> {
     let mut hot: Option<usize> = None;
     let mut fh = 0u32;
     for (e, &h) in heat.iter().enumerate() {
-        if pinned.contains(&e) {
+        if is_pinned[e] {
             continue;
         }
         if h > fh {

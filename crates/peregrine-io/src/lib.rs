@@ -28,23 +28,20 @@ pub fn note_advisory_err(op: &str, err: &dyn std::fmt::Display) {
 }
 
 /// Whether `/proc` and `/sys` reads go through the ring (`COLI_IO_PROCFS`,
-/// default `ring`; `direct` or `0` restores a plain `read(2)`).
+/// default `direct`; `ring` or `1` opts in to io_uring).
 ///
-/// The knob exists because this is the one place where "all I/O is io_uring" is
-/// a cost rather than a win. procfs and sysfs files are synthetic — `stat`
-/// reports 0 bytes and the kernel cannot take io_uring's non-blocking fast path
-/// on them, so every such read is punted to an io-wq worker. Two callers are on
-/// warm paths (the RSS guard reads `/proc/self/statm` every few tokens, the
-/// energy meter reads RAPL per sample), which is exactly where that extra
-/// thread hand-off is worth being able to switch off and measure.
+/// procfs and sysfs files are synthetic — `stat` reports 0 bytes and the kernel
+/// cannot take io_uring's non-blocking fast path on them, so routing them
+/// through a depth-1 ring punts every read to an io-wq worker. Direct `read(2)`
+/// avoids both ring creation/teardown and the worker bounce on warm paths (the
+/// RSS guard reading `/proc/self/statm`, the energy meter reading RAPL).
+fn parse_procfs_via_ring(val: Option<&str>) -> bool {
+    matches!(val, Some("ring") | Some("1"))
+}
+
 pub fn procfs_via_ring() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        !matches!(
-            std::env::var("COLI_IO_PROCFS").as_deref(),
-            Ok("direct") | Ok("0")
-        )
-    })
+    *V.get_or_init(|| parse_procfs_via_ring(std::env::var("COLI_IO_PROCFS").ok().as_deref()))
 }
 
 /// Read a `/proc` or `/sys` file as a `String`, honouring [`procfs_via_ring`].
@@ -93,18 +90,21 @@ pub use slab::{
 };
 pub use tier::{decay, lfru_score, pick_lfru, pick_swap, Swap};
 pub use warmcache::{
-    CacheHit, CompressedSlab, ExpertSlab, PreparedInsert, ResidencyHint, WarmCache, PIN_PRIORITY,
+    CacheHit, CacheHitArc, CompressedSlab, ExpertSlab, PreparedInsert, ResidencyHint, WarmCache,
+    PIN_PRIORITY,
 };
 
-/// Cap glibc's per-thread malloc arenas (`M_ARENA_MAX=2`) so the many worker
-/// threads streaming ~18.9 MB expert buffers don't inflate RSS through arena
-/// fragmentation — the reason the engine otherwise needs `MALLOC_ARENA_MAX=2` in
-/// the environment. Call **once at process start**, before spawning the I/O and
-/// compute worker pools. Returns whether the cap was applied; a no-op (`false`)
-/// when the user already set `MALLOC_ARENA_MAX`, set `COLI_NO_ARENA_CAP`, or off
-/// glibc. This is the pragmatic form of B2's goal; a reusable landing-buffer pool
-/// (bounding the allocations themselves) is blocked by expert bytes being consumed
-/// into `QtWeight`, and buys little on top of this arena cap.
+/// Cap glibc's per-thread malloc arenas (`M_ARENA_MAX=2`) and pin
+/// `M_MMAP_THRESHOLD` (2 MiB) so the many worker threads streaming ~19 MB
+/// expert buffers return freed slabs to the OS via `munmap` instead of letting
+/// glibc's dynamic mmap threshold ratchet up to 32 MiB and trap them in arenas.
+///
+/// **Single-threaded precondition**: `mallopt(3)` is documented MT-Unsafe
+/// (`const:mallopt`), so callers **must** invoke this once at process startup
+/// before spawning Tokio, I/O, or compute threads. Returns whether the arena
+/// cap was applied; a no-op (`false`) when `MALLOC_ARENA_MAX` or
+/// `COLI_NO_ARENA_CAP` is set, or off glibc. `M_MMAP_THRESHOLD` is left
+/// untouched when `MALLOC_MMAP_THRESHOLD_` is set.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn cap_malloc_arenas() -> bool {
     if std::env::var_os("MALLOC_ARENA_MAX").is_some()
@@ -112,9 +112,19 @@ pub fn cap_malloc_arenas() -> bool {
     {
         return false; // respect an explicit user setting / opt-out
     }
-    // SAFETY: `mallopt` is a thread-safe glibc tuning call; `M_ARENA_MAX` bounds the
-    // number of allocation arenas. Returns 1 on success.
-    unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) == 1 }
+    // SAFETY: `mallopt(3)` is MT-Unsafe (`const:mallopt`); caller must invoke
+    // once at process startup before spawning threads. `M_ARENA_MAX` bounds
+    // arena count, and `M_MMAP_THRESHOLD` disables dynamic ratcheting so
+    // >=2 MiB allocations are mmap'd and munmap'd directly.
+    unsafe {
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            let rc = libc::mallopt(libc::M_MMAP_THRESHOLD, 2 * 1024 * 1024);
+            if rc != 1 {
+                note_advisory_err("mallopt(M_MMAP_THRESHOLD, 2MiB)", &"returned 0");
+            }
+        }
+        libc::mallopt(libc::M_ARENA_MAX, 2) == 1
+    }
 }
 
 /// Non-glibc: no per-thread arenas to cap.
@@ -130,5 +140,15 @@ mod arena_tests {
         // Must link and run without panicking; the boolean result depends on the
         // platform and environment (so it is not asserted).
         super::cap_malloc_arenas();
+    }
+
+    #[test]
+    fn procfs_via_ring_defaults_direct() {
+        assert!(!super::parse_procfs_via_ring(None));
+        assert!(!super::parse_procfs_via_ring(Some("direct")));
+        assert!(!super::parse_procfs_via_ring(Some("0")));
+        assert!(!super::parse_procfs_via_ring(Some("")));
+        assert!(super::parse_procfs_via_ring(Some("ring")));
+        assert!(super::parse_procfs_via_ring(Some("1")));
     }
 }

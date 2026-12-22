@@ -108,6 +108,10 @@ struct Args {
     /// Bytes of a session's history injected into one prompt (default 4096).
     #[arg(long, value_name = "N", requires = "nina_modules")]
     nina_session_bytes: Option<usize>,
+    /// Maximum bytes retained on disk per session turn file (default
+    /// `max(16 * --nina-session-bytes, 1 MiB)`; always keeps the newest turn).
+    #[arg(long, value_name = "N", requires = "nina_sessions")]
+    nina_session_retention_bytes: Option<usize>,
     /// Subnext tamper-evident container directory for unlimited persistent
     /// memory (relevance-ranked retrieval into a bounded attention window).
     #[arg(long, value_name = "DIR", requires = "nina_modules")]
@@ -160,6 +164,10 @@ struct Args {
     /// docs/serving.md). Without it, startup is unchanged.
     #[arg(long, value_name = "MANIFEST_JSON", conflicts_with = "omni_suite")]
     serving_manifest: Option<PathBuf>,
+    /// Force full SHA-256 weight verification when `--serving-manifest` is
+    /// supplied, even if the manifest does not pin weight digests.
+    #[arg(long)]
+    verify_hashes: bool,
     /// Hash the model directory (full weight digests) into a serving manifest
     /// at this path and exit. Loads no weights into the engine.
     #[arg(long, value_name = "MANIFEST_JSON", conflicts_with = "omni_suite")]
@@ -1422,12 +1430,22 @@ async fn debug_tokenize(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let req = http::json_body(body)?;
     let (prompt, ids) = encode_prompt(&state, &req).await?;
-    // Per-id decode alongside the ids: an id that renders to nothing is the
-    // signature that matters, and only the pairing makes it visible.
-    let pieces: Vec<Option<String>> = ids
-        .iter()
-        .map(|&token| state.inner.tokenizer.piece(token))
-        .collect();
+    // Per-id decode alongside the ids: take the lock-free handle once instead
+    // of acquiring a shard mutex per token (up to `max_prompt_tokens` times).
+    let pieces: Vec<Option<String>> = match state.inner.tokenizer.decode_handle() {
+        Some(handle) => ids
+            .iter()
+            .map(|&token| {
+                handle
+                    .token_bytes(token)
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            })
+            .collect(),
+        None => ids
+            .iter()
+            .map(|&token| state.inner.tokenizer.piece(token))
+            .collect(),
+    };
     Ok(Json(serde_json::json!({
         "prompt": prompt,
         "ids": ids,
@@ -1972,8 +1990,17 @@ async fn shutdown_signal() {
     eprintln!("peregrine-serve shutting down");
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Cap glibc arenas while still strictly single-threaded: `mallopt(3)` is
+    // MT-Unsafe, so it must run before Tokio or `StatusHandle` spawns threads.
+    peregrine_model::cap_malloc_arenas();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     // Report-and-exit modes that need no model.
     if args.build_info {
@@ -2167,9 +2194,6 @@ async fn serve_native(
     status: Option<Arc<status::StatusHandle>>,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     use peregrine_core::lifecycle::RunState;
-    // Cap glibc arenas before the model spawns its worker pools, so the server no
-    // longer needs `MALLOC_ARENA_MAX=2` in the environment to keep RSS flat.
-    peregrine_model::cap_malloc_arenas();
     eprintln!("{}", peregrine_model::startup_banner());
     install_moe_engine();
     // Tokenizer throughput bench: encode a text file through both backends and
@@ -2201,7 +2225,28 @@ async fn serve_native(
     if let Some(s) = &status {
         s.set(RunState::Loading);
     }
-    let mut model = Model::load(&dir)?;
+    // Overlap tokenizer JSON load/parse/cache-seeding with weight loading.
+    let tok_dir = dir.clone();
+    let tok_handle = std::thread::Builder::new()
+        .name("peregrine-tok-load".into())
+        .spawn(move || TokenBackend::load(&tok_dir));
+    let mut model = match Model::load(&dir) {
+        Ok(m) => m,
+        Err(e) => {
+            match tok_handle {
+                Ok(h) => match h.join() {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(te)) => peregrine_core::note_advisory_err("tokenizer load", &te),
+                    Err(panic_payload) => peregrine_core::note_advisory_err(
+                        "tokenizer load",
+                        &format!("loader thread panicked: {panic_payload:?}"),
+                    ),
+                },
+                Err(se) => peregrine_core::note_advisory_err("tokenizer load thread spawn", &se),
+            }
+            return Err(e.into());
+        }
+    };
     // `COLI_PREDICT_SOURCE`: force a specific prefetch predictor. The stdio binary
     // has always honoured this and the server never did, so the one knob that can
     // select `PhaseAware` was unreachable from the **batched** engine — which is
@@ -2212,7 +2257,18 @@ async fn serve_native(
     if let Some(name) = model.apply_predictor_override() {
         eprintln!("peregrine-serve: prefetch predictor = {name} (COLI_PREDICT_SOURCE)");
     }
-    let tokenizer = Arc::new(TokenBackend::load(&dir).map_err(|e| format!("tokenizer: {e}"))?);
+    let tokenizer = match tok_handle {
+        Ok(h) => match h.join() {
+            Ok(res) => Arc::new(res.map_err(|e| format!("tokenizer: {e}"))?),
+            Err(panic_payload) => {
+                return Err(format!("tokenizer loader thread panicked: {panic_payload:?}").into());
+            }
+        },
+        Err(e) => {
+            peregrine_core::note_advisory_err("tokenizer load thread spawn", &e);
+            Arc::new(TokenBackend::load(&dir).map_err(|te| format!("tokenizer: {te}"))?)
+        }
+    };
     // sPTC: hosted tools + the shadow executor. Inert (None) unless
     // --host-tool names at least one tool; speculation is the COLI_SPTC kill
     // switch's to veto. Built after the tokenizer because the hosted set is
@@ -2250,7 +2306,7 @@ async fn serve_native(
         if let Some(s) = &status {
             s.set(RunState::Verifying);
         }
-        let hash = m.needs_weight_hashes();
+        let hash = m.needs_weight_hashes() || args.verify_hashes;
         if hash {
             eprintln!(
                 "peregrine-serve: verifying serving manifest {} (hashing weights in full)",
@@ -3247,6 +3303,242 @@ mod serving_identity_tests {
             "{rec}"
         );
         drop(taken);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn native_stream_cli_flags_and_disconnect_releases_permit() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "peregrine_main_native_sse_{}_{}",
+            std::process::id(),
+            seed()
+        ));
+        let store = dir.join("store");
+        let write_st = |rel: &str,
+                        layer: Option<usize>,
+                        tensors: &[(&str, Vec<usize>, Vec<f32>)]|
+         -> Result<Value, Box<dyn std::error::Error>> {
+            let mut data = Vec::<u8>::new();
+            let mut header = serde_json::Map::new();
+            let mut sorted: Vec<_> = tensors.iter().collect();
+            sorted.sort_by_key(|(name, _, _)| *name);
+            for (name, shape, vals) in sorted {
+                let start = data.len();
+                for &v in vals {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+                header.insert(
+                    (*name).to_string(),
+                    json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+                );
+            }
+            let mut hdr = serde_json::to_vec(&Value::Object(header))?;
+            while hdr.len() % 8 != 0 {
+                hdr.push(b' ');
+            }
+            let mut file_bytes = Vec::with_capacity(8 + hdr.len() + data.len());
+            file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            file_bytes.extend_from_slice(&hdr);
+            file_bytes.extend_from_slice(&data);
+            let path = store.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, &file_bytes)?;
+            Ok(json!({
+                "path": rel,
+                "sha256": peregrine_core::sha256::sha256_hex(&file_bytes),
+                "bytes": file_bytes.len() as u64,
+                "layer": layer,
+            }))
+        };
+        let (h, c, f, inter, vocab) = (4usize, 2usize, 2usize, 2usize, 259usize);
+        std::fs::create_dir_all(&store)?;
+        std::fs::write(
+            store.join("config.json"),
+            json!({
+                "hidden_size": h,
+                "num_layers": 1,
+                "num_heads": 1,
+                "num_kv_heads": 1,
+                "context": 32,
+                "intermediate_size": inter,
+                "cond_hidden_size": c,
+                "frequency_embedding_size": f,
+                "attention": "dense",
+                "rotary_fraction": 0.5,
+                "qk_norm": false,
+                "experts_per_box": 1,
+                "top_box": 1,
+                "top_expert": 1,
+                "mosme_every": 2,
+                "vocab_size": vocab,
+            })
+            .to_string(),
+        )?;
+        let mut emb = vec![0.0f32; vocab * h];
+        for d in 0..h {
+            emb[65 * h + d] = 1.0;
+        }
+        let files = vec![
+            write_st(
+                "base/embed.safetensors",
+                None,
+                &[
+                    ("model.token_embedding.weight", vec![vocab, h], emb),
+                    ("model.time_embedder.linear_1.weight", vec![f, c], vec![0.0; f * c]),
+                    ("model.time_embedder.linear_1.bias", vec![c], vec![0.0; c]),
+                    ("model.time_embedder.linear_2.weight", vec![c, c], vec![0.0; c * c]),
+                    ("model.time_embedder.linear_2.bias", vec![c], vec![0.0; c]),
+                ],
+            )?,
+            write_st(
+                "base/head.safetensors",
+                None,
+                &[
+                    ("readout.weight", vec![2, h], vec![0.0; 2 * h]),
+                    ("readout.bias", vec![h], vec![0.0; h]),
+                ],
+            )?,
+            write_st(
+                "base/norm.safetensors",
+                None,
+                &[("model.final_norm.Rms.weight", vec![h], vec![1.0; h])],
+            )?,
+            write_st(
+                "base/layer-000.safetensors",
+                Some(0),
+                &[
+                    ("model.layers.0.ada_ln.linear.weight", vec![c, 6 * h], vec![0.0; c * 6 * h]),
+                    ("model.layers.0.ada_ln.linear.bias", vec![6 * h], vec![0.0; 6 * h]),
+                    ("model.layers.0.layernorm_before.Rms.weight", vec![h], vec![1.0; h]),
+                    ("model.layers.0.layernorm_after.Rms.weight", vec![h], vec![1.0; h]),
+                    ("model.layers.0.attention.query.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.query.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.attention.key.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.key.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.attention.value.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.value.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.attention.dense.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.dense.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.mlp.Dense.fc_in.weight", vec![h, inter], vec![0.0; h * inter]),
+                    ("model.layers.0.mlp.Dense.fc_in.bias", vec![inter], vec![0.0; inter]),
+                    ("model.layers.0.mlp.Dense.fc_out.weight", vec![inter, h], vec![0.0; inter * h]),
+                    ("model.layers.0.mlp.Dense.fc_out.bias", vec![h], vec![0.0; h]),
+                ],
+            )?,
+        ];
+        std::fs::write(
+            store.join("manifest.json"),
+            json!({
+                "format_version": 1,
+                "base_digest": "b".repeat(64),
+                "student_config": {"context": 32},
+                "domains": [
+                    {"module": {"group": "field", "key": "general"}, "contract_domain": "field/general", "module_digest": "2".repeat(64)},
+                ],
+                "files": files,
+            })
+            .to_string(),
+        )?;
+
+        let store_arg = store.to_string_lossy().into_owned();
+        let args = Args::try_parse_from([
+            "peregrine-serve",
+            "--nina-modules",
+            &store_arg,
+            "--nina-stream-native",
+            "--nina-repetition-penalty",
+            "1.1",
+            "--nina-no-repeat-ngram",
+            "3",
+            "--nina-threads",
+            "2",
+            "--max-batch",
+            "1",
+        ])?;
+        assert!(args.nina_stream_native);
+        assert_eq!(args.nina_no_repeat_ngram, 3);
+        assert_eq!(args.nina_threads, 2);
+
+        let opts = nina_modules::NativeStreamOptions {
+            repetition_penalty: 1.0,
+            no_repeat_ngram_size: 0,
+            threads: args.nina_threads,
+        };
+        let nina = nina_modules::NinaModules::load(
+            &store,
+            nina_modules::NinaEngineOptions {
+                decoder: None,
+                native: Some(opts),
+            },
+            dir.join("root"),
+            None,
+            8,
+            1,
+            None,
+        )?;
+        let streamer = Arc::new(peregrine_model::nina_stream::NinaModuleStreamer::open(
+            &store,
+            peregrine_core::module_store::Verify::Full,
+            opts.threads,
+        )?);
+        let resolved = nina.resolve("nina/auto", None).map_err(|e| e.message)?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            // 1. Simulate client disconnect right after the first streamed delta;
+            // the single admission permit (`max_batch = 1`) must be released once
+            // the blocking worker observes the dropped receiver.
+            let mut handle = nina
+                .complete_native_stream(
+                    streamer.clone(),
+                    opts,
+                    &resolved,
+                    "A",
+                    6,
+                    ("none (native stream)", 0),
+                )
+                .map_err(|e| e.message)?;
+            let first = handle.deltas.recv().await;
+            assert!(first.is_some(), "expected at least one streamed delta");
+            drop(handle);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let second = loop {
+                match nina.complete_native_stream(
+                    streamer.clone(),
+                    opts,
+                    &resolved,
+                    "A",
+                    3,
+                    ("none (native stream)", 0),
+                ) {
+                    Ok(h) => break h,
+                    Err(err) if err.status == axum::http::StatusCode::SERVICE_UNAVAILABLE => {
+                        if std::time::Instant::now() >= deadline {
+                            return Err("permit was not released after client disconnect".into());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    Err(err) => return Err(err.message.into()),
+                }
+            };
+            let mut deltas = second.deltas;
+            let mut text = String::new();
+            while let Some(chunk) = deltas.recv().await {
+                text.push_str(&chunk);
+            }
+            let report = second.report.await?.map_err(|e| e.message)?;
+            assert_eq!(text, "AAA");
+            assert_eq!(report["answer"].as_str(), Some("AAA"));
+            assert_eq!(report["finish"].as_str(), Some("length"));
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

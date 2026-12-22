@@ -28,9 +28,8 @@
 //! files.
 
 use crate::requant::expert_coords;
-use crate::stwrite::{write_streaming, PieceMeta};
+use crate::stwrite::{dtype_str, expert_region_rank, write_streaming, PieceMeta, COPY_CHUNK};
 use peregrine_core::config::Cfg;
-use peregrine_core::dtype::Dtype;
 use peregrine_core::safetensors::{layer_tensor, SafeTensors, TensorInfo};
 use peregrine_core::{Context, Error};
 use std::collections::BTreeMap;
@@ -39,32 +38,9 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-/// Streaming copy/compare chunk. Bounds resident memory per tensor regardless
-/// of tensor size — a 2.69 GB source shard is never materialised.
-const COPY_CHUNK: usize = 4 << 20;
-
 /// Trunk files roll to a new file once they reach this size (≤ ~5 GB each, so
 /// a group's trunk can still be placed file-by-file).
 pub const TRUNK_SHARD_BYTES: u64 = 5_000_000_000;
-
-/// The six per-expert regions, in the order the engine's **merge** wants them
-/// on disk — NOT the order the lane submits reads. `concurrent.rs::merge_run`
-/// folds one expert's three WEIGHT regions into a single extent and its three
-/// SCALE regions into another, so weights must form one abutting run and
-/// scales another. The first cut of this tool wrote read order
-/// (weight, qs, weight, qs, ...), which wedges an 8 KB scale between every
-/// pair of weights: no run survives, coalescing measured 0.0 % (vs the
-/// original checkpoint's 99.5 %), and every expert cost six scattered reads
-/// instead of two — the layout regression that sank the first sweep on the
-/// resharded tier (2026-08-10, b16-rep1: pool delivered 0.86 GB/s).
-const EXPERT_REGION_ORDER: [&str; 6] = [
-    "gate_proj.weight",
-    "up_proj.weight",
-    "down_proj.weight",
-    "gate_proj.weight.qs",
-    "up_proj.weight.qs",
-    "down_proj.weight.qs",
-];
 
 /// One storage group: a name (becomes part of every output filename) and a
 /// relative bandwidth weight.
@@ -188,22 +164,6 @@ pub struct WriteReport {
     pub manifest: PathBuf,
 }
 
-/// Rank of a routed-expert tensor within its expert's on-disk run: the six
-/// known regions in engine read order, anything unexpected after them by name.
-fn region_rank(name: &str) -> (usize, &str) {
-    let suffix = name
-        .split(".mlp.experts.")
-        .nth(1)
-        .and_then(|rest| rest.split_once('.'))
-        .map(|(_, s)| s)
-        .unwrap_or("");
-    let rank = EXPERT_REGION_ORDER
-        .iter()
-        .position(|&s| s == suffix)
-        .unwrap_or(EXPERT_REGION_ORDER.len());
-    (rank, suffix)
-}
-
 /// layer → (expert → that expert's tensor names, in engine read order).
 type ExpertMap = BTreeMap<usize, BTreeMap<usize, Vec<String>>>;
 
@@ -229,7 +189,7 @@ fn scan(st: &SafeTensors, mtp_cutoff: Option<usize>) -> (ExpertMap, Vec<String>)
     }
     for layer in experts.values_mut() {
         for names in layer.values_mut() {
-            names.sort_by(|a, b| region_rank(a).cmp(&region_rank(b)));
+            names.sort_by(|a, b| expert_region_rank(a).cmp(&expert_region_rank(b)));
         }
     }
     (experts, trunk)
@@ -466,17 +426,6 @@ fn plan_with(st: &SafeTensors, model: &Path, opts: &Options) -> Result<Plan, Err
         token_share,
         tensors_total: st.tensors().len(),
     })
-}
-
-fn dtype_str(d: Dtype) -> &'static str {
-    match d {
-        Dtype::F32 => "F32",
-        Dtype::Bf16 => "BF16",
-        Dtype::F16 => "F16",
-        Dtype::U8 => "U8",
-        Dtype::F8E4M3 => "F8_E4M3",
-        Dtype::I64 => "I64",
-    }
 }
 
 /// Header entry for a verbatim copy: source dtype/shape exactly, plus any
@@ -930,6 +879,7 @@ pub fn verify(model: &Path, out: &Path) -> Result<VerifyReport, Error> {
 mod tests {
     use super::*;
     use crate::requant::ShardWriter;
+    use crate::stwrite::EXPERT_REGION_ORDER;
 
     fn fixture_dirs(tag: &str) -> (PathBuf, PathBuf) {
         let dir =

@@ -243,14 +243,26 @@ pub fn ram_verdict(p: &LoadProjection, mem_available: u64, overcommit: bool) -> 
     ))
 }
 
+/// KV bytes for one sequence of `ctx` tokens in a given element width
+/// (`elem_bytes` = 4 for f32, 2 for f16).
+pub fn kv_pool_bytes_with_dtype(
+    row_a: u64,
+    row_b: u64,
+    elem_bytes: u64,
+    n_kv_layers: u64,
+    ctx: u64,
+) -> u64 {
+    row_a
+        .saturating_add(row_b)
+        .saturating_mul(elem_bytes)
+        .saturating_mul(n_kv_layers)
+        .saturating_mul(ctx)
+}
+
 /// KV bytes for one sequence of `ctx` tokens: MLA keeps a `kv_lora + qk_rope`
 /// latent row per layer per position, as f32.
 pub fn kv_pool_bytes(kv_lora: u64, qk_rope: u64, n_layers: u64, ctx: u64) -> u64 {
-    kv_lora
-        .saturating_add(qk_rope)
-        .saturating_mul(4)
-        .saturating_mul(n_layers)
-        .saturating_mul(ctx)
+    kv_pool_bytes_with_dtype(kv_lora, qk_rope, 4, n_layers, ctx)
 }
 
 #[cfg(test)]

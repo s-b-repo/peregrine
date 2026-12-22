@@ -43,6 +43,185 @@ impl Compression {
     }
 }
 
+use std::cell::RefCell;
+
+/// Default maximum single-shot allocation for zstd bulk decompression; larger
+/// declared sizes fall back to bounded streaming decode in [`decode`] (and are
+/// rejected outright in [`decode_into`]) to prevent crafted-header OOM.
+pub const DEFAULT_MAX_BULK_DECODE_BYTES: usize = 1 << 30;
+
+fn parse_bulk_decode_cap(raw: Option<&str>) -> usize {
+    let Some(s) = raw else {
+        return DEFAULT_MAX_BULK_DECODE_BYTES;
+    };
+    match s.trim().parse::<usize>() {
+        Ok(n) if n > 0 => n,
+        Ok(_) => {
+            peregrine_io::note_advisory_err(
+                "COLI_MAX_BULK_DECODE_BYTES must be positive (using default)",
+                &"0",
+            );
+            DEFAULT_MAX_BULK_DECODE_BYTES
+        }
+        Err(e) => {
+            peregrine_io::note_advisory_err(
+                "COLI_MAX_BULK_DECODE_BYTES parse (using default)",
+                &e,
+            );
+            DEFAULT_MAX_BULK_DECODE_BYTES
+        }
+    }
+}
+
+/// Active bulk-decode byte ceiling (`COLI_MAX_BULK_DECODE_BYTES`, defaulting to
+/// [`DEFAULT_MAX_BULK_DECODE_BYTES`]).
+pub fn max_bulk_decode_bytes() -> usize {
+    match std::env::var("COLI_MAX_BULK_DECODE_BYTES") {
+        Ok(v) => parse_bulk_decode_cap(Some(&v)),
+        Err(std::env::VarError::NotPresent) => DEFAULT_MAX_BULK_DECODE_BYTES,
+        Err(e) => {
+            peregrine_io::note_advisory_err("COLI_MAX_BULK_DECODE_BYTES read", &e);
+            DEFAULT_MAX_BULK_DECODE_BYTES
+        }
+    }
+}
+
+/// Validate a standard zstd frame header (RFC 8878 §3.1.1.1) before allocating
+/// any decode buffer or initializing a decompressor. Returns the declared
+/// `Frame_Content_Size` when present, rejecting bad magic, reserved bits,
+/// truncated headers, and frames claiming more output than `declared_len`.
+fn validate_zstd_frame_header(
+    payload: &[u8],
+    declared_len: usize,
+) -> Result<Option<u64>, crate::Error> {
+    use crate::Error;
+    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+    if payload.len() < 5 {
+        return Err(Error::Format(format!(
+            "zstd frame header truncated ({} bytes)",
+            payload.len()
+        )));
+    }
+    let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    if magic != ZSTD_MAGIC {
+        return Err(Error::Format(format!(
+            "invalid zstd frame magic 0x{magic:08x}"
+        )));
+    }
+    let fhd = payload[4];
+    // Bit 3 is reserved in RFC 8878 §3.1.1.1.1 and must be zero.
+    if (fhd & 0x08) != 0 {
+        return Err(Error::Format("invalid zstd frame header descriptor".into()));
+    }
+    let content_checksum = (fhd & 0x04) != 0;
+    let single_segment = (fhd & 0x20) != 0;
+    let window_bytes = usize::from(!single_segment);
+    let dict_bytes = match fhd & 0x03 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let fcs_bytes = match fhd >> 6 {
+        0 if single_segment => 1usize,
+        0 => 0,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let fcs_off = 5 + window_bytes + dict_bytes;
+    let header_end = fcs_off + fcs_bytes;
+    // Every valid zstd frame carries at least one 3-byte block header after its
+    // frame header, plus an optional 4-byte trailing content checksum.
+    let min_frame_len = header_end + 3 + usize::from(content_checksum) * 4;
+    if payload.len() < min_frame_len {
+        return Err(Error::Format(format!(
+            "zstd frame truncated: got {} bytes, need at least {min_frame_len}",
+            payload.len()
+        )));
+    }
+    let fcs = match fcs_bytes {
+        0 => None,
+        1 => Some(u64::from(payload[fcs_off])),
+        2 => Some(u64::from(u16::from_le_bytes([
+            payload[fcs_off],
+            payload[fcs_off + 1],
+        ])) + 256),
+        4 => Some(u64::from(u32::from_le_bytes([
+            payload[fcs_off],
+            payload[fcs_off + 1],
+            payload[fcs_off + 2],
+            payload[fcs_off + 3],
+        ]))),
+        _ => Some(u64::from_le_bytes([
+            payload[fcs_off],
+            payload[fcs_off + 1],
+            payload[fcs_off + 2],
+            payload[fcs_off + 3],
+            payload[fcs_off + 4],
+            payload[fcs_off + 5],
+            payload[fcs_off + 6],
+            payload[fcs_off + 7],
+        ])),
+    };
+    if let Some(frame_len) = fcs {
+        if frame_len > declared_len as u64 {
+            return Err(Error::Format(format!(
+                "zstd frame content size {frame_len} exceeds declared length {declared_len}"
+            )));
+        }
+    }
+    Ok(fcs)
+}
+
+fn with_decompressor<T>(
+    f: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> Result<T, crate::Error>,
+) -> Result<T, crate::Error> {
+    use crate::Context;
+    ZSTD_DECOMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let dec = match slot.as_mut() {
+            Some(d) => d,
+            None => {
+                let d = zstd::bulk::Decompressor::new()
+                    .ctx(|| "zstd decompressor init".to_string())?;
+                slot.insert(d)
+            }
+        };
+        f(dec)
+    })
+}
+
+fn decode_streaming_bounded(
+    payload: &[u8],
+    orig_len: usize,
+) -> Result<Vec<u8>, crate::Error> {
+    use crate::{Context, Error};
+    use std::io::Read;
+    let limit = (orig_len as u64)
+        .checked_add(1)
+        .ok_or_else(|| Error::Format(format!("zstd declared size {orig_len} overflows u64")))?;
+    let mut out = Vec::new();
+    let dec = zstd::stream::Decoder::new(payload).ctx(|| "zstd decoder".to_string())?;
+    dec.take(limit)
+        .read_to_end(&mut out)
+        .ctx(|| "zstd decode".to_string())?;
+    if out.len() != orig_len {
+        return Err(Error::Format(format!(
+            "zstd decompressed length mismatch: header says {orig_len}, got {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+    static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
 /// Compress `raw` with the given scheme. `level` is the zstd compression level
 /// (1..=22 typical; 3 is a sensible default for streaming inference). Returns
 /// the raw bytes unchanged for [`Compression::None`].
@@ -58,7 +237,89 @@ pub fn encode(raw: &[u8], scheme: Compression, level: i32) -> Result<Vec<u8>, cr
                     "zstd level {level} is outside the valid range 1..=22"
                 )));
             }
-            zstd::stream::encode_all(raw, level).ctx(|| "zstd encode".to_string())
+            ZSTD_COMPRESSOR.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                match slot.as_mut() {
+                    Some((cur_level, comp)) => {
+                        if *cur_level != level {
+                            comp.set_compression_level(level)
+                                .ctx(|| "zstd set level".to_string())?;
+                            *cur_level = level;
+                        }
+                        comp.compress(raw).ctx(|| "zstd encode".to_string())
+                    }
+                    None => {
+                        let mut comp = zstd::bulk::Compressor::new(level)
+                            .ctx(|| "zstd compressor init".to_string())?;
+                        let out = comp.compress(raw).ctx(|| "zstd encode".to_string())?;
+                        *slot = Some((level, comp));
+                        Ok(out)
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// Decompress `payload` directly into `out`, which must be exactly the declared
+/// pre-compression length. Reuses a thread-local zstd `DCtx` and refuses frames
+/// that expand beyond or fall short of `out.len()`, lengths above
+/// [`max_bulk_decode_bytes`], and corrupt frame headers before decoding.
+pub fn decode_into(
+    payload: &[u8],
+    scheme: Compression,
+    out: &mut [u8],
+) -> Result<(), crate::Error> {
+    decode_into_with_cap(payload, scheme, out, max_bulk_decode_bytes())
+}
+
+/// Like [`decode_into`], with an explicit bulk-decode size ceiling checked
+/// before touching the frame or decompressor.
+pub fn decode_into_with_cap(
+    payload: &[u8],
+    scheme: Compression,
+    out: &mut [u8],
+    max_bulk_bytes: usize,
+) -> Result<(), crate::Error> {
+    use crate::{Context, Error};
+    match scheme {
+        Compression::None => {
+            if payload.len() != out.len() {
+                return Err(Error::Format(format!(
+                    "uncompressed length mismatch: header says {}, got {}",
+                    out.len(),
+                    payload.len()
+                )));
+            }
+            out.copy_from_slice(payload);
+            Ok(())
+        }
+        Compression::Zstd => {
+            let want = out.len();
+            if want > max_bulk_bytes {
+                return Err(Error::Format(format!(
+                    "zstd declared size {want} exceeds bulk decode cap {max_bulk_bytes}"
+                )));
+            }
+            validate_zstd_frame_header(payload, want)?;
+            let written = if want == 0 {
+                let mut probe = [0u8; 1];
+                with_decompressor(|dec| {
+                    dec.decompress_to_buffer(payload, &mut probe[..])
+                        .ctx(|| "zstd decode".to_string())
+                })?
+            } else {
+                with_decompressor(|dec| {
+                    dec.decompress_to_buffer(payload, out)
+                        .ctx(|| "zstd decode".to_string())
+                })?
+            };
+            if written != want {
+                return Err(Error::Format(format!(
+                    "zstd decompressed length mismatch: header says {want}, got {written}"
+                )));
+            }
+            Ok(())
         }
     }
 }
@@ -70,6 +331,20 @@ pub fn decode(
     payload: &[u8],
     scheme: Compression,
     orig_len: usize,
+) -> Result<Vec<u8>, crate::Error> {
+    decode_with_cap(payload, scheme, orig_len, max_bulk_decode_bytes())
+}
+
+/// Like [`decode`], with an explicit bulk-decode ceiling. Corrupt headers and
+/// frames exceeding `orig_len` fail before any output allocation; declarations
+/// above `max_bulk_bytes` or frames without an exact matching content size fall
+/// back to bounded streaming decode so a crafted header cannot force an eager
+/// giant allocation.
+pub fn decode_with_cap(
+    payload: &[u8],
+    scheme: Compression,
+    orig_len: usize,
+    max_bulk_bytes: usize,
 ) -> Result<Vec<u8>, crate::Error> {
     use crate::{Context, Error};
     match scheme {
@@ -83,17 +358,19 @@ pub fn decode(
             Ok(payload.to_vec())
         }
         Compression::Zstd => {
-            // Bounded decode: the frame header is attacker/corruption-controlled,
-            // so a few KB can expand to hundreds of GB. Reading at most
-            // `orig_len + 1` caps memory while still detecting an overrun (the
-            // extra byte makes "too long" observable), and the length check
-            // below catches truncation.
-            use std::io::Read;
-            let mut out = Vec::with_capacity(orig_len.min(1 << 30));
-            let dec = zstd::stream::Decoder::new(payload).ctx(|| "zstd decoder".to_string())?;
-            dec.take(orig_len as u64 + 1)
-                .read_to_end(&mut out)
-                .ctx(|| "zstd decode".to_string())?;
+            let fcs = validate_zstd_frame_header(payload, orig_len)?;
+            if orig_len == 0 {
+                let mut empty = [];
+                decode_into_with_cap(payload, Compression::Zstd, &mut empty, max_bulk_bytes)?;
+                return Ok(Vec::new());
+            }
+            if orig_len > max_bulk_bytes || fcs != Some(orig_len as u64) {
+                return decode_streaming_bounded(payload, orig_len);
+            }
+            let out = with_decompressor(|dec| {
+                dec.decompress(payload, orig_len)
+                    .ctx(|| "zstd decode".to_string())
+            })?;
             if out.len() != orig_len {
                 return Err(Error::Format(format!(
                     "zstd decompressed length mismatch: header says {orig_len}, got {}",
@@ -224,5 +501,57 @@ mod tests {
         assert_eq!(Compression::from_tag(Some("garbage")), Compression::None);
         assert_eq!(Compression::Zstd.tag(), Some("zstd"));
         assert_eq!(Compression::None.tag(), None);
+    }
+
+    #[test]
+    fn parse_bulk_decode_cap_validates_values() {
+        assert_eq!(parse_bulk_decode_cap(None), DEFAULT_MAX_BULK_DECODE_BYTES);
+        assert_eq!(parse_bulk_decode_cap(Some("4096")), 4096);
+        assert_eq!(parse_bulk_decode_cap(Some("0")), DEFAULT_MAX_BULK_DECODE_BYTES);
+        assert_eq!(parse_bulk_decode_cap(Some("abc")), DEFAULT_MAX_BULK_DECODE_BYTES);
+    }
+
+    #[test]
+    fn decode_into_rejects_over_cap_and_corrupt_headers() -> Result<(), crate::Error> {
+        let raw = vec![42u8; 128];
+        let frame = encode(&raw, Compression::Zstd, 3)?;
+        let mut out = vec![0u8; 128];
+        // Declared size > explicit cap rejected cleanly.
+        let err = decode_into_with_cap(&frame, Compression::Zstd, &mut out, 64);
+        assert!(err.is_err());
+        assert!(format!("{err:?}").contains("cap"));
+        // Exact cap succeeds.
+        decode_into_with_cap(&frame, Compression::Zstd, &mut out, 128)?;
+        assert_eq!(out, raw);
+        // Corrupt magic, reserved bit, truncated header, and oversized frame content size.
+        assert!(decode_into_with_cap(b"not-zstd", Compression::Zstd, &mut out, 128).is_err());
+        assert!(decode_into_with_cap(&frame[..4], Compression::Zstd, &mut out, 128).is_err());
+        let mut bad_fhd = frame.clone();
+        bad_fhd[4] |= 0x08;
+        assert!(decode_into_with_cap(&bad_fhd, Compression::Zstd, &mut out, 128).is_err());
+        let mut small_out = vec![0u8; 32];
+        assert!(decode_into_with_cap(&frame, Compression::Zstd, &mut small_out, 128).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_rejects_corrupt_and_oversized_declarations_without_eager_alloc(
+    ) -> Result<(), crate::Error> {
+        // Corrupt header with huge declared size must fail before any allocation.
+        assert!(decode(b"bad!", Compression::Zstd, DEFAULT_MAX_BULK_DECODE_BYTES).is_err());
+        // Valid tiny 16-byte frame claiming 1 GiB must not eagerly allocate 1 GiB
+        // (routes to bounded streaming decode and rejects the mismatch).
+        let tiny = encode(&[5u8; 16], Compression::Zstd, 3)?;
+        assert!(decode(&tiny, Compression::Zstd, DEFAULT_MAX_BULK_DECODE_BYTES).is_err());
+        // Frame larger than an explicit cap still round-trips via bounded streaming.
+        let data = vec![9u8; 256];
+        let enc = encode(&data, Compression::Zstd, 3)?;
+        assert_eq!(decode_with_cap(&enc, Compression::Zstd, 256, 64)?, data);
+        // Empty frame round-trips through both decode and decode_into.
+        let empty = encode(&[], Compression::Zstd, 3)?;
+        assert!(decode(&empty, Compression::Zstd, 0)?.is_empty());
+        let mut empty_out = [];
+        decode_into(&empty, Compression::Zstd, &mut empty_out)?;
+        Ok(())
     }
 }

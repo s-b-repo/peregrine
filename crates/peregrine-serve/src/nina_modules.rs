@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,13 +31,15 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use parking_lot::Mutex;
 use peregrine_core::module_store::Verify;
 use peregrine_core::Error;
 use peregrine_model::nina_stream::{NinaDecodeOptions, NinaModuleStreamer};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::omni::{canonical_path, run_worker};
 use crate::{bind, chunk_event, chunk_payload, http, seed, shutdown_signal, unix_seconds};
@@ -47,14 +50,26 @@ const MAX_BODY_BYTES: usize = 4 * MAX_INPUT_BYTES + 8192;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DOMAIN_FILES: usize = 8;
 const MAX_DOMAIN_FILE_BYTES: usize = 512;
+const SUBNEXT_INGEST_QUEUE: usize = 64;
+const STREAM_DELTA_QUEUE: usize = 256;
 /// The decoder's own per-request generation ceiling (`nina chat`).
 const DECODER_MAX_NEW: usize = 1024;
 const DEADLINE: Duration = Duration::from_secs(115);
+static SUBNEXT_TURN_NONCE: AtomicU64 = AtomicU64::new(0);
 /// The model-id prefix of this mode.
 pub(crate) const PREFIX: &str = "nina";
 
 fn default_model() -> String {
     format!("{PREFIX}/auto")
+}
+
+fn next_turn_nonce() -> String {
+    let seq = SUBNEXT_TURN_NONCE.fetch_add(1, Ordering::Relaxed);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{ts}-{seq}", std::process::id())
 }
 
 /// Optional Subnext (`dcr`) unlimited persistent memory backend.
@@ -63,6 +78,7 @@ pub(crate) struct SubnextBridge {
     store: PathBuf,
     dcr: PathBuf,
     budget: usize,
+    ingest_tx: Arc<Mutex<Option<mpsc::Sender<(String, String)>>>>,
 }
 
 impl SubnextBridge {
@@ -77,7 +93,37 @@ impl SubnextBridge {
             store,
             dcr,
             budget,
+            ingest_tx: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Queue a turn for asynchronous background `dcr ingest` so the HTTP
+    /// response does not block on subprocess spawn or temp-file churn.
+    pub(crate) fn enqueue_turn(&self, user: String, assistant: String) {
+        if user.trim().is_empty() || assistant.trim().is_empty() {
+            return;
+        }
+        let tx = {
+            let mut slot = self.ingest_tx.lock();
+            if let Some(existing) = slot.as_ref().filter(|s| !s.is_closed()) {
+                existing.clone()
+            } else {
+                let (tx, mut rx) = mpsc::channel::<(String, String)>(SUBNEXT_INGEST_QUEUE);
+                let worker = self.clone();
+                tokio::spawn(async move {
+                    while let Some((u, a)) = rx.recv().await {
+                        if let Err(err) = worker.ingest_turn(&u, &a).await {
+                            peregrine_io::note_advisory_err("subnext background ingest", &err);
+                        }
+                    }
+                });
+                *slot = Some(tx.clone());
+                tx
+            }
+        };
+        if let Err(err) = tx.try_send((user, assistant)) {
+            peregrine_io::note_advisory_err("subnext ingest queue", &err);
+        }
     }
 
     pub(crate) async fn plan(&self, query: &str) -> Result<String, Error> {
@@ -129,10 +175,23 @@ impl SubnextBridge {
             run_worker(&mut ev_cmd, Some(query.as_bytes())),
         )
         .await;
-        let Ok(Ok(ev_output)) = ev_out else {
-            return Ok(planned);
+        let ev_output = match ev_out {
+            Ok(Ok(output)) => output,
+            Ok(Err(io_err)) => {
+                peregrine_io::note_advisory_err("subnext context-read spawn", &io_err);
+                return Ok(planned);
+            }
+            Err(elapsed) => {
+                peregrine_io::note_advisory_err("subnext context-read timeout", &elapsed);
+                return Ok(planned);
+            }
         };
         if !ev_output.status.success() {
+            let err_msg = String::from_utf8_lossy(&ev_output.stderr);
+            peregrine_io::note_advisory_err(
+                "subnext context-read exit",
+                &format!("{}: {}", ev_output.status, err_msg.trim()),
+            );
             return Ok(planned);
         }
         let raw = String::from_utf8_lossy(&ev_output.stdout);
@@ -143,32 +202,34 @@ impl SubnextBridge {
         if user.trim().is_empty() || assistant.trim().is_empty() {
             return Ok(());
         }
-        if let Some(parent) = self.store.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    Error::Format(format!(
-                        "creating subnext store parent '{}': {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-        }
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "peregrine-subnext-turn-{}-{nonce}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&tmp_dir)
-            .map_err(|e| Error::Format(format!("creating temp turn dir: {e}")))?;
+        let store_parent = self.store.parent().map(Path::to_path_buf);
+        let nonce = next_turn_nonce();
+        let tmp_dir = std::env::temp_dir().join(format!("peregrine-subnext-turn-{nonce}"));
         let turn_path = tmp_dir.join(format!("turn-{nonce}.txt"));
         // Avoid `user:` / `assistant:` prefixes — Subnext's fact extractor
         // treats leading `word:` tokens as mutable keys that supersede prior turns.
         let body = format!("{}\n\n{}\n", user.trim(), assistant.trim());
-        std::fs::write(&turn_path, body)
-            .map_err(|e| Error::Format(format!("writing temp turn file: {e}")))?;
+        let prep_dir = tmp_dir.clone();
+        let prep_path = turn_path.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), Error> {
+            if let Some(parent) = store_parent.as_deref() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        Error::Format(format!(
+                            "creating subnext store parent '{}': {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+            }
+            std::fs::create_dir_all(&prep_dir)
+                .map_err(|e| Error::Format(format!("creating temp turn dir: {e}")))?;
+            std::fs::write(&prep_path, body)
+                .map_err(|e| Error::Format(format!("writing temp turn file: {e}")))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| Error::Format(format!("subnext ingest prep join failed: {e}")))??;
         let mut cmd = Command::new(&self.dcr);
         cmd.arg("--store")
             .arg(&self.store)
@@ -177,8 +238,10 @@ impl SubnextBridge {
             .kill_on_drop(true)
             .env_remove("PEREGRINE_API_KEY");
         let res = tokio::time::timeout(Duration::from_secs(60), run_worker(&mut cmd, None)).await;
-        if let Err(e) = std::fs::remove_dir_all(&tmp_dir) {
-            peregrine_io::note_advisory_err("subnext temp turn cleanup", &e);
+        match tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&tmp_dir)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => peregrine_io::note_advisory_err("subnext temp turn cleanup", &e),
+            Err(e) => peregrine_io::note_advisory_err("subnext temp turn cleanup join", &e),
         }
         let output = res
             .map_err(|e| Error::Format(format!("subnext ingest timed out: {e}")))?
@@ -229,7 +292,7 @@ pub(crate) struct NinaModules {
     aliases: BTreeMap<String, String>,
     context: usize,
     max_tokens: usize,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     /// Durable conversation memory, when `--nina-sessions` names a directory.
     /// `None` is single-turn serving: the historical behaviour, and the only
     /// mode a store without a sessions directory runs in.
@@ -243,6 +306,104 @@ pub(crate) struct NinaModules {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Resolved {
     pub domain: String,
+}
+
+/// Handle returned by [`NinaModules::complete_native_stream`]: live valid
+/// UTF-8 token deltas plus the final `nina-chat/1` JSON report.
+pub(crate) struct NativeStreamHandle {
+    pub deltas: mpsc::Receiver<String>,
+    pub report: oneshot::Receiver<Result<Value, ApiError>>,
+}
+
+struct NativePlan {
+    contract: String,
+    selection_mode: &'static str,
+    group: String,
+    key: String,
+    digest: String,
+    decode_opts: NinaDecodeOptions,
+}
+
+fn format_ctx_source(has_subnext: bool, has_session: bool) -> &'static str {
+    match (has_subnext, has_session) {
+        (true, true) => "subnext+session_memory",
+        (true, false) => "subnext",
+        (false, true) => "session_memory",
+        (false, false) => "none (native stream)",
+    }
+}
+
+fn send_delta_bounded(
+    tx: &mpsc::Sender<String>,
+    chunk: String,
+    deadline: std::time::Instant,
+) -> bool {
+    let mut pending = chunk;
+    loop {
+        match tx.try_send(pending) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                if std::time::Instant::now() >= deadline {
+                    peregrine_io::note_advisory_err(
+                        "native stream delta backpressure deadline",
+                        &"dropping stalled stream consumer",
+                    );
+                    return false;
+                }
+                pending = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn flush_utf8_prefix(
+    pending: &mut Vec<u8>,
+    tx: &mpsc::Sender<String>,
+    deadline: std::time::Instant,
+) -> bool {
+    while !pending.is_empty() {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                let chunk = valid.to_string();
+                pending.clear();
+                return send_delta_bounded(tx, chunk, deadline);
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    let chunk = String::from_utf8_lossy(&pending[..valid_up_to]).into_owned();
+                    pending.drain(..valid_up_to);
+                    if !send_delta_bounded(tx, chunk, deadline) {
+                        return false;
+                    }
+                }
+                // Incomplete trailing codepoint: keep waiting for more bytes.
+                let Some(bad_len) = err.error_len() else {
+                    return true;
+                };
+                // Invalid byte sequence: emit lossily and continue draining trailing bytes.
+                let chunk = String::from_utf8_lossy(&pending[..bad_len]).into_owned();
+                pending.drain(..bad_len);
+                if !send_delta_bounded(tx, chunk, deadline) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+struct NativeLaunch<'a> {
+    streamer: Arc<NinaModuleStreamer>,
+    native_opts: NativeStreamOptions,
+    plan: NativePlan,
+    full: &'a str,
+    ctx_source: &'a str,
+    ctx_bytes: usize,
+    permit: OwnedSemaphorePermit,
+    deltas_tx: Option<mpsc::Sender<String>>,
 }
 
 impl NinaModules {
@@ -295,20 +456,33 @@ impl NinaModules {
                 )));
             }
         }
-        let path = store.join("manifest.json");
-        let meta = std::fs::metadata(&path).map_err(|e| {
-            Error::Format(format!("Nina module manifest '{}': {e}", path.display()))
-        })?;
-        if meta.len() > MAX_MANIFEST_BYTES {
-            return Err(Error::Format(format!(
-                "{} exceeds {MAX_MANIFEST_BYTES} bytes",
-                path.display()
-            )));
-        }
-        let bytes = std::fs::read(&path)
-            .map_err(|e| Error::Format(format!("reading '{}': {e}", path.display())))?;
-        let manifest: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::Format(format!("parsing '{}': {e}", path.display())))?;
+        let (manifest_sha256, owned_manifest) = match native.as_ref() {
+            Some(streamer) => (streamer.manifest_sha256().to_string(), None),
+            None => {
+                let path = store.join("manifest.json");
+                let meta = std::fs::metadata(&path).map_err(|e| {
+                    Error::Format(format!("Nina module manifest '{}': {e}", path.display()))
+                })?;
+                if meta.len() > MAX_MANIFEST_BYTES {
+                    return Err(Error::Format(format!(
+                        "{} exceeds {MAX_MANIFEST_BYTES} bytes",
+                        path.display()
+                    )));
+                }
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::Format(format!("reading '{}': {e}", path.display())))?;
+                let parsed: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| Error::Format(format!("parsing '{}': {e}", path.display())))?;
+                (peregrine_core::sha256::sha256_hex(&bytes), Some(parsed))
+            }
+        };
+        let manifest: &Value = match (native.as_ref(), owned_manifest.as_ref()) {
+            (Some(streamer), _) => streamer.manifest(),
+            (None, Some(parsed)) => parsed,
+            (None, None) => {
+                return Err(Error::Format("missing Nina module manifest".into()));
+            }
+        };
         let base_digest = manifest["base_digest"]
             .as_str()
             .ok_or_else(|| Error::Format("module manifest has no base_digest".into()))?
@@ -353,14 +527,14 @@ impl NinaModules {
             native_opts,
             root,
             threshold,
-            manifest_sha256: peregrine_core::sha256::sha256_hex(&bytes),
+            manifest_sha256,
             base_digest,
             experts,
             module_keys,
             aliases,
             context,
             max_tokens,
-            permits: Semaphore::new(max_batch),
+            permits: Arc::new(Semaphore::new(max_batch)),
             sessions,
             subnext: None,
         })
@@ -501,19 +675,19 @@ impl NinaModules {
         // BOS + the whole prompt (history included) + the generated tokens
         // must fit the window. A session whose history no longer fits is a
         // 413 naming the assembled size, not a silently shortened context.
-        if full.len() + 1 + limit > self.context {
+        if full.len().saturating_add(1).saturating_add(limit) > self.context {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "invalid_request_error",
                 format!(
                     "the prompt is {} bytes; with {limit} new tokens it needs {} of the store's {}-token window",
                     full.len(),
-                    full.len() + 1 + limit,
+                    full.len().saturating_add(1).saturating_add(limit),
                     self.context
                 ),
             ));
         }
-        let permit = self.permits.try_acquire().map_err(|error| {
+        let permit = self.permits.clone().try_acquire_owned().map_err(|error| {
             peregrine_io::note_advisory_err("Nina decoder admission", &error);
             ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -522,24 +696,26 @@ impl NinaModules {
             )
         })?;
         if let (Some(streamer), Some(native_opts)) = (self.native.clone(), self.native_opts) {
-            let ctx_source = if self.subnext.is_some() && !history.is_empty() {
-                "subnext"
-            } else if !history.is_empty() {
-                "session_memory"
-            } else {
-                "none (native stream)"
-            };
+            // `completions()` calls `complete_native{,_stream}` directly with exact flags;
+            // when `complete()` is called directly, inspect rendered section headers so
+            // Subnext is reported only when it actually contributed bytes.
+            let has_subnext = self.subnext.is_some() && history.starts_with("[subnext memory]\n");
+            let has_session = history.contains("[conversation so far]\n")
+                || (!has_subnext && !history.is_empty());
+            let ctx_source = format_ctx_source(has_subnext, has_session);
             let ctx_bytes = history.len();
-            drop(permit);
+            let plan = self.plan_native(native_opts, resolved, limit)?;
             return self
-                .complete_native(
+                .await_native_task(self.spawn_native_blocking(NativeLaunch {
                     streamer,
                     native_opts,
-                    resolved,
-                    &full,
-                    limit,
-                    (ctx_source, ctx_bytes),
-                )
+                    plan,
+                    full: &full,
+                    ctx_source,
+                    ctx_bytes,
+                    permit,
+                    deltas_tx: None,
+                }))
                 .await;
         }
         let decoder_bin = self.decoder.as_ref().ok_or_else(|| {
@@ -580,16 +756,12 @@ impl NinaModules {
         self.check_report(&output.stdout)
     }
 
-    async fn complete_native(
+    fn plan_native(
         &self,
-        streamer: Arc<NinaModuleStreamer>,
         native_opts: NativeStreamOptions,
         resolved: &Resolved,
-        full: &str,
         limit: usize,
-        (ctx_source, ctx_bytes): (&str, usize),
-    ) -> Result<Value, ApiError> {
-        const BOS_TOKEN: u16 = 256;
+    ) -> Result<NativePlan, ApiError> {
         const EOS_TOKEN: u16 = 257;
         let (contract, selection_mode) = if resolved.domain == "auto" {
             if self.experts.contains_key("field/general") {
@@ -622,12 +794,6 @@ impl NinaModules {
             .get(&contract)
             .cloned()
             .ok_or_else(|| ApiError::internal("missing pinned expert digest"))?;
-        let mut prompt_tokens = Vec::with_capacity(full.len() + 1);
-        prompt_tokens.push(BOS_TOKEN);
-        for &b in full.as_bytes() {
-            prompt_tokens.push(u16::from(b));
-        }
-        let prompt_len = prompt_tokens.len();
         let decode_opts = NinaDecodeOptions {
             max_new_tokens: limit,
             eos_token: Some(EOS_TOKEN),
@@ -635,18 +801,127 @@ impl NinaModules {
             repetition_window: 64,
             no_repeat_ngram_size: native_opts.no_repeat_ngram_size,
         };
-        let permit = self.permits.try_acquire().map_err(|error| {
-            peregrine_io::note_advisory_err("Nina native streamer admission", &error);
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                "all Nina decoders are busy",
-            )
-        })?;
-        let task = tokio::task::spawn_blocking(move || {
-            streamer.generate_tokens(&prompt_tokens, (&group, &key), &decode_opts)
-        });
-        let joined = tokio::time::timeout(DEADLINE, task)
+        Ok(NativePlan {
+            contract,
+            selection_mode,
+            group,
+            key,
+            digest,
+            decode_opts,
+        })
+    }
+
+    fn spawn_native_blocking(
+        &self,
+        launch: NativeLaunch<'_>,
+    ) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
+        const BOS_TOKEN: u16 = 256;
+        let NativeLaunch {
+            streamer,
+            native_opts,
+            plan,
+            full,
+            ctx_source,
+            ctx_bytes,
+            permit,
+            deltas_tx,
+        } = launch;
+        let mut prompt_tokens = Vec::with_capacity(full.len() + 1);
+        prompt_tokens.push(BOS_TOKEN);
+        for &b in full.as_bytes() {
+            prompt_tokens.push(u16::from(b));
+        }
+        let prompt_len = prompt_tokens.len();
+        let limit = plan.decode_opts.max_new_tokens;
+        let ctx_source = ctx_source.to_string();
+        let manifest_sha256 = self.manifest_sha256.clone();
+        let base_digest = self.base_digest.clone();
+        let deadline = std::time::Instant::now() + DEADLINE;
+        tokio::task::spawn_blocking(move || {
+            let mut pending_utf8 = Vec::<u8>::new();
+            let mut stream_open = deltas_tx.is_some();
+            let res = streamer.generate_tokens_stream(
+                &prompt_tokens,
+                (&plan.group, &plan.key),
+                &plan.decode_opts,
+                |tok| {
+                    if !stream_open {
+                        return true;
+                    }
+                    if let (Some(tx), Ok(byte)) = (deltas_tx.as_ref(), u8::try_from(tok)) {
+                        pending_utf8.push(byte);
+                        if !flush_utf8_prefix(&mut pending_utf8, tx, deadline) {
+                            stream_open = false;
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+            if stream_open && res.is_ok() && !pending_utf8.is_empty() {
+                if let Some(tx) = deltas_tx.as_ref() {
+                    let tail = String::from_utf8_lossy(&pending_utf8).into_owned();
+                    if !send_delta_bounded(tx, tail, deadline) {
+                        peregrine_io::note_advisory_err(
+                            "native stream tail delta",
+                            &"receiver dropped or stalled past deadline",
+                        );
+                    }
+                }
+            }
+            // Keep the admission permit alive for the entire blocking execution,
+            // even if the caller's tokio::time::timeout fired earlier.
+            drop(permit);
+            let (generated, stats) = res.map_err(|error| {
+                eprintln!("peregrine-serve: Nina native streamer failed: {error}");
+                ApiError::internal("Peregrine's native Nina streamer failed")
+            })?;
+            let finish = if generated.len() >= limit {
+                "length"
+            } else {
+                "stop"
+            };
+            let answer_bytes: Vec<u8> = generated
+                .iter()
+                .filter_map(|&t| u8::try_from(t).ok())
+                .collect();
+            let answer = String::from_utf8_lossy(&answer_bytes).into_owned();
+            Ok(json!({
+                "schema": "nina-chat/1",
+                "answer": answer,
+                "answer_tokens": generated.len(),
+                "prompt_tokens": prompt_len,
+                "finish": finish,
+                "context": {
+                    "source": ctx_source,
+                    "hits": usize::from(ctx_bytes > 0),
+                    "bytes": ctx_bytes,
+                },
+                "served_by": {
+                    "manifest_sha256": manifest_sha256,
+                    "base_digest": base_digest,
+                    "experts": [{"contract_domain": plan.contract, "module_digest": plan.digest}],
+                    "selection": {"mode": plan.selection_mode},
+                    "native_stream": {
+                        "layers_streamed": stats.layers_streamed,
+                        "peak_layer_bytes": stats.peak_layer_bytes,
+                        "total_bytes_read": stats.total_bytes_read,
+                        "verified_files": stats.verified_files,
+                        "geom_stream_active": stats.geom_stream_active,
+                        "geom_stream_executed": stats.geom_stream_executed,
+                        "repetition_penalty": native_opts.repetition_penalty,
+                        "no_repeat_ngram_size": native_opts.no_repeat_ngram_size,
+                    },
+                },
+            }))
+        })
+    }
+
+    async fn await_native_task(
+        &self,
+        task: tokio::task::JoinHandle<Result<Value, ApiError>>,
+    ) -> Result<Value, ApiError> {
+        tokio::time::timeout(DEADLINE, task)
             .await
             .map_err(|error| {
                 peregrine_io::note_advisory_err("Nina native streamer", &error);
@@ -660,51 +935,103 @@ impl NinaModules {
                 eprintln!("peregrine-serve: Nina native streamer join failed: {error}");
                 ApiError::internal("Peregrine's native Nina streamer panicked")
             })?
-            .map_err(|error| {
-                eprintln!("peregrine-serve: Nina native streamer failed: {error}");
-                ApiError::internal("Peregrine's native Nina streamer failed")
-            })?;
-        drop(permit);
-        let (generated, stats) = joined;
-        let finish = if generated.len() >= limit {
-            "length"
-        } else {
-            "stop"
-        };
-        let answer_bytes: Vec<u8> = generated
-            .iter()
-            .filter_map(|&t| u8::try_from(t).ok())
-            .collect();
-        let answer = String::from_utf8_lossy(&answer_bytes).into_owned();
-        let report = json!({
-            "schema": "nina-chat/1",
-            "answer": answer,
-            "answer_tokens": generated.len(),
-            "prompt_tokens": prompt_len,
-            "finish": finish,
-            "context": {
-                "source": ctx_source,
-                "hits": usize::from(ctx_bytes > 0),
-                "bytes": ctx_bytes,
-            },
-            "served_by": {
-                "manifest_sha256": self.manifest_sha256,
-                "base_digest": self.base_digest,
-                "experts": [{"contract_domain": contract, "module_digest": digest}],
-                "selection": {"mode": selection_mode},
-                "native_stream": {
-                    "layers_streamed": stats.layers_streamed,
-                    "peak_layer_bytes": stats.peak_layer_bytes,
-                    "total_bytes_read": stats.total_bytes_read,
-                    "verified_files": stats.verified_files,
-                    "geom_stream_active": stats.geom_stream_active,
-                    "geom_stream_executed": stats.geom_stream_executed,
-                    "repetition_penalty": native_opts.repetition_penalty,
-                    "no_repeat_ngram_size": native_opts.no_repeat_ngram_size,
-                },
-            },
+    }
+
+    async fn complete_native(
+        &self,
+        streamer: Arc<NinaModuleStreamer>,
+        native_opts: NativeStreamOptions,
+        resolved: &Resolved,
+        full: &str,
+        limit: usize,
+        (ctx_source, ctx_bytes): (&str, usize),
+    ) -> Result<Value, ApiError> {
+        let plan = self.plan_native(native_opts, resolved, limit)?;
+        let permit = self.permits.clone().try_acquire_owned().map_err(|error| {
+            peregrine_io::note_advisory_err("Nina native streamer admission", &error);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "all Nina decoders are busy",
+            )
+        })?;
+        let task = self.spawn_native_blocking(NativeLaunch {
+            streamer,
+            native_opts,
+            plan,
+            full,
+            ctx_source,
+            ctx_bytes,
+            permit,
+            deltas_tx: None,
         });
-        self.check_report(report.to_string().as_bytes())
+        self.await_native_task(task).await
+    }
+
+    /// Additive streaming API for Wave-2b SSE wiring: emits valid UTF-8 token
+    /// deltas live as `NinaModuleStreamer` decodes, holds the admission permit
+    /// inside `spawn_blocking` until exit (even on deadline timeout), and
+    /// delivers the final `nina-chat/1` report directly without JSON roundtrip.
+    pub(crate) fn complete_native_stream(
+        &self,
+        streamer: Arc<NinaModuleStreamer>,
+        native_opts: NativeStreamOptions,
+        resolved: &Resolved,
+        full: &str,
+        limit: usize,
+        (ctx_source, ctx_bytes): (&str, usize),
+    ) -> Result<NativeStreamHandle, ApiError> {
+        let plan = self.plan_native(native_opts, resolved, limit)?;
+        let permit = self.permits.clone().try_acquire_owned().map_err(|error| {
+            peregrine_io::note_advisory_err("Nina native streamer admission", &error);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "all Nina decoders are busy",
+            )
+        })?;
+        let (deltas_tx, deltas_rx) = mpsc::channel::<String>(STREAM_DELTA_QUEUE);
+        let (report_tx, report_rx) = oneshot::channel::<Result<Value, ApiError>>();
+        let task = self.spawn_native_blocking(NativeLaunch {
+            streamer,
+            native_opts,
+            plan,
+            full,
+            ctx_source,
+            ctx_bytes,
+            permit,
+            deltas_tx: Some(deltas_tx),
+        });
+        tokio::spawn(async move {
+            let result = match tokio::time::timeout(DEADLINE, task).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(error)) => {
+                    eprintln!("peregrine-serve: Nina native streamer join failed: {error}");
+                    Err(ApiError::internal(
+                        "Peregrine's native Nina streamer panicked",
+                    ))
+                }
+                Err(error) => {
+                    peregrine_io::note_advisory_err("Nina native streamer", &error);
+                    Err(ApiError::new(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "timeout_error",
+                        "Peregrine exceeded its inference deadline",
+                    ))
+                }
+            };
+            if let Err(unsent) = report_tx.send(result) {
+                let reason = match unsent {
+                    Ok(_) => "report ready after receiver dropped".to_string(),
+                    Err(err) => err.message,
+                };
+                peregrine_io::note_advisory_err("native stream report receiver dropped", &reason);
+            }
+        });
+        Ok(NativeStreamHandle {
+            deltas: deltas_rx,
+            report: report_rx,
+        })
     }
 
     /// Parse the decoder's one JSON line and refuse a report from another
@@ -950,16 +1277,25 @@ async fn completions(
     // single-turn prompt of before.
     let history = match session
         .as_deref()
-        .and_then(|id| nina.sessions.as_ref().map(|s| (s, id)))
+        .and_then(|id| nina.sessions.as_ref().map(|s| (s.clone(), id.to_string())))
     {
-        Some((memory, id)) if crate::session_memory::SessionMemory::valid_session(id) => {
-            memory.history(id).map_err(|e| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    format!("reading session '{id}': {e}"),
-                )
-            })?
+        Some((memory, id)) if crate::session_memory::SessionMemory::valid_session(&id) => {
+            tokio::task::spawn_blocking(move || memory.history(&id))
+                .await
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("reading session task failed: {e}"),
+                    )
+                })?
+                .map_err(|e| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        format!("reading session: {e}"),
+                    )
+                })?
         }
         _ => crate::session_memory::History {
             turns: Vec::new(),
@@ -977,8 +1313,11 @@ async fn completions(
         })?,
         None => String::new(),
     };
+    let has_session_ctx = !history.turns.is_empty();
+    let has_subnext_ctx = !subnext_ctx.is_empty();
+    let ctx_source = format_ctx_source(has_subnext_ctx, has_session_ctx);
     let mut rendered = history.render();
-    if !subnext_ctx.is_empty() {
+    if has_subnext_ctx {
         let block = format!("[subnext memory]\n{subnext_ctx}\n[end of subnext memory]\n");
         if rendered.is_empty() {
             rendered = block;
@@ -986,73 +1325,231 @@ async fn completions(
             rendered = format!("{block}{rendered}");
         }
     }
-    let report = nina
-        .complete(&resolved, &files, &prompt, requested, &rendered)
-        .await?;
+    let ctx_bytes = rendered.len();
+
+    if request.chat.stream {
+        if let (Some(streamer), Some(native_opts)) = (nina.native.clone(), nina.native_opts) {
+            let full = if rendered.is_empty() {
+                prompt.clone()
+            } else {
+                format!("{rendered}\n{prompt}")
+            };
+            let limit = requested
+                .unwrap_or(nina.max_tokens)
+                .min(nina.max_tokens)
+                .min(DECODER_MAX_NEW);
+            if full.len().saturating_add(1).saturating_add(limit) > nina.context {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "invalid_request_error",
+                    format!(
+                        "the prompt is {} bytes; with {limit} new tokens it needs {} of the store's {}-token window",
+                        full.len(),
+                        full.len().saturating_add(1).saturating_add(limit),
+                        nina.context
+                    ),
+                ));
+            }
+            let handle = nina.complete_native_stream(
+                streamer,
+                native_opts,
+                &resolved,
+                &full,
+                limit,
+                (ctx_source, ctx_bytes),
+            )?;
+            let id = format!("chatcmpl-{}", seed());
+            let created = unix_seconds();
+            let model_name = request.model.clone();
+            let client_history = request.client_history();
+            let nina_post = Arc::clone(&nina);
+            let (ev_tx, ev_rx) = mpsc::channel::<Result<Event, std::convert::Infallible>>(64);
+            tokio::spawn(async move {
+                let mut deltas = handle.deltas;
+                let report_rx = handle.report;
+                if ev_tx
+                    .send(Ok(chunk_event(
+                        &id,
+                        &model_name,
+                        created,
+                        None,
+                        Some("assistant"),
+                        None,
+                    )))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                while let Some(delta) = deltas.recv().await {
+                    if ev_tx
+                        .send(Ok(chunk_event(
+                            &id,
+                            &model_name,
+                            created,
+                            Some(&delta),
+                            None,
+                            None,
+                        )))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let report = match report_rx.await {
+                    Ok(Ok(report)) => report,
+                    Ok(Err(err)) => {
+                        let err_ev = json!({"error": {"message": err.message, "type": err.kind}});
+                        if let Err(send_err) = ev_tx.send(Ok(Event::default().data(err_ev.to_string()))).await {
+                            peregrine_io::note_advisory_err("native SSE error event", &send_err);
+                        }
+                        return;
+                    }
+                    Err(recv_err) => {
+                        peregrine_io::note_advisory_err("native SSE report channel", &recv_err);
+                        let err_ev = json!({
+                            "error": {
+                                "message": "Peregrine's native Nina stream ended before reporting completion",
+                                "type": "internal_error"
+                            }
+                        });
+                        if let Err(send_err) =
+                            ev_tx.send(Ok(Event::default().data(err_ev.to_string()))).await
+                        {
+                            peregrine_io::note_advisory_err("native SSE error event", &send_err);
+                        }
+                        return;
+                    }
+                };
+                if let Some(bridge) = nina_post.subnext.as_ref() {
+                    let answer = report["answer"].as_str().unwrap_or("").to_string();
+                    bridge.enqueue_turn(prompt.clone(), answer);
+                }
+                if let (Some(memory), Some(sid)) = (nina_post.sessions.clone(), session.clone()) {
+                    let answer = report["answer"].as_str().unwrap_or("").to_string();
+                    let ts = created_now();
+                    let current = vec![
+                        crate::session_memory::Turn {
+                            role: crate::session_memory::Role::User,
+                            text: prompt,
+                            ts,
+                        },
+                        crate::session_memory::Turn {
+                            role: crate::session_memory::Role::Assistant,
+                            text: answer,
+                            ts,
+                        },
+                    ];
+                    match tokio::task::spawn_blocking(move || {
+                        memory.record_with_client_history(&sid, &client_history, &current)
+                    })
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            peregrine_io::note_advisory_err("session record", &err);
+                        }
+                        Err(err) => {
+                            peregrine_io::note_advisory_err("session record join", &err);
+                        }
+                    }
+                }
+                let finish = report["finish"].as_str().unwrap_or("stop");
+                let mut closing =
+                    chunk_payload(&id, &model_name, created, None, None, Some(finish));
+                closing["nina_modules"] = provenance(&report);
+                if ev_tx
+                    .send(Ok(Event::default().data(closing.to_string())))
+                    .await
+                    .is_ok()
+                {
+                    if let Err(send_err) = ev_tx.send(Ok(Event::default().data("[DONE]"))).await {
+                        peregrine_io::note_advisory_err("native SSE done event", &send_err);
+                    }
+                }
+            });
+            return Ok(Sse::new(ReceiverStream::new(ev_rx)).into_response());
+        }
+    }
+
+    let report = if let (Some(streamer), Some(native_opts)) =
+        (nina.native.clone(), nina.native_opts)
+    {
+        let full = if rendered.is_empty() {
+            prompt.clone()
+        } else {
+            format!("{rendered}\n{prompt}")
+        };
+        let limit = requested
+            .unwrap_or(nina.max_tokens)
+            .min(nina.max_tokens)
+            .min(DECODER_MAX_NEW);
+        if full.len().saturating_add(1).saturating_add(limit) > nina.context {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                format!(
+                    "the prompt is {} bytes; with {limit} new tokens it needs {} of the store's {}-token window",
+                    full.len(),
+                    full.len().saturating_add(1).saturating_add(limit),
+                    nina.context
+                ),
+            ));
+        }
+        nina.complete_native(
+            streamer,
+            native_opts,
+            &resolved,
+            &full,
+            limit,
+            (ctx_source, ctx_bytes),
+        )
+        .await?
+    } else {
+        nina.complete(&resolved, &files, &prompt, requested, &rendered)
+            .await?
+    };
     if let Some(bridge) = nina.subnext.as_ref() {
-        let answer = report["answer"].as_str().unwrap_or("");
-        bridge.ingest_turn(&prompt, answer).await.map_err(|e| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                format!("writing subnext memory: {e}"),
-            )
-        })?;
+        let answer = report["answer"].as_str().unwrap_or("").to_string();
+        bridge.enqueue_turn(prompt.clone(), answer);
     }
     // The turn is appended after the answer, so a crash mid-turn never
     // records a question whose answer was lost.
-    if let (Some(memory), Some(id)) = (nina.sessions.as_ref(), session.as_deref()) {
-        for (role, text) in request.client_history() {
-            memory
-                .record(
-                    id,
-                    crate::session_memory::Turn {
-                        role,
-                        text,
-                        ts: created_now(),
-                    },
-                )
-                .map_err(|e| {
-                    ApiError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        format!("writing session '{id}': {e}"),
-                    )
-                })?;
-        }
+    if let (Some(memory), Some(id)) = (nina.sessions.clone(), session.clone()) {
+        let client_history = request.client_history();
         let answer = report["answer"].as_str().unwrap_or("").to_string();
-        memory
-            .record(
-                id,
-                crate::session_memory::Turn {
-                    role: crate::session_memory::Role::User,
-                    text: prompt.clone(),
-                    ts: created_now(),
-                },
+        let ts = created_now();
+        let current = vec![
+            crate::session_memory::Turn {
+                role: crate::session_memory::Role::User,
+                text: prompt.clone(),
+                ts,
+            },
+            crate::session_memory::Turn {
+                role: crate::session_memory::Role::Assistant,
+                text: answer,
+                ts,
+            },
+        ];
+        tokio::task::spawn_blocking(move || {
+            memory.record_with_client_history(&id, &client_history, &current)
+        })
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("writing session task failed: {e}"),
             )
-            .map_err(|e| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    format!("writing session '{id}': {e}"),
-                )
-            })?;
-        memory
-            .record(
-                id,
-                crate::session_memory::Turn {
-                    role: crate::session_memory::Role::Assistant,
-                    text: answer,
-                    ts: created_now(),
-                },
+        })?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                format!("writing session: {e}"),
             )
-            .map_err(|e| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal_error",
-                    format!("writing session '{id}': {e}"),
-                )
-            })?;
+        })?;
     }
     let id = format!("chatcmpl-{}", seed());
     let created = unix_seconds();
@@ -1126,17 +1623,30 @@ pub(super) async fn serve(args: &Args, store: &Path) -> Result<(), Box<dyn std::
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join(format!("peregrine-nina-{}", args.port)));
     let sessions = args.nina_sessions.as_ref().map(|dir| {
-        crate::session_memory::SessionMemory::new(
+        let memory = crate::session_memory::SessionMemory::new(
             dir.clone(),
             args.nina_session_bytes.unwrap_or(4096),
-        )
+        );
+        match args.nina_session_retention_bytes {
+            Some(retention) => memory.with_retention_bytes(retention),
+            None => memory,
+        }
     });
     if let Some(memory) = sessions.as_ref() {
-        eprintln!(
-            "peregrine-serve: Nina sessions {} (at most {} bytes of history per prompt)",
-            memory.dir().display(),
-            args.nina_session_bytes.unwrap_or(4096)
-        );
+        let inject = args.nina_session_bytes.unwrap_or(4096);
+        match args.nina_session_retention_bytes {
+            Some(retention) => eprintln!(
+                "peregrine-serve: Nina sessions {} (at most {} bytes injected, {} bytes retained on disk)",
+                memory.dir().display(),
+                inject,
+                retention.max(1)
+            ),
+            None => eprintln!(
+                "peregrine-serve: Nina sessions {} (at most {} bytes of history per prompt)",
+                memory.dir().display(),
+                inject
+            ),
+        }
     }
     let subnext = match args.nina_subnext_store.as_ref() {
         Some(store_path) => {
@@ -1738,5 +2248,288 @@ mod tests {
             out.as_deref(),
             Some("# ACTIVE CONTEXT (episodic evidence fallback)\n[evid_1] Remember that codename is Kestrel-42. · span=s_abc")
         );
+    }
+
+    #[test]
+    fn ctx_source_and_turn_nonce_are_exact_and_unique() {
+        assert_eq!(format_ctx_source(false, false), "none (native stream)");
+        assert_eq!(format_ctx_source(false, true), "session_memory");
+        assert_eq!(format_ctx_source(true, false), "subnext");
+        assert_eq!(format_ctx_source(true, true), "subnext+session_memory");
+        let a = next_turn_nonce();
+        let b = next_turn_nonce();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn flush_utf8_prefix_drains_valid_bytes_after_invalid_sequences() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+
+        // Incomplete trailing 3-byte codepoint waits without emitting.
+        let mut pending = vec![0xE2, 0x82];
+        assert!(flush_utf8_prefix(&mut pending, &tx, deadline));
+        assert_eq!(pending, [0xE2, 0x82]);
+        assert!(rx.try_recv().is_err());
+
+        // Followed by ASCII 'A', invalid prefix emits replacement AND drains 'A' immediately.
+        pending.push(b'A');
+        assert!(flush_utf8_prefix(&mut pending, &tx, deadline));
+        assert!(pending.is_empty(), "trailing valid bytes must not stall");
+        let mut out = String::new();
+        loop {
+            match rx.try_recv() {
+                Ok(chunk) => out.push_str(&chunk),
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+        assert_eq!(out, "\u{FFFD}A");
+
+        // Consecutive invalid bytes followed by 'y' drain completely in one call.
+        let mut pending2 = vec![0xFF, 0xFE, b'y'];
+        assert!(flush_utf8_prefix(&mut pending2, &tx, deadline));
+        assert!(pending2.is_empty());
+        let mut out2 = String::new();
+        loop {
+            match rx.try_recv() {
+                Ok(chunk) => out2.push_str(&chunk),
+                Err(mpsc::error::TryRecvError::Empty | mpsc::error::TryRecvError::Disconnected) => {
+                    break;
+                }
+            }
+        }
+        assert_eq!(out2, "\u{FFFD}\u{FFFD}y");
+    }
+
+    #[tokio::test]
+    async fn permit_remains_held_inside_blocking_task_after_timeout(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.clone().try_acquire_owned()?;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let task = tokio::task::spawn_blocking(move || {
+            if started_tx.send(()).is_err() {
+                peregrine_io::note_advisory_err("test started signal", &"receiver dropped");
+            }
+            if let Err(err) = release_rx.recv() {
+                peregrine_io::note_advisory_err("test release signal", &err);
+            }
+            drop(permit);
+        });
+        started_rx.await?;
+        let timed_out = tokio::time::timeout(Duration::from_millis(25), task).await;
+        assert!(timed_out.is_err(), "blocking task must still be running");
+        assert!(
+            sem.try_acquire().is_err(),
+            "permit must remain held after timeout until blocking task exits"
+        );
+        release_tx.send(())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if sem.try_acquire().is_ok() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("permit was not released after blocking task exited".into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    }
+
+    fn write_minimal_native_store(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let write_st = |rel: &str,
+                        layer: Option<usize>,
+                        tensors: &[(&str, Vec<usize>, Vec<f32>)]|
+         -> Result<Value, Box<dyn std::error::Error>> {
+            let mut data = Vec::<u8>::new();
+            let mut header = serde_json::Map::new();
+            let mut sorted: Vec<_> = tensors.iter().collect();
+            sorted.sort_by_key(|(name, _, _)| *name);
+            for (name, shape, vals) in sorted {
+                let start = data.len();
+                for &v in vals {
+                    data.extend_from_slice(&v.to_le_bytes());
+                }
+                header.insert(
+                    (*name).to_string(),
+                    json!({"dtype": "F32", "shape": shape, "data_offsets": [start, data.len()]}),
+                );
+            }
+            let mut hdr = serde_json::to_vec(&Value::Object(header))?;
+            while hdr.len() % 8 != 0 {
+                hdr.push(b' ');
+            }
+            let mut file_bytes = Vec::with_capacity(8 + hdr.len() + data.len());
+            file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            file_bytes.extend_from_slice(&hdr);
+            file_bytes.extend_from_slice(&data);
+            let path = dir.join(rel);
+            if let Some(p) = path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&path, &file_bytes)?;
+            let sha = peregrine_core::sha256::sha256_hex(&file_bytes);
+            Ok(json!({
+                "path": rel,
+                "sha256": sha,
+                "bytes": file_bytes.len() as u64,
+                "layer": layer,
+            }))
+        };
+        let (h, c, f, inter, vocab) = (4usize, 2usize, 2usize, 2usize, 259usize);
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(
+            dir.join("config.json"),
+            json!({
+                "hidden_size": h,
+                "num_layers": 1,
+                "num_heads": 1,
+                "num_kv_heads": 1,
+                "context": 32,
+                "intermediate_size": inter,
+                "cond_hidden_size": c,
+                "frequency_embedding_size": f,
+                "attention": "dense",
+                "rotary_fraction": 0.5,
+                "qk_norm": false,
+                "experts_per_box": 1,
+                "top_box": 1,
+                "top_expert": 1,
+                "mosme_every": 2,
+                "vocab_size": vocab,
+            })
+            .to_string(),
+        )?;
+        let mut emb = vec![0.0f32; vocab * h];
+        // Make ASCII 'A' (65) strongly preferred.
+        for d in 0..h {
+            emb[65 * h + d] = 1.0;
+        }
+        let files = vec![
+            write_st(
+                "base/embed.safetensors",
+                None,
+                &[
+                    ("model.token_embedding.weight", vec![vocab, h], emb),
+                    ("model.time_embedder.linear_1.weight", vec![f, c], vec![0.0; f * c]),
+                    ("model.time_embedder.linear_1.bias", vec![c], vec![0.0; c]),
+                    ("model.time_embedder.linear_2.weight", vec![c, c], vec![0.0; c * c]),
+                    ("model.time_embedder.linear_2.bias", vec![c], vec![0.0; c]),
+                ],
+            )?,
+            write_st(
+                "base/head.safetensors",
+                None,
+                &[
+                    ("readout.weight", vec![2, h], vec![0.0; 2 * h]),
+                    ("readout.bias", vec![h], vec![0.0; h]),
+                ],
+            )?,
+            write_st(
+                "base/norm.safetensors",
+                None,
+                &[("model.final_norm.Rms.weight", vec![h], vec![1.0; h])],
+            )?,
+            write_st(
+                "base/layer-000.safetensors",
+                Some(0),
+                &[
+                    ("model.layers.0.ada_ln.linear.weight", vec![c, 6 * h], vec![0.0; c * 6 * h]),
+                    ("model.layers.0.ada_ln.linear.bias", vec![6 * h], vec![0.0; 6 * h]),
+                    ("model.layers.0.layernorm_before.Rms.weight", vec![h], vec![1.0; h]),
+                    ("model.layers.0.layernorm_after.Rms.weight", vec![h], vec![1.0; h]),
+                    ("model.layers.0.attention.query.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.query.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.attention.key.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.key.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.attention.value.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.value.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.attention.dense.weight", vec![h, h], vec![0.0; h * h]),
+                    ("model.layers.0.attention.dense.bias", vec![h], vec![0.0; h]),
+                    ("model.layers.0.mlp.Dense.fc_in.weight", vec![h, inter], vec![0.0; h * inter]),
+                    ("model.layers.0.mlp.Dense.fc_in.bias", vec![inter], vec![0.0; inter]),
+                    ("model.layers.0.mlp.Dense.fc_out.weight", vec![inter, h], vec![0.0; inter * h]),
+                    ("model.layers.0.mlp.Dense.fc_out.bias", vec![h], vec![0.0; h]),
+                ],
+            )?,
+        ];
+        std::fs::write(
+            dir.join("manifest.json"),
+            json!({
+                "format_version": 1,
+                "base_digest": "b".repeat(64),
+                "student_config": {"context": 32},
+                "domains": [
+                    {"module": {"group": "field", "key": "general"}, "contract_domain": "field/general", "module_digest": "2".repeat(64)},
+                ],
+                "files": files,
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn complete_native_stream_emits_deltas_and_matches_complete_native(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = scratch("native-stream-api");
+        write_minimal_native_store(&dir.join("store"))?;
+        let opts = NativeStreamOptions {
+            repetition_penalty: 1.0,
+            no_repeat_ngram_size: 0,
+            threads: 2,
+        };
+        let nina = NinaModules::load(
+            &dir.join("store"),
+            NinaEngineOptions {
+                decoder: None,
+                native: Some(opts),
+            },
+            dir.join("root"),
+            None,
+            4,
+            1,
+            None,
+        )?;
+        let streamer = nina.native.clone().ok_or("missing native streamer")?;
+        let resolved = nina.resolve("nina/auto", None).map_err(|e| e.message)?;
+        let mut handle = nina
+            .complete_native_stream(
+                streamer.clone(),
+                opts,
+                &resolved,
+                "A",
+                3,
+                ("none (native stream)", 0),
+            )
+            .map_err(|e| e.message)?;
+        let mut streamed = String::new();
+        while let Some(chunk) = handle.deltas.recv().await {
+            streamed.push_str(&chunk);
+        }
+        let report = handle.report.await?.map_err(|e| e.message)?;
+        assert_eq!(report["schema"], "nina-chat/1");
+        assert_eq!(streamed, report["answer"].as_str().unwrap_or(""));
+        assert_eq!(streamed, "AAA");
+
+        let sync_report = nina
+            .complete_native(
+                streamer,
+                opts,
+                &resolved,
+                "A",
+                3,
+                ("none (native stream)", 0),
+            )
+            .await
+            .map_err(|e| e.message)?;
+        assert_eq!(sync_report["answer"], report["answer"]);
+        assert_eq!(sync_report["finish"], report["finish"]);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

@@ -21,11 +21,11 @@
 //! * the vision tower (the model is multimodal; this engine runs the language
 //!   backbone and refuses image inputs rather than dropping them).
 //!
-//! Parallelism: the indexer's region scoring and the MoE's expert compute are
-//! independent per region / per expert, so both split over independent outputs
-//! the way `mlp::moe_forward` does. Reductions stay in serial order, which is
-//! what keeps results bit-identical to the scalar reference
-//! (`step5_parallel_matches_serial`).
+//! Parallelism: resident `moe_forward_step5` evaluates routed-expert plans in
+//! parallel via `peregrine_par::par_map` and `CsaIndexer::select` parallelizes
+//! per-group block scoring above its work gate, while demand mode stays
+//! one-expert-at-a-time by contract. Reductions and scatters stay in serial
+//! batch-union order so results stay bit-identical to the scalar reference.
 
 #[cfg(test)]
 #[path = "step5_tests.rs"]
@@ -275,6 +275,7 @@ impl CsaIndexer {
     /// (incomplete) region is always admitted in full — it is not yet scorable.
     ///
     /// `keys` is the layer's cached key vector per position, `[kv_rows, hd]`.
+    #[cfg(test)]
     pub(crate) fn select(
         &self,
         hidden: &[f32],
@@ -284,11 +285,10 @@ impl CsaIndexer {
         eps: f32,
     ) -> Result<Vec<Vec<usize>>, Error> {
         let region = s5.csa_region as usize;
-        let groups = s5.csa_groups as usize;
-        let q_heads = s5.csa_query_heads as usize;
         let hd = s5.csa_head_dim as usize;
-        let top_regions = s5.csa_topk_regions as usize;
-        if hidden.len() != self.hidden
+        if region == 0
+            || hd == 0
+            || hidden.len() != self.hidden
             || !keys.len().is_multiple_of(hd)
             || keys.len() / hd != kv_rows
         {
@@ -296,60 +296,101 @@ impl CsaIndexer {
         }
         finite(hidden)?;
         finite(keys)?;
-        // The query heads, normed once and reused by every group.
-        let query_all = self.query_proj.apply(hidden)?;
-        let query = crate::qwen4::rms_norm(&query_all, &self.query_norm, hd, eps)?;
-        let complete = kv_rows / region; // complete regions only
-                                         // The current (incomplete) region: always admitted, by rule.
+        let complete = kv_rows / region;
+        let region_keys = if complete > 0 {
+            let mut pooled = vec![0.0f32; complete * hd];
+            for b in 0..complete {
+                for t in (b * region)..((b + 1) * region) {
+                    for (o, &v) in pooled[b * hd..(b + 1) * hd]
+                        .iter_mut()
+                        .zip(&keys[t * hd..(t + 1) * hd])
+                    {
+                        *o += v;
+                    }
+                }
+                for v in pooled[b * hd..(b + 1) * hd].iter_mut() {
+                    *v /= region as f32;
+                }
+            }
+            crate::qwen4::rms_norm(&pooled, &self.key_norm, hd, eps)?
+        } else {
+            Vec::new()
+        };
+        self.select_from_region_keys(hidden, &region_keys, kv_rows, s5, eps)
+    }
+
+    /// Score pre-pooled and normed `region_keys` (`[kv_rows / region, hd]`)
+    /// so `step5_attention` pools newly completed blocks incrementally instead
+    /// of re-pooling and re-scanning all historical keys on every token.
+    pub(crate) fn select_from_region_keys(
+        &self,
+        hidden: &[f32],
+        region_keys: &[f32],
+        kv_rows: usize,
+        s5: &Step5Cfg,
+        eps: f32,
+    ) -> Result<Vec<Vec<usize>>, Error> {
+        let region = s5.csa_region as usize;
+        let groups = s5.csa_groups as usize;
+        let q_heads = s5.csa_query_heads as usize;
+        let hd = s5.csa_head_dim as usize;
+        let top_regions = s5.csa_topk_regions as usize;
+        if region == 0 || hd == 0 || groups == 0 || hidden.len() != self.hidden {
+            return Err(invalid("invalid CSA indexer cache geometry"));
+        }
+        let complete = kv_rows / region;
+        if region_keys.len() != complete * hd {
+            return Err(invalid("invalid CSA indexer region key geometry"));
+        }
+        // The current (incomplete) region: always admitted, by rule.
         let current: Vec<usize> = (complete * region..kv_rows).collect();
-        let mut out = Vec::with_capacity(groups);
         if complete == 0 {
             return Ok(vec![current; groups]);
         }
-        // Region keys: mean-pool each block, then the per-head norm. One pass
-        // over the cache, shared by every group's scoring.
-        let mut pooled = vec![0.0f32; complete * hd];
-        for b in 0..complete {
-            for t in (b * region)..((b + 1) * region) {
-                for (o, &v) in pooled[b * hd..(b + 1) * hd]
-                    .iter_mut()
-                    .zip(&keys[t * hd..(t + 1) * hd])
-                {
-                    *o += v;
+        // The query heads, normed once and reused by every group.
+        let query_all = self.query_proj.apply(hidden)?;
+        let query = crate::qwen4::rms_norm(&query_all, &self.query_norm, hd, eps)?;
+        let gate = if groups >= 2 && complete.saturating_mul(q_heads).saturating_mul(hd) >= 1 << 14
+        {
+            peregrine_par::PAR_ATTN_MIN
+        } else {
+            usize::MAX
+        };
+        let inv_hd = 1.0 / hd as f32;
+        let results: Vec<Result<Vec<usize>, Error>> =
+            peregrine_par::par_map(groups, gate, |g| {
+                let mut scores: Vec<f32> = Vec::with_capacity(complete);
+                let qg = &query[g * q_heads * hd..(g + 1) * q_heads * hd];
+                for b in 0..complete {
+                    let block = &region_keys[b * hd..(b + 1) * hd];
+                    let score = qg
+                        .chunks_exact(hd)
+                        .map(|q| {
+                            q.iter()
+                                .zip(block)
+                                .map(|(a, b)| a * b)
+                                .sum::<f32>()
+                                .max(0.0)
+                        })
+                        .sum::<f32>()
+                        * inv_hd;
+                    scores.push(score);
                 }
-            }
-            for v in pooled[b * hd..(b + 1) * hd].iter_mut() {
-                *v /= region as f32;
-            }
-        }
-        let region_keys = crate::qwen4::rms_norm(&pooled, &self.key_norm, hd, eps)?;
-        for g in 0..groups {
-            let mut scores: Vec<f32> = Vec::with_capacity(complete);
-            for b in 0..complete {
-                let block = &region_keys[b * hd..(b + 1) * hd];
-                let score = query[g * q_heads * hd..(g + 1) * q_heads * hd]
-                    .chunks_exact(hd)
-                    .map(|q| {
-                        q.iter()
-                            .zip(block)
-                            .map(|(a, b)| a * b)
-                            .sum::<f32>()
-                            .max(0.0)
-                    })
-                    .sum::<f32>()
-                    / hd as f32;
-                scores.push(score);
-            }
-            finite(&scores)?;
-            let keep = crate::dsa::select_topk(&scores, top_regions.min(complete));
-            let mut positions: Vec<usize> = Vec::with_capacity(keep.len() * region + current.len());
-            for block in keep {
-                positions.extend(block * region..(block + 1) * region);
-            }
-            positions.extend(current.iter().copied());
-            positions.sort_unstable();
-            positions.dedup();
-            out.push(positions);
+                finite(&scores)?;
+                let keep = crate::dsa::select_topk(&scores, top_regions.min(complete));
+                let mut positions: Vec<usize> =
+                    Vec::with_capacity(keep.len() * region + current.len());
+                for block in keep {
+                    positions.extend(block * region..(block + 1) * region);
+                }
+                positions.extend(current.iter().copied());
+                positions.sort_unstable();
+                positions.dedup();
+                Ok(positions)
+            });
+        let mut out = Vec::with_capacity(groups);
+        for res in results {
+            out.push(res?);
         }
         Ok(out)
     }
@@ -425,15 +466,23 @@ pub(crate) fn moe_forward_step5(
     }
     let r = route_sigmoid(x, router_w, router_bias, cfg)?;
     let mut out = vec![0.0f32; s_n * d];
-    for plan in expert_plans(&r, s_n, e_n) {
-        let nr = plan.rows.len();
-        let mut rows = Vec::with_capacity(nr * d);
-        for &s in plan.rows.iter() {
-            rows.extend_from_slice(&x[s * d..s * d + d]);
-        }
-        let h = match demand {
-            Some((st, layer)) => {
-                let mi = cfg.moe_inter as usize;
+    let plans = expert_plans(&r, s_n, e_n);
+    match demand {
+        Some((st, layer)) => {
+            let mi = cfg.moe_inter as usize;
+            let mut rows = Vec::new();
+            for plan in &plans {
+                let nr = plan.rows.len();
+                let inp: &[f32] = if let &[row] = plan.rows.as_slice() {
+                    &x[row * d..row * d + d]
+                } else {
+                    rows.clear();
+                    rows.reserve(nr * d);
+                    for &s in &plan.rows {
+                        rows.extend_from_slice(&x[s * d..s * d + d]);
+                    }
+                    &rows
+                };
                 let e = format!("model.layers.{layer}.mlp.experts.{}.", plan.expert);
                 let expert = crate::mlp::Mlp {
                     gate: crate::weight::QtWeight::load_from(
@@ -456,18 +505,38 @@ pub(crate) fn moe_forward_step5(
                     )?,
                     limit: cfg.swiglu_limit,
                 };
-                expert.swiglu(&rows, nr)
+                let h = expert.swiglu(inp, nr);
+                for (ri, (&s, &w)) in plan.rows.iter().zip(&plan.weights).enumerate() {
+                    for (o, &v) in out[s * d..s * d + d].iter_mut().zip(&h[ri * d..ri * d + d]) {
+                        *o += w * v;
+                    }
+                }
             }
-            None => {
-                let e = experts
-                    .get(plan.expert)
-                    .ok_or_else(|| invalid("step5 expert missing"))?;
-                e.swiglu(&rows, nr)
-            }
-        };
-        for (ri, (&s, &w)) in plan.rows.iter().zip(&plan.weights).enumerate() {
-            for (o, &v) in out[s * d..s * d + d].iter_mut().zip(&h[ri * d..ri * d + d]) {
-                *o += w * v;
+        }
+        None => {
+            let hs: Vec<Result<Vec<f32>, Error>> =
+                peregrine_par::par_map(plans.len(), peregrine_par::PAR_MOE_MIN, |i| {
+                    let plan = &plans[i];
+                    let e = experts
+                        .get(plan.expert)
+                        .ok_or_else(|| invalid("step5 expert missing"))?;
+                    let nr = plan.rows.len();
+                    if let &[row] = plan.rows.as_slice() {
+                        return Ok(e.swiglu(&x[row * d..row * d + d], 1));
+                    }
+                    let mut rows = Vec::with_capacity(nr * d);
+                    for &s in &plan.rows {
+                        rows.extend_from_slice(&x[s * d..s * d + d]);
+                    }
+                    Ok(e.swiglu(&rows, nr))
+                });
+            for (plan, h_res) in plans.iter().zip(hs) {
+                let h = h_res?;
+                for (ri, (&s, &w)) in plan.rows.iter().zip(&plan.weights).enumerate() {
+                    for (o, &v) in out[s * d..s * d + d].iter_mut().zip(&h[ri * d..ri * d + d]) {
+                        *o += w * v;
+                    }
+                }
             }
         }
     }
@@ -521,13 +590,23 @@ pub(crate) fn step5_attention(a: Step5Attn<'_>, cfg: &Cfg, eps: f32) -> Result<V
         .as_ref()
         .ok_or_else(|| invalid("missing step5 geometry"))?;
     let nh = cfg.n_heads as usize;
-    let nkv = (cfg.n_kv_heads as usize).max(1);
+    let nkv = cfg.n_kv_heads as usize;
     let hd = cfg.head_dim as usize;
+    let d = cfg.hidden as usize;
+    if d == 0
+        || s_n == 0
+        || nh == 0
+        || nkv == 0
+        || hd == 0
+        || x.len() != s_n * d
+        || !nh.is_multiple_of(nkv)
+    {
+        return Err(invalid("invalid step5 attention geometry"));
+    }
     let group = nh / nkv;
     let kdim = nkv * hd;
-    let d = cfg.hidden as usize;
-    if d == 0 || s_n == 0 || x.len() != s_n * d || !nh.is_multiple_of(nkv) {
-        return Err(invalid("invalid step5 attention geometry"));
+    if indexer.is_some() && (s5.csa_region == 0 || s5.csa_head_dim == 0 || s5.csa_groups == 0) {
+        return Err(invalid("invalid CSA indexer geometry"));
     }
     finite(x)?;
     let window = s5.swa_window as usize;
@@ -540,6 +619,17 @@ pub(crate) fn step5_attention(a: Step5Attn<'_>, cfg: &Cfg, eps: f32) -> Result<V
         return Err(invalid("invalid step5 rotary geometry"));
     }
     let rope = crate::math::RopeTable::new(rotary_dim, theta);
+    let half = rope.pairs();
+    let mut cs_stack = [0.0f32; 128];
+    let mut sn_stack = [0.0f32; 128];
+    let (mut cs_heap, mut sn_heap);
+    let (cos, sin): (&mut [f32], &mut [f32]) = if half <= 128 {
+        (&mut cs_stack[..half], &mut sn_stack[..half])
+    } else {
+        cs_heap = vec![0.0f32; half];
+        sn_heap = vec![0.0f32; half];
+        (&mut cs_heap[..half], &mut sn_heap[..half])
+    };
 
     // Project once: q (plus its per-head gate), k, v.
     let qg = w.wq.apply_vec(x, s_n);
@@ -563,104 +653,366 @@ pub(crate) fn step5_attention(a: Step5Attn<'_>, cfg: &Cfg, eps: f32) -> Result<V
     let mut ctx_out = vec![0.0f32; s_n * nh * hd];
     let mut kbuf: Vec<f32> = Vec::new();
     let mut vbuf: Vec<f32> = Vec::new();
-    let mut scores: Vec<f32> = Vec::new();
+    let mut materialized = false;
+    // Incrementally pooled & RMS-normed CSA region keys across `0..s_n` so we
+    // never re-pool or re-scan all past keys on every token of a prefill chunk.
+    let mut region_keys: Vec<f32> = Vec::new();
+    let mut pooled_blocks = 0usize;
+    let attn_scale = cfg.attn_scale;
     for s in 0..s_n {
         let pos = pos_base + s;
-        // Keys and values append first — the indexer reads this position's key
-        // out of the cache for region scoring at the *next* position.
+        if half > 0 {
+            rope.fill_cos_sin(pos, cos, sin);
+        }
+        // Compute the indexer key BEFORE mutating `cache` so an `ix.key` error
+        // never leaves `cache` one row ahead of `keys` (and likewise do not push
+        // to `keys` if `cache.append` fails).
         let k_row = &mut k_all[s * kdim..s * kdim + kdim];
         for h in 0..nkv {
             let kh = &mut k_row[h * hd..h * hd + hd];
             crate::math::rmsnorm_inplace(kh, w.k_norm, eps);
-            crate::math::rope_neox_with(kh, pos, &rope);
+            if half > 0 {
+                crate::math::rope_neox_cs(kh, cos, sin);
+            }
         }
-        cache.append(pos, k_row, &v_all[s * kdim..s * kdim + kdim])?;
         if let Some(ix) = indexer {
-            let k = ix.key(&x[s * d..s * d + d], eps)?;
-            keys.extend_from_slice(&k);
+            let ix_k = ix.key(&x[s * d..s * d + d], eps)?;
+            cache.append(pos, k_row, &v_all[s * kdim..s * kdim + kdim])?;
+            keys.extend_from_slice(&ix_k);
+        } else {
+            cache.append(pos, k_row, &v_all[s * kdim..s * kdim + kdim])?;
         }
         // Queries: per-head norm, then this lane's rotary span.
         let q_row = &mut q_all[s * nh * hd..s * nh * hd + nh * hd];
         for h in 0..nh {
             let qh = &mut q_row[h * hd..h * hd + hd];
             crate::math::rmsnorm_inplace(qh, w.q_norm, eps);
-            crate::math::rope_neox_with(qh, pos, &rope);
+            if half > 0 {
+                crate::math::rope_neox_cs(qh, cos, sin);
+            }
         }
-        // Which history each query head reads: the windowed causal prefix, or
-        // the indexer's per-group selection plus the current region.
         let tk = pos + 1;
-        let visible = if let Some(ix) = indexer {
-            // Only the keys appended *so far* are scorable: a prefill call's
-            // later rows have not been written yet.
-            let scored = tk.min(keys.len() / ix.key_width_hint()) * ix.key_width_hint();
-            let groups = ix.select(
+        let ks = cache.lc_span(tk);
+        let vs = cache.rc_span(tk);
+        let (k_mat, v_mat): (&[f32], &[f32]) =
+            match (ks.as_contiguous_f32(tk, kdim), vs.as_contiguous_f32(tk, kdim)) {
+                (Some(km), Some(vm)) => (km, vm),
+                _ => {
+                    if !materialized {
+                        kbuf.clear();
+                        vbuf.clear();
+                        kbuf.reserve((pos_base + s_n) * kdim);
+                        vbuf.reserve((pos_base + s_n) * kdim);
+                        ks.extend_f32(tk, kdim, &mut kbuf);
+                        vs.extend_f32(tk, kdim, &mut vbuf);
+                        materialized = true;
+                    } else {
+                        ks.extend_row_f32(pos, kdim, &mut kbuf);
+                        vs.extend_row_f32(pos, kdim, &mut vbuf);
+                    }
+                    (&kbuf, &vbuf)
+                }
+            };
+        let q_row = &q_all[s * nh * hd..s * nh * hd + nh * hd];
+        let ctx_row = &mut ctx_out[s * nh * hd..s * nh * hd + nh * hd];
+        if let Some(ix) = indexer {
+            let ix_hd = ix.key_width_hint();
+            let region = s5.csa_region as usize;
+            let kv_rows = tk.min(keys.len().checked_div(ix_hd).unwrap_or(0));
+            let complete = kv_rows / region;
+            if complete > pooled_blocks {
+                let new_blocks = complete - pooled_blocks;
+                let mut pooled = vec![0.0f32; new_blocks * ix_hd];
+                for bi in 0..new_blocks {
+                    let b = pooled_blocks + bi;
+                    let dst = &mut pooled[bi * ix_hd..(bi + 1) * ix_hd];
+                    for t in (b * region)..((b + 1) * region) {
+                        for (o, &v) in dst.iter_mut().zip(&keys[t * ix_hd..(t + 1) * ix_hd]) {
+                            *o += v;
+                        }
+                    }
+                    for v in dst.iter_mut() {
+                        *v /= region as f32;
+                    }
+                }
+                let normed = crate::qwen4::rms_norm(&pooled, &ix.key_norm, ix_hd, eps)?;
+                region_keys.extend_from_slice(&normed);
+                pooled_blocks = complete;
+            }
+            // Validate the incomplete current region before selection (completed
+            // blocks were already checked by `qwen4::rms_norm` above) so a
+            // caller-supplied non-finite key tail cannot slip into attention.
+            finite(&keys[complete * region * ix_hd..kv_rows * ix_hd])?;
+            // `select_from_region_keys` already returns sorted, deduplicated
+            // position lists per KV group — no re-sort, no per-head clone.
+            let groups = ix.select_from_region_keys(
                 &x[s * d..s * d + d],
-                &keys[..scored],
-                scored / ix.key_width_hint(),
+                &region_keys,
+                kv_rows,
                 s5,
                 eps,
             )?;
-            // Per query head, the admitted positions of its own KV group.
-            let mut out: Vec<Vec<usize>> = Vec::with_capacity(nh);
-            for h in 0..nh {
-                let g = h / group;
-                let mut v = groups
-                    .get(g % groups.len().max(1))
-                    .cloned()
-                    .unwrap_or_else(|| (0..tk).collect());
-                v.sort_unstable();
-                v.dedup();
-                out.push(v);
+            let g_len = groups.len().max(1);
+            let mut scores_g: Vec<f32> = Vec::new();
+            for kvh in 0..nkv {
+                let vis = &groups[kvh % g_len];
+                let vis_len = vis.len();
+                let kv_off = kvh * hd;
+                let h0 = kvh * group;
+                scores_g.clear();
+                scores_g.resize(group * vis_len, 0.0);
+                for (i, &t) in vis.iter().enumerate() {
+                    let kt = &k_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
+                    for g in 0..group {
+                        let qh = &q_row[(h0 + g) * hd..(h0 + g + 1) * hd];
+                        scores_g[g * vis_len + i] =
+                            qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * attn_scale;
+                    }
+                }
+                for g in 0..group {
+                    crate::math::softmax(&mut scores_g[g * vis_len..(g + 1) * vis_len]);
+                }
+                for (i, &t) in vis.iter().enumerate() {
+                    let vt = &v_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
+                    for g in 0..group {
+                        let a = scores_g[g * vis_len + i];
+                        let out = &mut ctx_row[(h0 + g) * hd..(h0 + g + 1) * hd];
+                        for (o, &vv) in out.iter_mut().zip(vt) {
+                            *o += a * vv;
+                        }
+                    }
+                }
             }
-            out
         } else {
+            // Sliding-window lane: iterate `start..tk` directly (no `Vec<usize>`
+            // cloned `nh` times) with group-head GQA tiling.
             let start = tk.saturating_sub(window);
-            vec![(start..tk).collect(); nh]
-        };
-        let ks = cache.lc_span(tk);
-        let k_mat: &[f32] = match ks.as_contiguous_f32(tk, kdim) {
-            Some(m) => m,
-            None => {
-                kbuf.clear();
-                ks.extend_f32(tk, kdim, &mut kbuf);
-                &kbuf
-            }
-        };
-        let vs = cache.rc_span(tk);
-        let v_mat: &[f32] = match vs.as_contiguous_f32(tk, kdim) {
-            Some(m) => m,
-            None => {
-                vbuf.clear();
-                vs.extend_f32(tk, kdim, &mut vbuf);
-                &vbuf
-            }
-        };
-        for h in 0..nh {
-            let qh = &q_all[s * nh * hd + h * hd..s * nh * hd + h * hd + hd];
-            let kv_off = (h / group) * hd;
-            scores.clear();
-            scores.extend(visible[h].iter().map(|&t| {
-                let kt = &k_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
-                qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * cfg.attn_scale
-            }));
-            crate::math::softmax(&mut scores);
-            let out = &mut ctx_out[s * nh * hd + h * hd..s * nh * hd + h * hd + hd];
-            for (t, &a) in visible[h].iter().zip(&scores) {
-                let vt = &v_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
-                for (o, &vv) in out.iter_mut().zip(vt) {
-                    *o += a * vv;
+            let vis_len = tk - start;
+            let mut scores_g = vec![0.0f32; group * vis_len];
+            for kvh in 0..nkv {
+                let kv_off = kvh * hd;
+                let h0 = kvh * group;
+                for t in start..tk {
+                    let i = t - start;
+                    let kt = &k_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
+                    for g in 0..group {
+                        let qh = &q_row[(h0 + g) * hd..(h0 + g + 1) * hd];
+                        scores_g[g * vis_len + i] =
+                            qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * attn_scale;
+                    }
+                }
+                for g in 0..group {
+                    crate::math::softmax(&mut scores_g[g * vis_len..(g + 1) * vis_len]);
+                }
+                for t in start..tk {
+                    let i = t - start;
+                    let vt = &v_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
+                    for g in 0..group {
+                        let a = scores_g[g * vis_len + i];
+                        let out = &mut ctx_row[(h0 + g) * hd..(h0 + g + 1) * hd];
+                        for (o, &vv) in out.iter_mut().zip(vt) {
+                            *o += a * vv;
+                        }
+                    }
                 }
             }
-            // Per-head output gate, applied to this head's context before the
-            // shared o_proj (the checkpoint's `attn_output_gate`).
-            if let Some(g) = &gate_all {
-                let gate = &g[s * nh * hd + h * hd..s * nh * hd + h * hd + hd];
-                for (o, &gv) in out.iter_mut().zip(gate) {
-                    *o /= 1.0 + (-gv).exp();
-                }
+        }
+        // Per-head output gate, applied to this head's context before o_proj.
+        if let Some(g) = &gate_all {
+            let gate = &g[s * nh * hd..(s + 1) * nh * hd];
+            for (o, &gv) in ctx_row.iter_mut().zip(gate) {
+                *o /= 1.0 + (-gv).exp();
             }
         }
     }
     let out = w.o.apply_vec(&ctx_out, s_n);
     Ok(out)
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+    use crate::weight::test_support::quant_i4;
+
+    #[test]
+    fn step5_attention_ix_key_error_does_not_advance_cache_ahead_of_keys() -> Result<(), Error> {
+        let cfg = Cfg::from_json(&crate::testkit::tiny_step5_cfg_json())?;
+        let s5 = cfg.step5.as_ref().ok_or_else(|| invalid("cfg"))?.clone();
+        let d = cfg.hidden as usize;
+        let nh = cfg.n_heads as usize;
+        let nkv = cfg.n_kv_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let ix_hd = s5.csa_head_dim as usize;
+        let q_out = if cfg.attn_gate { 2 * nh * hd } else { nh * hd };
+        let wq = quant_i4(&vec![0.01f32; q_out * d], q_out, d);
+        let wk = quant_i4(&vec![0.01f32; nkv * hd * d], nkv * hd, d);
+        let wv = quant_i4(&vec![0.01f32; nkv * hd * d], nkv * hd, d);
+        let wo = quant_i4(&vec![0.01f32; d * nh * hd], d, nh * hd);
+        let q_norm = vec![1.0f32; hd];
+        let k_norm = vec![1.0f32; hd];
+        let w = crate::attention::GqaWeights {
+            wq: &wq,
+            wk: &wk,
+            wv: &wv,
+            o: &wo,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            gated: cfg.attn_gate,
+        };
+        // Craft an indexer whose `key_proj` overflows to infinity on finite `x`
+        // so `step5_attention`'s input `finite(x)?` passes while `ix.key()` fails.
+        let ix = CsaIndexer {
+            hidden: d,
+            key_proj: crate::qwen4::Matrix::new(ix_hd, d, vec![1e38f32; ix_hd * d])?,
+            key_norm: vec![1.0f32; ix_hd],
+            query_proj: crate::qwen4::Matrix::new(
+                s5.csa_groups as usize * s5.csa_query_heads as usize * ix_hd,
+                d,
+                vec![0.0f32; s5.csa_groups as usize * s5.csa_query_heads as usize * ix_hd * d],
+            )?,
+            query_norm: vec![1.0f32; ix_hd],
+        };
+        let x = vec![10.0f32; d];
+        let mut cache = crate::attention::LayerKv::new(cfg.kv_row_a() as usize, cfg.kv_row_b() as usize);
+        let mut keys = Vec::new();
+        let res = step5_attention(
+            Step5Attn {
+                w: &w,
+                indexer: Some(&ix),
+                x: &x,
+                s_n: 1,
+                pos_base: 0,
+                cache: &mut cache,
+                keys: &mut keys,
+            },
+            &cfg,
+            cfg.eps,
+        );
+        assert!(res.is_err(), "overflowing ix.key must fail");
+        assert_eq!(cache.len(), 0, "cache must not advance past failed ix.key");
+        assert!(keys.is_empty(), "keys must remain empty on failed ix.key");
+        Ok(())
+    }
+
+    #[test]
+    fn step5_select_from_region_keys_matches_select() -> Result<(), Error> {
+        let cfg = Cfg::from_json(&crate::testkit::tiny_step5_cfg_json())?;
+        let s5 = cfg.step5.as_ref().ok_or_else(|| invalid("cfg"))?.clone();
+        let d = cfg.hidden as usize;
+        let hd = s5.csa_head_dim as usize;
+        let region = s5.csa_region as usize;
+        let rows = region * 3 + 1;
+        let keys: Vec<f32> = (0..rows * hd).map(|i| (i as f32 * 0.03).sin()).collect();
+        let key_norm = vec![1.0f32; hd];
+        let ix = CsaIndexer {
+            hidden: d,
+            key_proj: crate::qwen4::Matrix::new(hd, d, vec![0.02f32; hd * d])?,
+            key_norm: key_norm.clone(),
+            query_proj: crate::qwen4::Matrix::new(
+                s5.csa_groups as usize * s5.csa_query_heads as usize * hd,
+                d,
+                (0..s5.csa_groups as usize * s5.csa_query_heads as usize * hd * d)
+                    .map(|i| (i as f32 * 0.07).cos())
+                    .collect(),
+            )?,
+            query_norm: vec![1.0f32; hd],
+        };
+        let hidden: Vec<f32> = (0..d).map(|i| (i as f32 * 0.11).sin()).collect();
+        let want = ix.select(&hidden, &keys, rows, &s5, cfg.eps)?;
+        let complete = rows / region;
+        let mut pooled = vec![0.0f32; complete * hd];
+        for b in 0..complete {
+            for t in (b * region)..((b + 1) * region) {
+                for (o, &v) in pooled[b * hd..(b + 1) * hd]
+                    .iter_mut()
+                    .zip(&keys[t * hd..(t + 1) * hd])
+                {
+                    *o += v;
+                }
+            }
+            for v in pooled[b * hd..(b + 1) * hd].iter_mut() {
+                *v /= region as f32;
+            }
+        }
+        let rk = crate::qwen4::rms_norm(&pooled, &key_norm, hd, cfg.eps)?;
+        let got = ix.select_from_region_keys(&hidden, &rk, rows, &s5, cfg.eps)?;
+        assert_eq!(got, want);
+        Ok(())
+    }
+
+    #[test]
+    fn step5_attention_rejects_nonfinite_incomplete_current_region_key() -> Result<(), Error> {
+        let cfg = Cfg::from_json(&crate::testkit::tiny_step5_cfg_json())?;
+        let s5 = cfg.step5.as_ref().ok_or_else(|| invalid("cfg"))?.clone();
+        let d = cfg.hidden as usize;
+        let nh = cfg.n_heads as usize;
+        let nkv = cfg.n_kv_heads as usize;
+        let hd = cfg.head_dim as usize;
+        let ix_hd = s5.csa_head_dim as usize;
+        let q_out = if cfg.attn_gate { 2 * nh * hd } else { nh * hd };
+        let wq = quant_i4(&vec![0.01f32; q_out * d], q_out, d);
+        let wk = quant_i4(&vec![0.01f32; nkv * hd * d], nkv * hd, d);
+        let wv = quant_i4(&vec![0.01f32; nkv * hd * d], nkv * hd, d);
+        let wo = quant_i4(&vec![0.01f32; d * nh * hd], d, nh * hd);
+        let q_norm = vec![1.0f32; hd];
+        let k_norm = vec![1.0f32; hd];
+        let w = crate::attention::GqaWeights {
+            wq: &wq,
+            wk: &wk,
+            wv: &wv,
+            o: &wo,
+            q_norm: &q_norm,
+            k_norm: &k_norm,
+            gated: cfg.attn_gate,
+        };
+        let ix = CsaIndexer {
+            hidden: d,
+            key_proj: crate::qwen4::Matrix::new(ix_hd, d, vec![0.02f32; ix_hd * d])?,
+            key_norm: vec![1.0f32; ix_hd],
+            query_proj: crate::qwen4::Matrix::new(
+                s5.csa_groups as usize * s5.csa_query_heads as usize * ix_hd,
+                d,
+                vec![0.01f32; s5.csa_groups as usize * s5.csa_query_heads as usize * ix_hd * d],
+            )?,
+            query_norm: vec![1.0f32; ix_hd],
+        };
+        let region = s5.csa_region as usize;
+        let mut cache =
+            crate::attention::LayerKv::new(cfg.kv_row_a() as usize, cfg.kv_row_b() as usize);
+        let x0 = vec![0.1f32; d];
+        let mut keys = Vec::new();
+        for p in 0..region {
+            step5_attention(
+                Step5Attn {
+                    w: &w,
+                    indexer: Some(&ix),
+                    x: &x0,
+                    s_n: 1,
+                    pos_base: p,
+                    cache: &mut cache,
+                    keys: &mut keys,
+                },
+                &cfg,
+                cfg.eps,
+            )?;
+        }
+        // Seed one non-finite row in the incomplete current region (just past
+        // a completed block boundary).
+        keys.extend(std::iter::repeat_n(f32::NAN, ix_hd));
+        let res = step5_attention(
+            Step5Attn {
+                w: &w,
+                indexer: Some(&ix),
+                x: &x0,
+                s_n: 1,
+                pos_base: region,
+                cache: &mut cache,
+                keys: &mut keys,
+            },
+            &cfg,
+            cfg.eps,
+        );
+        assert!(res.is_err(), "non-finite incomplete region key must error");
+        Ok(())
+    }
 }

@@ -175,14 +175,15 @@ impl AlignCost {
             );
             return s;
         }
+        if self.regions == 0 || self.data_bytes == 0 {
+            s.push_str("[align] VERDICT: nothing to win (no non-empty regions).\n");
+            return s;
+        }
         // Compare the two shares directly. Fewer units is only worth buying if
         // it beats what the padding costs, and on large regions it usually
         // will not — which is the answer, not a failed measurement.
         let (saved, cost) = (self.units_saved(), self.disk_cost());
-        // For unsigned ints `checked_div` is `None` exactly when the divisor is
-        // zero, so the zero-region case keeps its explicit 0 mean — same
-        // arithmetic as a hand-written guard, without restating the check.
-        let mean_region = self.data_bytes.checked_div(self.regions).unwrap_or(0);
+        let mean_region = self.data_bytes / self.regions;
         // Two different situations both produce "no units saved", and the
         // explanation is opposite in each. Regions much LARGER than the unit
         // barely straddle; regions much SMALLER than it already fit inside one
@@ -588,6 +589,18 @@ mod tests {
         let c = align_cost(&g, &[(0, 0), (0, 4096)]);
         assert_eq!(c.units_now, 1, "an empty region touches nothing");
         assert_eq!(c.data_bytes, 4096);
+    }
+
+    #[test]
+    fn empty_region_list_is_not_called_ruinous() {
+        let g = Geometry {
+            optimal: 128 * 1024,
+            minimum: 4096,
+            probed: true,
+        };
+        let v = align_cost(&g, &[]).verdict(&g);
+        assert!(v.contains("no non-empty regions"), "{v}");
+        assert!(!v.contains("ruinous"), "{v}");
     }
 
     #[test]

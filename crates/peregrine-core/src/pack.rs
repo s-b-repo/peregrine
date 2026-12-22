@@ -459,42 +459,80 @@ pub fn to_kblock(bytes: &[u8], o: usize, gs_bytes: usize) -> Option<Vec<u8>> {
 }
 
 /// Inverse of [`to_kblock`]: group-major blocks back to the kernels' native
-/// row-major layout.
-pub fn from_kblock(bytes: &[u8], o: usize, gs_bytes: usize) -> Option<Vec<u8>> {
-    if o == 0 || gs_bytes == 0 || !bytes.len().is_multiple_of(o * gs_bytes) {
-        return None;
+/// row-major layout, writing directly into `dst` (which must have the same
+/// length as `src`). Returns `false` when the length doesn't tile.
+pub fn from_kblock_into(src: &[u8], dst: &mut [u8], o: usize, gs_bytes: usize) -> bool {
+    if o == 0 || gs_bytes == 0 || src.len() != dst.len() {
+        return false;
     }
-    let n_groups = bytes.len() / (o * gs_bytes);
-    let mut out = vec![0u8; bytes.len()];
+    let Some(tile) = o.checked_mul(gs_bytes) else {
+        return false;
+    };
+    if tile == 0 || !src.len().is_multiple_of(tile) {
+        return false;
+    }
+    let n_groups = src.len() / tile;
     for g in 0..n_groups {
         for row in 0..o {
-            let src = (g * o + row) * gs_bytes;
-            let dst = (row * n_groups + g) * gs_bytes;
-            out[dst..dst + gs_bytes].copy_from_slice(&bytes[src..src + gs_bytes]);
+            let s = (g * o + row) * gs_bytes;
+            let d = (row * n_groups + g) * gs_bytes;
+            dst[d..d + gs_bytes].copy_from_slice(&src[s..s + gs_bytes]);
         }
     }
-    Some(out)
+    true
 }
 
-/// Write a single-shard `model.safetensors` into `dir` (created if needed).
-/// Blobs with [`Compression::Zstd`] have their payload zstd-encoded (level 3);
-/// the reader detects and decompresses via the `"compression"` header field.
+/// Inverse of [`to_kblock`]: group-major blocks back to the kernels' native
+/// row-major layout.
+pub fn from_kblock(bytes: &[u8], o: usize, gs_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; bytes.len()];
+    from_kblock_into(bytes, &mut out, o, gs_bytes).then_some(out)
+}
+
+/// Write a single-shard `model.safetensors` into `dir` (created if needed),
+/// streaming straight through a 4 MiB `BufWriter` instead of buffering the
+/// entire shard twice in RAM. Blobs with [`Compression::Zstd`] have their
+/// payload zstd-encoded (level 3); the reader detects and decompresses via the
+/// `"compression"` header field.
 pub fn write_safetensors(dir: &Path, blobs: &[Blob]) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
     let mut header = serde_json::Map::new();
     let mut cursor: i64 = 0;
-    let mut data: Vec<u8> = Vec::new();
+    let has_compressed = blobs
+        .iter()
+        .any(|b| !matches!(b.compression, Compression::None));
+    let mut encoded: Vec<Vec<u8>> = if has_compressed {
+        Vec::with_capacity(blobs.len())
+    } else {
+        Vec::new()
+    };
     for b in blobs {
-        // Compress the payload once. The tensor entry's `data_offsets` describe
-        // the *on-disk* bytes (compressed or raw); the reader also learns the
-        // original size from `uncompressed_nbytes` so it can preallocate cleanly.
-        let payload = encode(&b.bytes, b.compression, 3).map_err(|e| {
+        let payload_len = if has_compressed {
+            let payload = encode(&b.bytes, b.compression, 3).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("compress '{}': {e}", b.name),
+                )
+            })?;
+            let len = payload.len();
+            encoded.push(payload);
+            len
+        } else {
+            b.bytes.len()
+        };
+        let start = cursor;
+        let payload_len_i64 = i64::try_from(payload_len).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!("compress '{}': {e}", b.name),
+                format!("tensor '{}' payload length overflows i64: {e}", b.name),
             )
         })?;
-        let start = cursor;
-        let end = start + payload.len() as i64;
+        let end = start.checked_add(payload_len_i64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("tensor '{}' shard offset overflows i64", b.name),
+            )
+        })?;
         let mut entry = serde_json::Map::new();
         entry.insert("dtype".into(), serde_json::Value::String(b.dtype.clone()));
         entry.insert("shape".into(), serde_json::json!(b.shape));
@@ -514,17 +552,25 @@ pub fn write_safetensors(dir: &Path, blobs: &[Blob]) -> std::io::Result<()> {
             entry.insert("layout_gs_bytes".into(), serde_json::json!(gs_bytes));
         }
         header.insert(b.name.clone(), serde_json::Value::Object(entry));
-        data.extend_from_slice(&payload);
         cursor = end;
     }
     let hdr = serde_json::to_vec(&serde_json::Value::Object(header))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut out = Vec::with_capacity(8 + hdr.len() + data.len());
-    out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
-    out.extend_from_slice(&hdr);
-    out.extend_from_slice(&data);
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join("model.safetensors"), out)
+    let file = std::fs::File::create(dir.join("model.safetensors"))?;
+    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    w.write_all(&(hdr.len() as u64).to_le_bytes())?;
+    w.write_all(&hdr)?;
+    if has_compressed {
+        for payload in &encoded {
+            w.write_all(payload)?;
+        }
+    } else {
+        for b in blobs {
+            w.write_all(&b.bytes)?;
+        }
+    }
+    w.flush()
 }
 
 pub fn f32_bytes(vals: &[f32]) -> Vec<u8> {

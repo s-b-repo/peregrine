@@ -11,9 +11,95 @@ use peregrine_core::safetensors::TensorReader;
 use peregrine_core::{Error, QtFmt, QtInfo, SafeTensors};
 use peregrine_io::Bytes;
 use peregrine_kernels::{
-    dot_i2i8, dot_i2i8_g64, dot_i3i8_g64, matmul_i4_from_f32, matmul_i4g_from_f32,
-    matmul_i8_from_f32, qrow_i8, ActScratch, MatShape,
+    dot_i2i8, dot_i2i8_g64, dot_i2i8_g64_with_sx, dot_i3i8_g64, dot_i3i8_g64_with_sx,
+    dot_i4i8_grouped_with_sx, matmul_i4_gemm_into, matmul_i4g_gemm_into_with_sx,
+    matmul_q_gemm_into, qrow_i8, qrow_i8_with_sum, sum_i8_groups, ActQuant, GemmOut, MatShape,
 };
+use std::cell::RefCell;
+
+const I4G_GSX_STACK: usize = 256;
+
+thread_local! {
+    // Reusable per-thread scratch buffers so grouped-int4 GEMMs and multi-tile
+    // prefill avoid per-call / per-tile heap allocations.
+    static I4G_GSX_SCRATCH: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static PREFILL_TILE_SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with a zero-alloc reusable `gsx_scratch` slice of length `needed`
+/// (stack-backed up to `I4G_GSX_STACK`, TLS-reused above).
+#[inline]
+fn with_i4g_gsx(needed: usize, f: impl FnOnce(&mut [i32])) {
+    if needed == 0 {
+        f(&mut []);
+        return;
+    }
+    if needed <= I4G_GSX_STACK {
+        let mut stack = [0i32; I4G_GSX_STACK];
+        f(&mut stack[..needed]);
+        return;
+    }
+    I4G_GSX_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            f(&mut buf[..needed]);
+        }
+        Err(err) => {
+            peregrine_io::note_advisory_err("i4g gsx scratch re-entered", &err);
+            let mut tmp = vec![0i32; needed];
+            f(&mut tmp);
+        }
+    });
+}
+
+/// Run `f` with a reusable per-thread flat tile buffer of at least `needed` floats,
+/// eliminating `n_tiles` per-worker `part` Vec allocations in prefill `apply_vec`.
+#[inline]
+fn with_prefill_tiles(needed: usize, f: impl FnOnce(&mut [f32])) {
+    if needed == 0 {
+        f(&mut []);
+        return;
+    }
+    PREFILL_TILE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buf) => {
+            if buf.len() < needed {
+                buf.resize(needed, 0.0);
+            }
+            f(&mut buf[..needed]);
+        }
+        Err(err) => {
+            peregrine_io::note_advisory_err("prefill tile scratch re-entered", &err);
+            let mut tmp = vec![0.0f32; needed];
+            f(&mut tmp);
+        }
+    });
+}
+
+/// Pre-quantized activations owned once per matmul dispatch (or shared between
+/// fused `gate` + `up` projections in `mlp.rs`). Eliminates redundant per-worker
+/// `qrow_i8` work and per-chunk heap allocations.
+pub(crate) struct QuantAct {
+    pub xq: Vec<i8>,
+    pub sx: Vec<f32>,
+    pub row_sums: Option<Vec<i32>>,
+    pub group_sx: Option<Vec<i32>>,
+}
+
+/// Round an output-tile size up to a multiple of 16 `f32`s (64 B cache line).
+#[inline]
+pub(crate) fn align16(n: usize) -> usize {
+    (n.max(16) + 15) & !15
+}
+
+/// Choose an output-row tile size aligned to 16 `f32`s (64 B cache line) that
+/// yields dynamic-stealing headroom across hybrid P/E workers while staying L2-friendly.
+#[inline]
+pub(crate) fn output_tile_size(o: usize) -> usize {
+    let w = peregrine_par::par_workers().max(1);
+    align16(o.div_ceil(w.saturating_mul(4))).min(256)
+}
 
 /// The quantized formats the compute path supports. F32 is rejected at load, so
 /// it is deliberately *unrepresentable* here — this makes `apply`/`dequant`
@@ -97,7 +183,7 @@ pub struct QtWeight {
     /// laid out `scale[o*ng + g]`
     scale: Vec<f32>,
     /// group size for [`QtFmt::Int4Grouped`] (weights per shared scale), else 0
-    gs: usize,
+    pub(crate) gs: usize,
     /// A VRAM-resident copy, when this weight was uploaded ([`Self::upload_to_device`]).
     /// Consulted only at `s_n == 1` — decode — where the device GEMV both wins
     /// on time and keeps f32 throughout; batched shapes stay on the CPU path,
@@ -305,16 +391,254 @@ impl QtWeight {
     }
 
     /// `(bytes per weight row, scales per weight row)` — the row pitch an output-row
-    /// window slices on. `None` for the formats whose `apply` arm is a bespoke
-    /// scalar loop rather than one of the batched `matmul_*` kernels; those keep
-    /// the whole-matrix path (they are the rare compression rungs, never the
-    /// formats a served model actually runs).
-    fn row_pitch(&self) -> Option<(usize, usize)> {
+    /// window slices on. All computable formats are supported; returns `None` only
+    /// for a malformed `Int4Grouped` weight with `gs == 0`.
+    pub(crate) fn row_pitch(&self) -> Option<(usize, usize)> {
         match self.fmt {
             QuantFmt::Int8 => Some((self.i, 1)),
             QuantFmt::Int4 => Some((self.i.div_ceil(2), 1)),
-            QuantFmt::Int4Grouped => Some((self.i.div_ceil(2), self.i.div_ceil(self.gs))),
-            QuantFmt::Int2 | QuantFmt::Int3G64 | QuantFmt::Int2G64 => None,
+            QuantFmt::Int4Grouped => (self.gs > 0).then(|| (self.i.div_ceil(2), self.i.div_ceil(self.gs))),
+            QuantFmt::Int2 => Some((self.i.div_ceil(4), 1)),
+            QuantFmt::Int3G64 => {
+                let ng = self.i.div_ceil(peregrine_core::pack::I3_GROUP);
+                Some((ng * peregrine_core::pack::I3_GROUP_BYTES, ng))
+            }
+            QuantFmt::Int2G64 => {
+                use peregrine_core::pack::{I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP};
+                let ng = self.i.div_ceil(I2G_GROUP);
+                Some((ng * I2G_GROUP_BYTES, ng * I2G_SCALES_PER_GROUP))
+            }
+        }
+    }
+
+    /// Quantize `s_n` rows of `x[s_n, self.i]` once before parallel dispatch,
+    /// fusing per-row integer sums (`qrow_i8_with_sum`) or per-group integer sums
+    /// (`sum_i8_groups`) so worker chunks never re-quantize `x` or sum `x` per row.
+    pub(crate) fn quantize_input(&self, x: &[f32], s_n: usize) -> QuantAct {
+        let i_n = self.i;
+        let mut xq = vec![0i8; s_n * i_n];
+        let mut sx = vec![0f32; s_n];
+        let (row_sums, group_sx) = match self.fmt {
+            QuantFmt::Int8 | QuantFmt::Int4 => {
+                let mut rs = vec![0i32; s_n];
+                for s in 0..s_n {
+                    let (sc, sum) = qrow_i8_with_sum(
+                        &x[s * i_n..s * i_n + i_n],
+                        &mut xq[s * i_n..s * i_n + i_n],
+                    );
+                    sx[s] = sc;
+                    rs[s] = sum;
+                }
+                (Some(rs), None)
+            }
+            QuantFmt::Int4Grouped => {
+                for s in 0..s_n {
+                    sx[s] = qrow_i8(
+                        &x[s * i_n..s * i_n + i_n],
+                        &mut xq[s * i_n..s * i_n + i_n],
+                    );
+                }
+                // For `s_n >= 4`, `matmul_i4g_gemm_into_with_sx` computes
+                // `group_sx` into a reusable stack/TLS buffer. For decode
+                // (`s_n < 4`), hoisting `group_sx` here lets every output-row
+                // window call `dot_i4i8_grouped_with_sx` with zero redundant
+                // `sum_i8`.
+                let gsx = if self.gs > 0 && (self.gs & 1 == 0) && s_n < 4 && i_n > 0 {
+                    let ng = i_n.div_ceil(self.gs);
+                    let mut buf = vec![0i32; s_n * ng];
+                    for s in 0..s_n {
+                        sum_i8_groups(
+                            &xq[s * i_n..s * i_n + i_n],
+                            self.gs,
+                            &mut buf[s * ng..s * ng + ng],
+                        );
+                    }
+                    Some(buf)
+                } else {
+                    None
+                };
+                (None, gsx)
+            }
+            QuantFmt::Int2 => {
+                for s in 0..s_n {
+                    sx[s] = qrow_i8(
+                        &x[s * i_n..s * i_n + i_n],
+                        &mut xq[s * i_n..s * i_n + i_n],
+                    );
+                }
+                (None, None)
+            }
+            QuantFmt::Int3G64 => {
+                let ng = i_n.div_ceil(peregrine_core::pack::I3_GROUP);
+                let mut gsx = vec![0i32; s_n * ng];
+                for s in 0..s_n {
+                    let xr = &x[s * i_n..s * i_n + i_n];
+                    let qr = &mut xq[s * i_n..s * i_n + i_n];
+                    sx[s] = qrow_i8(xr, qr);
+                    if i_n > 0 {
+                        sum_i8_groups(
+                            qr,
+                            peregrine_core::pack::I3_GROUP,
+                            &mut gsx[s * ng..s * ng + ng],
+                        );
+                    }
+                }
+                (None, Some(gsx))
+            }
+            QuantFmt::Int2G64 => {
+                let ng = i_n.div_ceil(peregrine_core::pack::I2G_GROUP);
+                let mut gsx = vec![0i32; s_n * ng];
+                for s in 0..s_n {
+                    let xr = &x[s * i_n..s * i_n + i_n];
+                    let qr = &mut xq[s * i_n..s * i_n + i_n];
+                    sx[s] = qrow_i8(xr, qr);
+                    if i_n > 0 {
+                        sum_i8_groups(
+                            qr,
+                            peregrine_core::pack::I2G_GROUP,
+                            &mut gsx[s * ng..s * ng + ng],
+                        );
+                    }
+                }
+                (None, Some(gsx))
+            }
+        };
+        QuantAct {
+            xq,
+            sx,
+            row_sums,
+            group_sx,
+        }
+    }
+
+    /// Apply output rows `rows` against pre-quantized activations `act`, writing
+    /// a contiguous `[s_n, rows.len()]` tile into `y`. Uses the register-blocked
+    /// `matmul_{q,i4,i4g}_gemm_into` kernels and hoisted `*_with_sx` dot kernels.
+    pub(crate) fn apply_o_range_quant(
+        &self,
+        rows: std::ops::Range<usize>,
+        s_n: usize,
+        act: &QuantAct,
+        y: &mut [f32],
+    ) {
+        let o_len = rows.end.saturating_sub(rows.start);
+        if s_n == 0 || o_len == 0 {
+            return;
+        }
+        let Some((rb, sp)) = self.row_pitch() else {
+            y[..s_n * o_len].fill(0.0);
+            return;
+        };
+        let q = &self.q[rows.start * rb..rows.end * rb];
+        let sc = &self.scale[rows.start * sp..rows.end * sp];
+        let i_n = self.i;
+        let aq = ActQuant {
+            xq: &act.xq[..s_n * i_n],
+            sx: &act.sx[..s_n],
+            row_sums: act.row_sums.as_deref().map(|rs| &rs[..s_n]),
+        };
+        match self.fmt {
+            QuantFmt::Int8 => matmul_q_gemm_into(
+                GemmOut::contiguous(y, o_len),
+                aq,
+                bytemuck::cast_slice::<u8, i8>(q),
+                sc,
+                MatShape::new(s_n, i_n, o_len),
+            ),
+            QuantFmt::Int4 => matmul_i4_gemm_into(
+                GemmOut::contiguous(y, o_len),
+                aq,
+                q,
+                sc,
+                MatShape::new(s_n, i_n, o_len),
+            ),
+            QuantFmt::Int4Grouped => {
+                if s_n < 4 {
+                    if let Some(gsx) = act.group_sx.as_deref() {
+                        let ng = i_n.div_ceil(self.gs);
+                        for o in 0..o_len {
+                            let w = &q[o * rb..o * rb + rb];
+                            let sco = &sc[o * ng..o * ng + ng];
+                            for s in 0..s_n {
+                                let d = dot_i4i8_grouped_with_sx(
+                                    w,
+                                    &aq.xq[s * i_n..s * i_n + i_n],
+                                    &gsx[s * ng..s * ng + ng],
+                                    sco,
+                                    i_n,
+                                    self.gs,
+                                );
+                                y[s * o_len + o] = d * aq.sx[s];
+                            }
+                        }
+                        return;
+                    }
+                }
+                let needed = if self.gs > 0 && (self.gs & 1 == 0) && i_n > 0 {
+                    s_n.checked_mul(i_n.div_ceil(self.gs))
+                } else {
+                    Some(0)
+                };
+                if let Some(gsx_len) = needed {
+                    with_i4g_gsx(gsx_len, |gsx| {
+                        matmul_i4g_gemm_into_with_sx(
+                            GemmOut::contiguous(y, o_len),
+                            aq,
+                            q,
+                            sc,
+                            MatShape::new(s_n, i_n, o_len),
+                            self.gs,
+                            gsx,
+                        );
+                    });
+                } else {
+                    y[..s_n * o_len].fill(0.0);
+                }
+            }
+            QuantFmt::Int2 => {
+                for o in 0..o_len {
+                    let w = &q[o * rb..o * rb + rb];
+                    let sco = sc[o];
+                    for s in 0..s_n {
+                        let d = dot_i2i8(w, &aq.xq[s * i_n..s * i_n + i_n], i_n) as f32;
+                        y[s * o_len + o] = d * sco * aq.sx[s];
+                    }
+                }
+            }
+            QuantFmt::Int3G64 => {
+                let ng = i_n.div_ceil(peregrine_core::pack::I3_GROUP);
+                let gsx = act.group_sx.as_deref();
+                for o in 0..o_len {
+                    let w = &q[o * rb..o * rb + rb];
+                    let sco = &sc[o * ng..o * ng + ng];
+                    for s in 0..s_n {
+                        let xs = &aq.xq[s * i_n..s * i_n + i_n];
+                        let d = match gsx {
+                            Some(g) => dot_i3i8_g64_with_sx(w, xs, &g[s * ng..s * ng + ng], sco, i_n),
+                            None => dot_i3i8_g64(w, xs, sco, i_n),
+                        };
+                        y[s * o_len + o] = d * aq.sx[s];
+                    }
+                }
+            }
+            QuantFmt::Int2G64 => {
+                use peregrine_core::pack::{I2G_GROUP, I2G_SCALES_PER_GROUP};
+                let ng = i_n.div_ceil(I2G_GROUP);
+                let sw = ng * I2G_SCALES_PER_GROUP;
+                let gsx = act.group_sx.as_deref();
+                for o in 0..o_len {
+                    let w = &q[o * rb..o * rb + rb];
+                    let sco = &sc[o * sw..o * sw + sw];
+                    for s in 0..s_n {
+                        let xs = &aq.xq[s * i_n..s * i_n + i_n];
+                        let d = match gsx {
+                            Some(g) => dot_i2i8_g64_with_sx(w, xs, &g[s * ng..s * ng + ng], sco, i_n),
+                            None => dot_i2i8_g64(w, xs, sco, i_n),
+                        };
+                        y[s * o_len + o] = d * aq.sx[s];
+                    }
+                }
+            }
         }
     }
 
@@ -324,122 +648,255 @@ impl QtWeight {
     /// Weights are `[O, I]` row-major, so an output-row range is a contiguous slice
     /// of both the packed bytes and the scales — the window is a borrow, never a
     /// copy, and each row's dot is the same one the full-matrix path computes.
+    #[cfg(test)]
     fn apply_window(
         &self,
         rows: std::ops::Range<usize>,
         x: &[f32],
-        act: ActScratch<'_>,
+        act: peregrine_kernels::ActScratch<'_>,
         y: &mut [f32],
     ) {
+        let o_len = rows.end.saturating_sub(rows.start);
+        if o_len == 0 {
+            return;
+        }
         let Some((rb, sp)) = self.row_pitch() else {
             return;
         };
-        let shape = MatShape::new(1, self.i, rows.end - rows.start);
+        let i_n = self.i;
         let q = &self.q[rows.start * rb..rows.end * rb];
         let sc = &self.scale[rows.start * sp..rows.end * sp];
+        let sx_val = qrow_i8(&x[..i_n], &mut act.xq[..i_n]);
+        act.sx[0] = sx_val;
+        let aq = ActQuant {
+            xq: &act.xq[..i_n],
+            sx: &act.sx[..1],
+            row_sums: None,
+        };
         match self.fmt {
-            QuantFmt::Int8 => {
-                matmul_i8_from_f32(y, x, bytemuck::cast_slice::<u8, i8>(q), sc, shape, act)
+            QuantFmt::Int8 => matmul_q_gemm_into(
+                GemmOut::contiguous(y, o_len),
+                aq,
+                bytemuck::cast_slice::<u8, i8>(q),
+                sc,
+                MatShape::new(1, i_n, o_len),
+            ),
+            QuantFmt::Int4 => matmul_i4_gemm_into(
+                GemmOut::contiguous(y, o_len),
+                aq,
+                q,
+                sc,
+                MatShape::new(1, i_n, o_len),
+            ),
+            QuantFmt::Int4Grouped => {
+                let needed = if self.gs > 0 && (self.gs & 1 == 0) && i_n > 0 {
+                    i_n.div_ceil(self.gs)
+                } else {
+                    0
+                };
+                with_i4g_gsx(needed, |gsx| {
+                    matmul_i4g_gemm_into_with_sx(
+                        GemmOut::contiguous(y, o_len),
+                        aq,
+                        q,
+                        sc,
+                        MatShape::new(1, i_n, o_len),
+                        self.gs,
+                        gsx,
+                    );
+                });
             }
-            QuantFmt::Int4 => matmul_i4_from_f32(y, x, q, sc, shape, act),
-            QuantFmt::Int4Grouped => matmul_i4g_from_f32(y, x, q, sc, shape, self.gs, act),
-            // `row_pitch` returned None for these, so they never reach here.
-            QuantFmt::Int2 | QuantFmt::Int3G64 | QuantFmt::Int2G64 => {}
+            QuantFmt::Int2 => {
+                for (o, dst) in y[..o_len].iter_mut().enumerate() {
+                    let w = &q[o * rb..o * rb + rb];
+                    *dst = dot_i2i8(w, &act.xq[..i_n], i_n) as f32 * sc[o] * sx_val;
+                }
+            }
+            QuantFmt::Int3G64 => {
+                let ng = i_n.div_ceil(peregrine_core::pack::I3_GROUP);
+                let mut gsx = vec![0i32; ng];
+                if i_n > 0 {
+                    sum_i8_groups(&act.xq[..i_n], peregrine_core::pack::I3_GROUP, &mut gsx);
+                }
+                for (o, dst) in y[..o_len].iter_mut().enumerate() {
+                    let w = &q[o * rb..o * rb + rb];
+                    let sco = &sc[o * ng..o * ng + ng];
+                    *dst = dot_i3i8_g64_with_sx(w, &act.xq[..i_n], &gsx, sco, i_n) * sx_val;
+                }
+            }
+            QuantFmt::Int2G64 => {
+                use peregrine_core::pack::{I2G_GROUP, I2G_SCALES_PER_GROUP};
+                let ng = i_n.div_ceil(I2G_GROUP);
+                let sw = ng * I2G_SCALES_PER_GROUP;
+                let mut gsx = vec![0i32; ng];
+                if i_n > 0 {
+                    sum_i8_groups(&act.xq[..i_n], I2G_GROUP, &mut gsx);
+                }
+                for (o, dst) in y[..o_len].iter_mut().enumerate() {
+                    let w = &q[o * rb..o * rb + rb];
+                    let sco = &sc[o * sw..o * sw + sw];
+                    *dst = dot_i2i8_g64_with_sx(w, &act.xq[..i_n], &gsx, sco, i_n) * sx_val;
+                }
+            }
         }
     }
 
     /// `y[s_n, O] = apply(self, x[s_n, I])`. Caller provides int8 activation
     /// scratch `xq[s_n*I]`, per-row scale scratch `sx[s_n]`, and output `y`.
     pub fn apply(&self, x: &[f32], s_n: usize, xq: &mut [i8], sx: &mut [f32], y: &mut [f32]) {
+        if s_n == 0 || self.o == 0 {
+            return;
+        }
+        let i_n = self.i;
+        let o_n = self.o;
         match self.fmt {
-            QuantFmt::Int8 => matmul_i8_from_f32(
-                y,
-                x,
-                self.as_i8(),
-                &self.scale,
-                MatShape::new(s_n, self.i, self.o),
-                ActScratch { xq, sx },
-            ),
-            QuantFmt::Int4 => matmul_i4_from_f32(
-                y,
-                x,
-                &self.q[..],
-                &self.scale,
-                MatShape::new(s_n, self.i, self.o),
-                ActScratch { xq, sx },
-            ),
-            QuantFmt::Int4Grouped => matmul_i4g_from_f32(
-                y,
-                x,
-                &self.q[..],
-                &self.scale,
-                MatShape::new(s_n, self.i, self.o),
-                self.gs,
-                ActScratch { xq, sx },
-            ),
-            QuantFmt::Int2 => {
-                // Quantize activations, then int2·int8 dot each row (AVX2 when
-                // available, else scalar — bit-identical). int2 is rare (extra
-                // compression); the scalar path remains the token-exact reference.
+            QuantFmt::Int8 | QuantFmt::Int4 => {
+                let mut rs_stack = [0i32; 64];
+                let mut rs_heap;
+                let row_sums: &mut [i32] = if s_n <= 64 {
+                    &mut rs_stack[..s_n]
+                } else {
+                    rs_heap = vec![0i32; s_n];
+                    &mut rs_heap[..s_n]
+                };
                 for s in 0..s_n {
-                    sx[s] = qrow_i8(
-                        &x[s * self.i..s * self.i + self.i],
-                        &mut xq[s * self.i..s * self.i + self.i],
+                    let (sc, sum) = qrow_i8_with_sum(
+                        &x[s * i_n..s * i_n + i_n],
+                        &mut xq[s * i_n..s * i_n + i_n],
+                    );
+                    sx[s] = sc;
+                    row_sums[s] = sum;
+                }
+                let aq = ActQuant {
+                    xq: &xq[..s_n * i_n],
+                    sx: &sx[..s_n],
+                    row_sums: Some(row_sums),
+                };
+                if self.fmt == QuantFmt::Int8 {
+                    matmul_q_gemm_into(
+                        GemmOut::contiguous(y, o_n),
+                        aq,
+                        self.as_i8(),
+                        &self.scale,
+                        MatShape::new(s_n, i_n, o_n),
+                    );
+                } else {
+                    matmul_i4_gemm_into(
+                        GemmOut::contiguous(y, o_n),
+                        aq,
+                        &self.q[..],
+                        &self.scale,
+                        MatShape::new(s_n, i_n, o_n),
                     );
                 }
-                let rb = self.i.div_ceil(4);
-                for o in 0..self.o {
+            }
+            QuantFmt::Int4Grouped => {
+                for s in 0..s_n {
+                    sx[s] = qrow_i8(
+                        &x[s * i_n..s * i_n + i_n],
+                        &mut xq[s * i_n..s * i_n + i_n],
+                    );
+                }
+                let aq = ActQuant {
+                    xq: &xq[..s_n * i_n],
+                    sx: &sx[..s_n],
+                    row_sums: None,
+                };
+                let needed = if self.gs > 0 && (self.gs & 1 == 0) && i_n > 0 {
+                    s_n.checked_mul(i_n.div_ceil(self.gs))
+                } else {
+                    Some(0)
+                };
+                if let Some(gsx_len) = needed {
+                    with_i4g_gsx(gsx_len, |gsx| {
+                        matmul_i4g_gemm_into_with_sx(
+                            GemmOut::contiguous(y, o_n),
+                            aq,
+                            &self.q[..],
+                            &self.scale,
+                            MatShape::new(s_n, i_n, o_n),
+                            self.gs,
+                            gsx,
+                        );
+                    });
+                } else {
+                    y[..s_n * o_n].fill(0.0);
+                }
+            }
+            QuantFmt::Int2 => {
+                for s in 0..s_n {
+                    sx[s] = qrow_i8(
+                        &x[s * i_n..s * i_n + i_n],
+                        &mut xq[s * i_n..s * i_n + i_n],
+                    );
+                }
+                let rb = i_n.div_ceil(4);
+                for o in 0..o_n {
                     let w = &self.q[o * rb..o * rb + rb];
                     let sc = self.scale[o];
                     for s in 0..s_n {
-                        let d = dot_i2i8(w, &xq[s * self.i..s * self.i + self.i], self.i) as f32;
-                        y[s * self.o + o] = d * sc * sx[s];
+                        let d = dot_i2i8(w, &xq[s * i_n..s * i_n + i_n], i_n) as f32;
+                        y[s * o_n + o] = d * sc * sx[s];
                     }
                 }
             }
             QuantFmt::Int3G64 => {
-                // Per-group scales, so the integer dot is accumulated and scaled
-                // per 64-value group — the same shape as grouped int4, which is
-                // why this composes with the int8-activation path at all.
+                let ng = i_n.div_ceil(peregrine_core::pack::I3_GROUP);
+                let mut gsx = vec![0i32; s_n * ng];
                 for s in 0..s_n {
-                    sx[s] = qrow_i8(
-                        &x[s * self.i..s * self.i + self.i],
-                        &mut xq[s * self.i..s * self.i + self.i],
-                    );
+                    let xr = &x[s * i_n..s * i_n + i_n];
+                    let qr = &mut xq[s * i_n..s * i_n + i_n];
+                    sx[s] = qrow_i8(xr, qr);
+                    if i_n > 0 {
+                        sum_i8_groups(
+                            qr,
+                            peregrine_core::pack::I3_GROUP,
+                            &mut gsx[s * ng..s * ng + ng],
+                        );
+                    }
                 }
-                let ng = self.i.div_ceil(peregrine_core::pack::I3_GROUP);
                 let rb = ng * peregrine_core::pack::I3_GROUP_BYTES;
-                for o in 0..self.o {
+                for o in 0..o_n {
                     let w = &self.q[o * rb..o * rb + rb];
                     let sc = &self.scale[o * ng..o * ng + ng];
                     for s in 0..s_n {
-                        let d = dot_i3i8_g64(w, &xq[s * self.i..s * self.i + self.i], sc, self.i);
-                        y[s * self.o + o] = d * sx[s];
+                        let d = dot_i3i8_g64_with_sx(
+                            w,
+                            &xq[s * i_n..s * i_n + i_n],
+                            &gsx[s * ng..s * ng + ng],
+                            sc,
+                            i_n,
+                        );
+                        y[s * o_n + o] = d * sx[s];
                     }
                 }
             }
             QuantFmt::Int2G64 => {
-                // Same grouped shape as int3-g64, with two scales per group
-                // instead of one. The affine zero-point is folded inside the
-                // kernel (`s·Σqx + z·Σx`), so nothing extra is needed here — and
-                // like int3, the per-row activation scale `sx[s]` multiplies the
-                // whole group-scaled sum, since `qrow_i8` is per row.
                 use peregrine_core::pack::{I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP};
+                let ng = i_n.div_ceil(I2G_GROUP);
+                let mut gsx = vec![0i32; s_n * ng];
                 for s in 0..s_n {
-                    sx[s] = qrow_i8(
-                        &x[s * self.i..s * self.i + self.i],
-                        &mut xq[s * self.i..s * self.i + self.i],
-                    );
+                    let xr = &x[s * i_n..s * i_n + i_n];
+                    let qr = &mut xq[s * i_n..s * i_n + i_n];
+                    sx[s] = qrow_i8(xr, qr);
+                    if i_n > 0 {
+                        sum_i8_groups(qr, I2G_GROUP, &mut gsx[s * ng..s * ng + ng]);
+                    }
                 }
-                let ng = self.i.div_ceil(I2G_GROUP);
                 let rb = ng * I2G_GROUP_BYTES;
                 let sw = ng * I2G_SCALES_PER_GROUP;
-                for o in 0..self.o {
+                for o in 0..o_n {
                     let w = &self.q[o * rb..o * rb + rb];
                     let sc = &self.scale[o * sw..o * sw + sw];
                     for s in 0..s_n {
-                        let d = dot_i2i8_g64(w, &xq[s * self.i..s * self.i + self.i], sc, self.i);
-                        y[s * self.o + o] = d * sx[s];
+                        let d = dot_i2i8_g64_with_sx(
+                            w,
+                            &xq[s * i_n..s * i_n + i_n],
+                            &gsx[s * ng..s * ng + ng],
+                            sc,
+                            i_n,
+                        );
+                        y[s * o_n + o] = d * sx[s];
                     }
                 }
             }
@@ -535,74 +992,85 @@ impl QtWeight {
             return self.apply_vec_f32_act(x, s_n);
         }
         let mut y = vec![0f32; s_n * self.o];
-        // DECODE (`s_n == 1`) splits the OUTPUT rows, not the batch rows.
-        //
-        // The batch split below is `par_chunks_mut(.., n = s_n, ..)`, which goes
-        // serial whenever `s_n < PAR_MATMUL_MIN` — and decode's `s_n` is 1, so
-        // every matmul of every layer ran on ONE worker while the other 11 sat
-        // idle (measured: 190% CPU of a possible 1200% on the resident Qwen
-        // serve). A resident dense model spends essentially all of its time
-        // here, so that is most of its decode cost. Output rows are independent
-        // and `[O, I]` row-major, so splitting them is both bit-identical and a
-        // contiguous slice; `y` is `[1, O]`, so each chunk is contiguous too.
-        //
-        // Above the same `i·o` work gate as the batch path: a matmul too small
-        // to pay for pool dispatch stays serial either way.
-        if s_n == 1 && self.i * self.o >= 1 << 20 && self.row_pitch().is_some() {
-            peregrine_par::par_chunks_mut(
-                &mut y,
-                1,
-                self.o,
-                peregrine_par::PAR_MATMUL_MIN,
-                |o0, o1, y_chunk| {
-                    // Per-worker activation scratch. The quantization of `x` is
-                    // repeated per chunk rather than hoisted: it is O(I) against the
-                    // chunk's O(I·(o1-o0)) of matmul (≈0.1% at Qwen's shapes), and
-                    // keeping it inside means the window path shares one code path
-                    // with `apply` instead of needing a pre-quantized variant.
-                    let mut xq = vec![0i8; self.i];
-                    let mut sx = vec![0f32; 1];
-                    self.apply_window(
-                        o0..o1,
-                        x,
-                        ActScratch {
-                            xq: &mut xq,
-                            sx: &mut sx,
-                        },
-                        y_chunk,
-                    );
-                },
-            );
+        if s_n == 0 || self.o == 0 {
             return y;
         }
-        // Only parallelize when the per-row matmul work (`i·o` MACs) is large enough
-        // that the pool dispatch pays off; tiny matrices (e.g. the test model) stay
-        // serial regardless of batch, avoiding overhead-dominated slowdowns. Real
-        // GLM-5.2 projections (6144×6144 ≈ 38M) clear this by ~36×.
-        let mut gate = if self.i * self.o >= 1 << 20 {
-            peregrine_par::PAR_MATMUL_MIN
-        } else {
-            usize::MAX
-        };
-        // Per-shape dispatch specialization (`COLI_SHAPE_SPECIALIZE=1`): the
-        // first calls per (fmt, o, i) shape probe serial vs parallel and memoize
-        // whichever measured faster — the heuristic gate above becomes a
-        // measured, shape-specific decision. Dispatch-level specialization, not
-        // codegen; bit-identical either way (both paths already are).
+        // Quantize `x` ONCE before parallel dispatch (eliminates 12x redundant
+        // `qrow_i8` calls and per-worker heap allocations on decode & prefill).
+        let act = self.quantize_input(x, s_n);
+        let mac_gate = self.i.saturating_mul(self.o) >= 1 << 20 && self.row_pitch().is_some();
+        if s_n == 1 && mac_gate && self.o >= 32 {
+            // Decode (`s_n == 1`): split `o_n` into cache-line-aligned (16-float)
+            // tiles with dynamic stealing across hybrid P/E workers. Zero extra
+            // buffers and zero redundant `qrow_i8` calls.
+            let tile = output_tile_size(self.o);
+            let full_tiles = self.o / tile;
+            if full_tiles >= 2 {
+                let (y_full, y_tail) = y.split_at_mut(full_tiles * tile);
+                peregrine_par::par_rows_mut(y_full, tile, full_tiles, 2, |ti, y_chunk| {
+                    let o0 = ti * tile;
+                    self.apply_o_range_quant(o0..o0 + tile, 1, &act, y_chunk);
+                });
+                if !y_tail.is_empty() {
+                    self.apply_o_range_quant(full_tiles * tile..self.o, 1, &act, y_tail);
+                }
+                return y;
+            }
+            self.apply_o_range_quant(0..self.o, 1, &act, &mut y);
+            return y;
+        }
+        // Prefill / multi-row (`s_n > 1`): split on `o_n` (multiples of 16 for
+        // 64 B cache lines — NOT `s_n`), so every thread streams only its slice
+        // of the weight matrix from DRAM once while sharing `act.xq` in L2/L3.
+        let mut gate = if mac_gate { 1 } else { usize::MAX };
         let probing = shape_dispatch_pre(self.fmt, self.o, self.i, s_n, &mut gate);
         let t0 = probing.map(|_| std::time::Instant::now());
-        peregrine_par::par_chunks_mut(&mut y, self.o, s_n, gate, |start, end, y_chunk| {
-            let n = end - start;
-            let mut xq = vec![0i8; n * self.i];
-            let mut sx = vec![0f32; n];
-            self.apply(
-                &x[start * self.i..end * self.i],
-                n,
-                &mut xq,
-                &mut sx,
-                y_chunk,
-            );
-        });
+        if gate <= s_n && self.o >= 32 && self.row_pitch().is_some() {
+            let o_tile = output_tile_size(self.o);
+            let n_tiles = self.o.div_ceil(o_tile);
+            if n_tiles >= 2 {
+                let o_n = self.o;
+                // Under `#![forbid(unsafe_code)]`, `peregrine-par` exposes
+                // contiguous `par_rows_mut` rather than strided 2D column views;
+                // one reusable per-thread flat tile buffer eliminates all
+                // `n_tiles` per-worker `part` Vec allocations and `par_map`'s
+                // `Vec<Vec<f32>>` while keeping all tiles (incl. tail) parallel.
+                if let Some(slot_len) = s_n.checked_mul(o_tile) {
+                    if let Some(total) = n_tiles.checked_mul(slot_len) {
+                        with_prefill_tiles(total, |tiled| {
+                            peregrine_par::par_rows_mut(tiled, slot_len, n_tiles, 2, |ti, slot| {
+                                let o0 = ti * o_tile;
+                                let o1 = (o0 + o_tile).min(o_n);
+                                let cols = o1 - o0;
+                                self.apply_o_range_quant(
+                                    o0..o1,
+                                    s_n,
+                                    &act,
+                                    &mut slot[..s_n * cols],
+                                );
+                            });
+                            for ti in 0..n_tiles {
+                                let o0 = ti * o_tile;
+                                let cols = (o0 + o_tile).min(o_n) - o0;
+                                let part = &tiled[ti * slot_len..ti * slot_len + s_n * cols];
+                                for s in 0..s_n {
+                                    y[s * o_n + o0..s * o_n + o0 + cols]
+                                        .copy_from_slice(&part[s * cols..(s + 1) * cols]);
+                                }
+                            }
+                        });
+                    } else {
+                        self.apply_o_range_quant(0..self.o, s_n, &act, &mut y);
+                    }
+                } else {
+                    self.apply_o_range_quant(0..self.o, s_n, &act, &mut y);
+                }
+            } else {
+                self.apply_o_range_quant(0..self.o, s_n, &act, &mut y);
+            }
+        } else {
+            self.apply_o_range_quant(0..self.o, s_n, &act, &mut y);
+        }
         if let (Some(used_par), Some(t0)) = (probing, t0) {
             shape_dispatch_post(
                 self.fmt,
@@ -669,10 +1137,246 @@ impl QtWeight {
     /// cost on the order of a million allocations per decoded token, all of them
     /// re-deriving the same immutable weight.
     ///
-    /// `out` must hold at least `self.i` floats; a shorter buffer is left
-    /// untouched (the caller sized it wrong).
+    /// Direct f32 dot product `row(o) · x` without writing a dequantized row
+    /// buffer to memory. Exact same arithmetic and order as `dequant_row_into`
+    /// followed by left-to-right `dot`, used by MLA absorb decode.
+    pub(crate) fn dot_row_f32(&self, o: usize, x: &[f32]) -> f32 {
+        if o >= self.o || x.len() < self.i {
+            return 0.0;
+        }
+        let i_n = self.i;
+        let x = &x[..i_n];
+        let mut acc = 0.0f32;
+        match self.fmt {
+            QuantFmt::Int8 => {
+                let s = self.scale[o];
+                let q = &self.as_i8()[o * i_n..o * i_n + i_n];
+                for (&qi, &xi) in q.iter().zip(x) {
+                    acc += (qi as f32 * s) * xi;
+                }
+            }
+            QuantFmt::Int4 => {
+                let s = self.scale[o];
+                let rb = i_n.div_ceil(2);
+                let q = &self.q[o * rb..o * rb + rb];
+                let pairs = i_n / 2;
+                for p in 0..pairs {
+                    let byte = q[p];
+                    let lo = ((byte & 0x0F) as i32 - 8) as f32 * s;
+                    let hi = ((byte >> 4) as i32 - 8) as f32 * s;
+                    acc += lo * x[2 * p];
+                    acc += hi * x[2 * p + 1];
+                }
+                if i_n & 1 == 1 {
+                    let lo = ((q[pairs] & 0x0F) as i32 - 8) as f32 * s;
+                    acc += lo * x[i_n - 1];
+                }
+            }
+            QuantFmt::Int4Grouped => {
+                if self.gs == 0 {
+                    return 0.0;
+                }
+                let rb = i_n.div_ceil(2);
+                let ng = i_n.div_ceil(self.gs);
+                let q = &self.q[o * rb..o * rb + rb];
+                let sc = &self.scale[o * ng..o * ng + ng];
+                let mut start = 0usize;
+                for g in 0..ng {
+                    let end = (start + self.gs).min(i_n);
+                    let s = sc[g];
+                    let mut i = start;
+                    if i & 1 == 1 && i < end {
+                        let byte = q[i >> 1];
+                        let hi = ((byte >> 4) as i32 - 8) as f32 * s;
+                        acc += hi * x[i];
+                        i += 1;
+                    }
+                    while i + 1 < end {
+                        let byte = q[i >> 1];
+                        let lo = ((byte & 0x0F) as i32 - 8) as f32 * s;
+                        let hi = ((byte >> 4) as i32 - 8) as f32 * s;
+                        acc += lo * x[i];
+                        acc += hi * x[i + 1];
+                        i += 2;
+                    }
+                    if i < end {
+                        let lo = ((q[i >> 1] & 0x0F) as i32 - 8) as f32 * s;
+                        acc += lo * x[i];
+                    }
+                    start = end;
+                }
+            }
+            QuantFmt::Int2 => {
+                let s = self.scale[o];
+                let rb = i_n.div_ceil(4);
+                let q = &self.q[o * rb..o * rb + rb];
+                for (i, &xi) in x.iter().enumerate() {
+                    let field = ((q[i >> 2] >> (2 * (i & 3))) & 0x03) as i32;
+                    acc += ((field - 2) as f32 * s) * xi;
+                }
+            }
+            QuantFmt::Int3G64 => {
+                use peregrine_core::pack::{i3_value, I3_GROUP, I3_GROUP_BYTES, I3_LOW_BYTES};
+                let ng = i_n.div_ceil(I3_GROUP);
+                let rb = ng * I3_GROUP_BYTES;
+                for g in 0..ng {
+                    let s = self.scale[o * ng + g];
+                    let gb = o * rb + g * I3_GROUP_BYTES;
+                    let base = g * I3_GROUP;
+                    let len = I3_GROUP.min(i_n - base);
+                    for k in 0..len {
+                        let v = i3_value(
+                            self.q[gb + (k >> 2)],
+                            self.q[gb + I3_LOW_BYTES + (k >> 3)],
+                            k,
+                        );
+                        acc += (v as f32 * s) * x[base + k];
+                    }
+                }
+            }
+            QuantFmt::Int2G64 => {
+                use peregrine_core::pack::{
+                    i2g_field, I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP,
+                };
+                let ng = i_n.div_ceil(I2G_GROUP);
+                let rb = ng * I2G_GROUP_BYTES;
+                for g in 0..ng {
+                    let si = (o * ng + g) * I2G_SCALES_PER_GROUP;
+                    let (s, z) = (self.scale[si], self.scale[si + 1]);
+                    let gb = o * rb + g * I2G_GROUP_BYTES;
+                    let base = g * I2G_GROUP;
+                    let len = I2G_GROUP.min(i_n - base);
+                    for k in 0..len {
+                        let wv = i2g_field(self.q[gb + (k >> 2)], k) as f32 * s + z;
+                        acc += wv * x[base + k];
+                    }
+                }
+            }
+        }
+        acc
+    }
+
+    /// Direct f32 axpy `acc[i] += a * row(o)[i]` without writing a dequantized
+    /// row buffer to memory. Exact same arithmetic and order as `dequant_row_into`
+    /// followed by `acc[i] += a * kvb_row[i]`.
+    pub(crate) fn axpy_row_f32(&self, o: usize, a: f32, acc: &mut [f32]) {
+        if o >= self.o || acc.len() < self.i {
+            return;
+        }
+        let i_n = self.i;
+        let acc = &mut acc[..i_n];
+        match self.fmt {
+            QuantFmt::Int8 => {
+                let s = self.scale[o];
+                let q = &self.as_i8()[o * i_n..o * i_n + i_n];
+                for (dst, &qi) in acc.iter_mut().zip(q) {
+                    *dst += a * (qi as f32 * s);
+                }
+            }
+            QuantFmt::Int4 => {
+                let s = self.scale[o];
+                let rb = i_n.div_ceil(2);
+                let q = &self.q[o * rb..o * rb + rb];
+                let pairs = i_n / 2;
+                for p in 0..pairs {
+                    let byte = q[p];
+                    let lo = ((byte & 0x0F) as i32 - 8) as f32 * s;
+                    let hi = ((byte >> 4) as i32 - 8) as f32 * s;
+                    acc[2 * p] += a * lo;
+                    acc[2 * p + 1] += a * hi;
+                }
+                if i_n & 1 == 1 {
+                    let lo = ((q[pairs] & 0x0F) as i32 - 8) as f32 * s;
+                    acc[i_n - 1] += a * lo;
+                }
+            }
+            QuantFmt::Int4Grouped => {
+                if self.gs == 0 {
+                    return;
+                }
+                let rb = i_n.div_ceil(2);
+                let ng = i_n.div_ceil(self.gs);
+                let q = &self.q[o * rb..o * rb + rb];
+                let sc = &self.scale[o * ng..o * ng + ng];
+                let mut start = 0usize;
+                for g in 0..ng {
+                    let end = (start + self.gs).min(i_n);
+                    let s = sc[g];
+                    let mut i = start;
+                    if i & 1 == 1 && i < end {
+                        let byte = q[i >> 1];
+                        let hi = ((byte >> 4) as i32 - 8) as f32 * s;
+                        acc[i] += a * hi;
+                        i += 1;
+                    }
+                    while i + 1 < end {
+                        let byte = q[i >> 1];
+                        let lo = ((byte & 0x0F) as i32 - 8) as f32 * s;
+                        let hi = ((byte >> 4) as i32 - 8) as f32 * s;
+                        acc[i] += a * lo;
+                        acc[i + 1] += a * hi;
+                        i += 2;
+                    }
+                    if i < end {
+                        let lo = ((q[i >> 1] & 0x0F) as i32 - 8) as f32 * s;
+                        acc[i] += a * lo;
+                    }
+                    start = end;
+                }
+            }
+            QuantFmt::Int2 => {
+                let s = self.scale[o];
+                let rb = i_n.div_ceil(4);
+                let q = &self.q[o * rb..o * rb + rb];
+                for (i, dst) in acc.iter_mut().enumerate() {
+                    let field = ((q[i >> 2] >> (2 * (i & 3))) & 0x03) as i32;
+                    *dst += a * ((field - 2) as f32 * s);
+                }
+            }
+            QuantFmt::Int3G64 => {
+                use peregrine_core::pack::{i3_value, I3_GROUP, I3_GROUP_BYTES, I3_LOW_BYTES};
+                let ng = i_n.div_ceil(I3_GROUP);
+                let rb = ng * I3_GROUP_BYTES;
+                for g in 0..ng {
+                    let s = self.scale[o * ng + g];
+                    let gb = o * rb + g * I3_GROUP_BYTES;
+                    let base = g * I3_GROUP;
+                    let len = I3_GROUP.min(i_n - base);
+                    for k in 0..len {
+                        let v = i3_value(
+                            self.q[gb + (k >> 2)],
+                            self.q[gb + I3_LOW_BYTES + (k >> 3)],
+                            k,
+                        );
+                        acc[base + k] += a * (v as f32 * s);
+                    }
+                }
+            }
+            QuantFmt::Int2G64 => {
+                use peregrine_core::pack::{
+                    i2g_field, I2G_GROUP, I2G_GROUP_BYTES, I2G_SCALES_PER_GROUP,
+                };
+                let ng = i_n.div_ceil(I2G_GROUP);
+                let rb = ng * I2G_GROUP_BYTES;
+                for g in 0..ng {
+                    let si = (o * ng + g) * I2G_SCALES_PER_GROUP;
+                    let (s, z) = (self.scale[si], self.scale[si + 1]);
+                    let gb = o * rb + g * I2G_GROUP_BYTES;
+                    let base = g * I2G_GROUP;
+                    let len = I2G_GROUP.min(i_n - base);
+                    for k in 0..len {
+                        let wv = i2g_field(self.q[gb + (k >> 2)], k) as f32 * s + z;
+                        acc[base + k] += a * wv;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `out` must hold at least `self.i` floats and `o < self.o`; otherwise
+    /// `out` is left untouched (no out-of-bounds panic).
     pub fn dequant_row_into(&self, o: usize, out: &mut [f32]) {
-        if out.len() < self.i {
+        if o >= self.o || out.len() < self.i {
             return;
         }
         let out = &mut out[..self.i];
@@ -698,6 +1402,9 @@ impl QtWeight {
                 }
             }
             QuantFmt::Int4Grouped => {
+                if self.gs == 0 {
+                    return;
+                }
                 let rb = self.i.div_ceil(2);
                 let ng = self.i.div_ceil(self.gs);
                 for (i, dst) in out.iter_mut().enumerate() {
@@ -1471,6 +2178,159 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn int2_int3g64_int2g64_parallel_decode_matches_serial() {
+        use peregrine_core::pack::{quant_i2, quant_i2_g64, quant_i3_g64};
+        let (o, i) = (1024usize, 1024usize);
+        let mut rng = Lcg(0x2364_D3C0);
+        let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
+        let xf: Vec<f32> = (0..i).map(|_| rng.f()).collect();
+        let (q2, s2) = quant_i2(&wf, o, i);
+        let (q3g, s3g) = quant_i3_g64(&wf, o, i);
+        let (q2g, s2g) = quant_i2_g64(&wf, o, i);
+        for w in [
+            QtWeight::new(super::QuantFmt::Int2, o, i, q2, s2),
+            QtWeight::new(super::QuantFmt::Int3G64, o, i, q3g, s3g),
+            QtWeight::new(super::QuantFmt::Int2G64, o, i, q2g, s2g),
+        ] {
+            assert!(w.row_pitch().is_some(), "{:?} must expose row_pitch", w.fmt);
+            let par = w.apply_vec(&xf, 1);
+            let mut xq = vec![0i8; i];
+            let mut sx = vec![0f32; 1];
+            let mut ser = vec![0f32; o];
+            w.apply(&xf, 1, &mut xq, &mut sx, &mut ser);
+            assert!(
+                par.iter().zip(&ser).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "parallel decode mismatch for {:?}",
+                w.fmt
+            );
+        }
+    }
+
+    #[test]
+    fn prefill_gemm_matches_decode_matvec_bit_exact() {
+        let (o, i) = (1031usize, 1024usize); // odd `o` exercises tail past align16
+        let mut rng = Lcg(0x6E11_D3C0);
+        let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
+        let weights = [
+            quant_i8(&wf, o, i),
+            quant_i4(&wf, o, i),
+            quant_i4_grouped(&wf, o, i, 64),
+        ];
+        for s_n in [4usize, 5, 16, 17] {
+            let xf: Vec<f32> = (0..s_n * i).map(|_| rng.f()).collect();
+            for w in &weights {
+                let gemm = w.apply_vec(&xf, s_n);
+                for s in 0..s_n {
+                    let mv = w.apply_vec(&xf[s * i..(s + 1) * i], 1);
+                    assert!(
+                        gemm[s * o..(s + 1) * o]
+                            .iter()
+                            .zip(&mv)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{:?} s_n={s_n} row={s}: prefill GEMM != decode matvec",
+                        w.fmt
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dequant_row_into_guards_oob_and_zero_gs_and_row_dots_match() {
+        use peregrine_core::pack::{quant_i2, quant_i2_g64, quant_i3_g64};
+        let (o, i) = (5usize, 73usize); // non-multiple of 2, 4, 64
+        let mut rng = Lcg(0xD075);
+        let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
+        let xf: Vec<f32> = (0..i).map(|_| rng.f()).collect();
+        let (q2, s2) = quant_i2(&wf, o, i);
+        let (q3g, s3g) = quant_i3_g64(&wf, o, i);
+        let (q2g, s2g) = quant_i2_g64(&wf, o, i);
+        let bad_gs = QtWeight {
+            fmt: super::QuantFmt::Int4Grouped,
+            o,
+            i,
+            q: peregrine_io::Bytes::Vec(vec![0u8; o * i.div_ceil(2)]),
+            scale: vec![1.0f32; o],
+            gs: 0,
+            dev: None,
+        };
+        assert!(bad_gs.row_pitch().is_none());
+        let mut sentinel = vec![42.0f32; i];
+        bad_gs.dequant_row_into(0, &mut sentinel);
+        assert!(sentinel.iter().all(|&v| v == 42.0));
+
+        for w in [
+            quant_i8(&wf, o, i),
+            quant_i4(&wf, o, i),
+            quant_i4_grouped(&wf, o, i, 16),
+            QtWeight::new(super::QuantFmt::Int2, o, i, q2, s2),
+            QtWeight::new(super::QuantFmt::Int3G64, o, i, q3g, s3g),
+            QtWeight::new(super::QuantFmt::Int2G64, o, i, q2g, s2g),
+        ] {
+            let mut out = vec![99.0f32; i];
+            w.dequant_row_into(o, &mut out);
+            assert!(out.iter().all(|&v| v == 99.0), "{:?} o==self.o must guard", w.fmt);
+
+            let mut row = vec![0.0f32; i];
+            let mut acc_fast = vec![0.25f32; i];
+            let mut acc_ref = vec![0.25f32; i];
+            w.dequant_row_into(2, &mut row);
+            let want_dot: f32 = row.iter().zip(&xf).map(|(a, b)| a * b).sum();
+            let got_dot = w.dot_row_f32(2, &xf);
+            assert_eq!(got_dot.to_bits(), want_dot.to_bits(), "{:?} dot_row_f32", w.fmt);
+            w.axpy_row_f32(2, 0.75, &mut acc_fast);
+            for (dst, &rv) in acc_ref.iter_mut().zip(&row) {
+                *dst += 0.75 * rv;
+            }
+            assert!(
+                acc_fast
+                    .iter()
+                    .zip(&acc_ref)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{:?} axpy_row_f32",
+                w.fmt
+            );
+        }
+    }
+
+    #[test]
+    fn i4g_with_sx_zero_alloc_prefill_matches_scalar_and_reuses_tls() {
+        // Exercises both stack (s_n*ng <= 256) and TLS (s_n*ng > 256) scratch
+        // paths plus parallel multi-tile prefill with odd `o_n` and `gs`.
+        let (o, i, gs) = (1033usize, 1024usize, 64usize); // ng = 16
+        let mut rng = Lcg(0x46_58_A110);
+        let wf: Vec<f32> = (0..o * i).map(|_| rng.f()).collect();
+        let w = quant_i4_grouped(&wf, o, i, gs);
+
+        for s_n in [5usize, 20usize] {
+            // s_n=5 -> 5*16=80 (stack); s_n=20 -> 20*16=320 (TLS)
+            let xf: Vec<f32> = (0..s_n * i).map(|_| rng.f()).collect();
+            let got = w.apply_vec(&xf, s_n);
+            let mut xq = vec![0i8; s_n * i];
+            let mut sx = vec![0f32; s_n];
+            let mut ref_y = vec![0f32; s_n * o];
+            w.apply(&xf, s_n, &mut xq, &mut sx, &mut ref_y);
+            assert!(
+                got.iter()
+                    .zip(&ref_y)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "s_n={s_n}: i4g_with_sx prefill != apply"
+            );
+            // Calling a second time reuses TLS buffers (no ptr churn).
+            if s_n == 20 {
+                let gsx_ptr_a = super::I4G_GSX_SCRATCH.with(|c| c.borrow().as_ptr());
+                let tile_ptr_a = super::PREFILL_TILE_SCRATCH.with(|c| c.borrow().as_ptr());
+                let got2 = w.apply_vec(&xf, s_n);
+                let gsx_ptr_b = super::I4G_GSX_SCRATCH.with(|c| c.borrow().as_ptr());
+                let tile_ptr_b = super::PREFILL_TILE_SCRATCH.with(|c| c.borrow().as_ptr());
+                assert_eq!(gsx_ptr_a, gsx_ptr_b, "gsx scratch must be reused");
+                assert_eq!(tile_ptr_a, tile_ptr_b, "prefill tile scratch must be reused");
+                assert!(got.iter().zip(&got2).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
 }
 
 /// Per-shape dispatch specialization (`COLI_SHAPE_SPECIALIZE=1`): the runtime
@@ -1480,10 +2340,12 @@ mod tests {
 /// unconditionally. Dispatch-level "runtime specialization of hot paths" — no
 /// codegen, and bit-identical (both dispatch modes already are).
 mod shape_dispatch {
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
     const PROBES: u32 = 4;
+    const LOCAL_CACHE_CAP: usize = 256;
 
     #[derive(Default, Clone, Copy)]
     struct Stat {
@@ -1511,11 +2373,23 @@ mod shape_dispatch {
         T.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    // Lock-free per-thread cache of settled decisions so steady-state matmuls
+    // never contend on the global `Mutex` once probing completes.
+    thread_local! {
+        static LOCAL_SETTLED: RefCell<HashMap<(u8, usize, usize), bool>> =
+            RefCell::new(HashMap::new());
+    }
+
     /// Pre-dispatch: overrides `gate` per the memoized (or probing) decision.
     /// Returns `Some(used_par)` while probing (the caller then reports timing
     /// via [`post`]), `None` when disabled or already locked in.
     pub fn pre(fmt: u8, o: usize, i: usize, s_n: usize, gate: &mut usize) -> Option<bool> {
         if !enabled() || s_n == 0 {
+            return None;
+        }
+        let key = (fmt, o, i);
+        if let Some(use_par) = LOCAL_SETTLED.with(|c| c.borrow().get(&key).copied()) {
+            *gate = if use_par { 1 } else { usize::MAX };
             return None;
         }
         // Poisoned-lock recovery, not a swallowed error: poisoning requires a
@@ -1527,12 +2401,19 @@ mod shape_dispatch {
         // silently disabling the whole specialization on one transient panic
         // elsewhere in the process.
         let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
-        let stat = t.entry((fmt, o, i)).or_default();
+        let stat = t.entry(key).or_default();
         if stat.serial_n >= PROBES && stat.par_n >= PROBES {
-            // locked in: pick the faster measured mean (per call)
+            // locked in: pick the faster measured mean (per call) and cache lock-free
             let s_mean = stat.serial_ns / stat.serial_n.max(1) as u64;
             let p_mean = stat.par_ns / stat.par_n.max(1) as u64;
-            *gate = if p_mean < s_mean { 1 } else { usize::MAX };
+            let use_par = p_mean < s_mean;
+            *gate = if use_par { 1 } else { usize::MAX };
+            LOCAL_SETTLED.with(|c| {
+                let mut m = c.borrow_mut();
+                if m.len() < LOCAL_CACHE_CAP || m.contains_key(&key) {
+                    m.insert(key, use_par);
+                }
+            });
             return None;
         }
         // probing: alternate, filling whichever side has fewer samples

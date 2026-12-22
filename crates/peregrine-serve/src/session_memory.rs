@@ -7,13 +7,11 @@
 //! a model one: the decoder is stateless, so the memory has to live somewhere.
 //!
 //! This module is that somewhere. A session is a file of turns in a directory
-//! an operator names, written atomically so a crash mid-turn never leaves a
-//! half-line behind, and read back as a **bounded active context**: the
-//! newest turns first, whole turns only, dropping the oldest until the
-//! assembled prompt fits the byte budget. The store is unlimited — an old
-//! conversation is still on disk after any number of requests — and only the
-//! *injected* window is bounded, which is exactly the split the decoder
-//! already makes for retrieved context.
+//! an operator names, serialized per session with an atomic unique temp-sibling
+//! + rename so concurrent writers never lose turns or leave a half-line behind,
+//! trimmed to a bounded retention budget on disk, and read back as a **bounded
+//! active context**: the newest turns first, whole turns only, dropping the
+//! oldest until the assembled prompt fits the injection byte budget.
 //!
 //! # What is injected, and why it is honest
 //!
@@ -34,10 +32,42 @@
 //! temp-sibling + rename, ids restricted to a file-name-safe alphabet) so the
 //! same files a Subnext responder would read are the files written here.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+
+const MIN_RETENTION_BYTES: usize = 1024 * 1024;
+const RETENTION_MULTIPLE: usize = 16;
+const LOCK_PRUNE_THRESHOLD: usize = 1024;
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide map of weak per-session locks keyed by canonical session path,
+/// so even distinct `SessionMemory` handles over the same directory serialize
+/// read-modify-write updates without leaking memory for old sessions.
+fn session_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let key = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(dir, name)| dir.join(name))
+        .unwrap_or_else(|| path.to_path_buf());
+    let mut map = LOCKS.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if map.len() > LOCK_PRUNE_THRESHOLD {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
+}
 
 /// Modes this dialogue supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,24 +125,37 @@ impl History {
     }
 }
 
-/// Where a session's turns live, and how many bytes of it one prompt may
-/// carry.
+/// Where a session's turns live, how many bytes one prompt may carry, and how
+/// many bytes of history the on-disk file retains.
 #[derive(Debug, Clone)]
 pub struct SessionMemory {
     dir: PathBuf,
-    /// Bytes of rendered history one prompt may carry; the store itself is
-    /// unbounded.
+    /// Bytes of rendered history one prompt may carry.
     inject_budget: usize,
+    /// Maximum bytes retained on disk per session file (always keeping the newest turn).
+    retention_bytes: usize,
 }
 
 impl SessionMemory {
     /// A store rooted at `dir` (created on demand), injecting at most
-    /// `inject_budget` bytes of history per prompt.
+    /// `inject_budget` bytes of history per prompt and retaining at least
+    /// `max(16 * inject_budget, 1 MiB)` bytes per session file.
     pub fn new(dir: impl Into<PathBuf>, inject_budget: usize) -> Self {
+        let inject_budget = inject_budget.max(1);
+        let retention_bytes = inject_budget
+            .saturating_mul(RETENTION_MULTIPLE)
+            .max(MIN_RETENTION_BYTES);
         Self {
             dir: dir.into(),
-            inject_budget: inject_budget.max(1),
+            inject_budget,
+            retention_bytes,
         }
+    }
+
+    /// Override the per-session on-disk retention budget in bytes.
+    pub fn with_retention_bytes(mut self, retention_bytes: usize) -> Self {
+        self.retention_bytes = retention_bytes.max(1);
+        self
     }
 
     /// The root directory holding one file per session.
@@ -138,29 +181,19 @@ impl SessionMemory {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     }
 
-    /// Every recorded turn of `session`, oldest first. An unknown or
-    /// unreadable session has no turns — a first request is not an error —
-    /// but a *present* file that does not parse is an error, because silently
-    /// dropping the front of a conversation is how a memory forgets.
+    /// Every recorded turn of `session`, oldest first. An unknown session has
+    /// no turns — a first request is not an error — but a *present* file that
+    /// does not parse is an error, because silently dropping the front of a
+    /// conversation is how a memory forgets.
     pub fn turns(&self, session: &str) -> Result<Vec<Turn>, String> {
         if !Self::valid_session(session) {
             return Err(format!("'{session}' is not a usable session id"));
         }
         let path = self.path(session);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(format!("reading '{}': {e}", path.display())),
-        };
-        let mut turns = Vec::new();
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let turn: Turn = serde_json::from_str(line)
-                .map_err(|e| format!("'{}' has a turn that does not parse: {e}", path.display()))?;
-            turns.push(turn);
-        }
+        let lock = session_lock(&path);
+        let guard = lock.lock();
+        let turns = read_turns_unlocked(&path)?;
+        drop(guard);
         Ok(turns)
     }
 
@@ -189,42 +222,181 @@ impl SessionMemory {
         })
     }
 
-    /// Append one turn, atomically, then trim the file to the retention
-    /// budget (the store's own bound, distinct from the per-prompt injection
-    /// budget: a session keeps more history than any one prompt carries).
-    ///
-    /// The write is a temp sibling plus rename, so a reader polling mid-write
-    /// sees the old file or the new one, never a partial line.
+    /// Append one turn atomically, trimming the oldest lines to keep the file
+    /// within the retention budget (always preserving the newest turn).
+    /// Test helper: production calls [`Self::record_with_client_history`] to
+    /// deduplicate repeated client transcripts.
+    #[cfg(test)]
     pub fn record(&self, session: &str, turn: Turn) -> Result<(), String> {
+        self.record_batch(session, &[turn])
+    }
+
+    /// Append a batch of turns in a single locked atomic write + retention trim.
+    /// Test helper: production calls [`Self::record_with_client_history`].
+    #[cfg(test)]
+    pub fn record_batch(&self, session: &str, new_turns: &[Turn]) -> Result<(), String> {
+        if new_turns.is_empty() {
+            return Ok(());
+        }
+        self.record_with_client_history(session, &[], new_turns)
+    }
+
+    /// Atomically record any non-overlapping suffix of `client_history` (to avoid
+    /// quadratically re-appending turns already stored in the session) followed
+    /// by `current_turns`, trimming oldest lines to `retention_bytes`.
+    pub fn record_with_client_history(
+        &self,
+        session: &str,
+        client_history: &[(Role, String)],
+        current_turns: &[Turn],
+    ) -> Result<(), String> {
         if !Self::valid_session(session) {
             return Err(format!("'{session}' is not a usable session id"));
+        }
+        if client_history.is_empty() && current_turns.is_empty() {
+            return Ok(());
         }
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("creating '{}': {e}", self.dir.display()))?;
         let path = self.path(session);
-        let line = serde_json::to_string(&turn).map_err(|e| format!("serializing a turn: {e}"))?;
+        let lock = session_lock(&path);
+        let guard = lock.lock();
         let mut body = match std::fs::read_to_string(&path) {
             Ok(body) => body,
-            // No file yet is an empty history, not an error: the first turn
-            // of a session starts one. Any other read error surfaces.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(format!("reading '{}': {e}", path.display())),
         };
-        if !body.is_empty() && !body.ends_with('\n') {
+        if !client_history.is_empty() {
+            let existing = parse_turns(&path, &body)?;
+            let missing = missing_history_suffix(&existing, client_history);
+            let ts = current_turns.first().map(|t| t.ts).unwrap_or(0);
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            for (role, text) in missing {
+                let turn = Turn {
+                    role: *role,
+                    text: text.clone(),
+                    ts,
+                };
+                let line =
+                    serde_json::to_string(&turn).map_err(|e| format!("serializing a turn: {e}"))?;
+                body.push_str(&line);
+                body.push('\n');
+            }
+        } else if !body.is_empty() && !body.ends_with('\n') {
             body.push('\n');
         }
-        body.push_str(&line);
-        body.push('\n');
+        for turn in current_turns {
+            let line =
+                serde_json::to_string(turn).map_err(|e| format!("serializing a turn: {e}"))?;
+            body.push_str(&line);
+            body.push('\n');
+        }
+        let trimmed = trim_jsonl_to_budget(&body, self.retention_bytes);
+        let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
         let temp = path.with_file_name(format!(
-            "{}.tmp{}",
+            "{}.tmp.{}.{}",
             path.file_name().and_then(|n| n.to_str()).unwrap_or("turns"),
-            std::process::id()
+            std::process::id(),
+            nonce
         ));
-        std::fs::write(&temp, body.as_bytes())
-            .map_err(|e| format!("writing '{}': {e}", temp.display()))?;
-        std::fs::rename(&temp, &path).map_err(|e| format!("renaming '{}': {e}", temp.display()))?;
+        if let Err(e) = std::fs::write(&temp, trimmed.as_bytes()) {
+            if let Err(rm_err) = std::fs::remove_file(&temp) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    peregrine_io::note_advisory_err("clean session temp file", &rm_err);
+                }
+            }
+            return Err(format!("writing '{}': {e}", temp.display()));
+        }
+        if let Err(e) = std::fs::rename(&temp, &path) {
+            if let Err(rm_err) = std::fs::remove_file(&temp) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    peregrine_io::note_advisory_err("clean session temp file", &rm_err);
+                }
+            }
+            return Err(format!("renaming '{}': {e}", temp.display()));
+        }
+        drop(guard);
         Ok(())
     }
+}
+
+/// Return the slice of `client_history` that is not already present in
+/// `existing`, preventing quadratic re-appending when clients send full
+/// conversation transcripts on every turn (including after retention trimming).
+pub(crate) fn missing_history_suffix<'a>(
+    existing: &[Turn],
+    client_history: &'a [(Role, String)],
+) -> &'a [(Role, String)] {
+    if client_history.is_empty() || existing.is_empty() {
+        return client_history;
+    }
+    let eq_turn = |t: &Turn, c: &(Role, String)| t.role == c.0 && t.text == c.1;
+    // Case 1: retention trimmed older entries so `existing` matches a suffix of `client_history`.
+    if existing.len() <= client_history.len()
+        && client_history[client_history.len() - existing.len()..]
+            .iter()
+            .zip(existing.iter())
+            .all(|(c, t)| eq_turn(t, c))
+    {
+        return &[];
+    }
+    // Case 2: normal multi-turn overlap where `existing` ends with `client_history[..k]`.
+    let max_k = existing.len().min(client_history.len());
+    for k in (1..=max_k).rev() {
+        if existing[existing.len() - k..]
+            .iter()
+            .zip(client_history[..k].iter())
+            .all(|(t, c)| eq_turn(t, c))
+        {
+            return &client_history[k..];
+        }
+    }
+    client_history
+}
+
+fn read_turns_unlocked(path: &Path) -> Result<Vec<Turn>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("reading '{}': {e}", path.display())),
+    };
+    parse_turns(path, &text)
+}
+
+fn parse_turns(path: &Path, text: &str) -> Result<Vec<Turn>, String> {
+    let mut turns = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let turn: Turn = serde_json::from_str(line)
+            .map_err(|e| format!("'{}' has a turn that does not parse: {e}", path.display()))?;
+        turns.push(turn);
+    }
+    Ok(turns)
+}
+
+/// Drop oldest complete lines from the front until `len <= budget`, always
+/// retaining the final non-empty line so the newest turn is never lost.
+fn trim_jsonl_to_budget(body: &str, budget: usize) -> &str {
+    if body.len() <= budget {
+        return body;
+    }
+    let mut start = 0usize;
+    let total = body.len();
+    while total - start > budget {
+        let Some(rel_nl) = body[start..].find('\n') else {
+            break;
+        };
+        let next = start + rel_nl + 1;
+        if next >= total || body[next..].trim().is_empty() {
+            break;
+        }
+        start = next;
+    }
+    &body[start..]
 }
 
 #[cfg(test)]
@@ -360,6 +532,101 @@ mod tests {
             .err()
             .ok_or_else(|| "a corrupt file read as empty history".to_string())?;
         assert!(error.contains("does not parse"), "{error}");
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_record_and_history_never_lose_turns_or_corrupt() -> Result<(), String> {
+        let dir = scratch("concurrent");
+        let memory = SessionMemory::new(&dir, 64 * 1024);
+        let threads = 8usize;
+        let per_thread = 16usize;
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let mem = memory.clone();
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                for i in 0..per_thread {
+                    mem.record("shared", turn(Role::User, &format!("t{tid}-m{i}")))?;
+                    let hist = mem.history("shared")?;
+                    assert!(!hist.turns.is_empty());
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|err| format!("concurrent session worker panicked: {err:?}"))??;
+        }
+        let all = memory.turns("shared")?;
+        assert_eq!(all.len(), threads * per_thread);
+        for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+            let name = entry
+                .map_err(|e| e.to_string())?
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(!name.contains(".tmp."), "leftover temp file {name}");
+        }
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn record_trims_file_to_retention_budget() -> Result<(), String> {
+        let dir = scratch("retention");
+        let memory = SessionMemory::new(&dir, 64).with_retention_bytes(256);
+        for i in 0..20 {
+            memory.record(
+                "chat",
+                turn(Role::User, &format!("retention payload number {i:02}")),
+            )?;
+        }
+        let size = std::fs::metadata(memory.path("chat"))
+            .map_err(|e| e.to_string())?
+            .len();
+        assert!(size <= 256, "expected trimmed file <= 256 bytes, got {size}");
+        let turns = memory.turns("chat")?;
+        assert!(!turns.is_empty());
+        assert_eq!(
+            turns.last().map(|t| t.text.as_str()),
+            Some("retention payload number 19")
+        );
+        drop(std::fs::remove_dir_all(&dir));
+        Ok(())
+    }
+
+    #[test]
+    fn client_history_deduplication_prevents_quadratic_reappend() -> Result<(), String> {
+        let dir = scratch("dedup");
+        let memory = SessionMemory::new(&dir, 4096);
+        memory.record_with_client_history(
+            "chat",
+            &[],
+            &[turn(Role::User, "u1"), turn(Role::Assistant, "a1")],
+        )?;
+        memory.record_with_client_history(
+            "chat",
+            &[
+                (Role::User, "u1".into()),
+                (Role::Assistant, "a1".into()),
+            ],
+            &[turn(Role::User, "u2"), turn(Role::Assistant, "a2")],
+        )?;
+        memory.record_with_client_history(
+            "chat",
+            &[
+                (Role::User, "u1".into()),
+                (Role::Assistant, "a1".into()),
+                (Role::User, "u2".into()),
+                (Role::Assistant, "a2".into()),
+            ],
+            &[turn(Role::User, "u3"), turn(Role::Assistant, "a3")],
+        )?;
+        let turns = memory.turns("chat")?;
+        assert_eq!(turns.len(), 6, "prior turns must not be re-appended");
+        let texts: Vec<&str> = turns.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(texts, ["u1", "a1", "u2", "a2", "u3", "a3"]);
         drop(std::fs::remove_dir_all(&dir));
         Ok(())
     }

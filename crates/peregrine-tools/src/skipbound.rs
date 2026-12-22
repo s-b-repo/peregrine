@@ -178,9 +178,7 @@ pub fn compute_bounds(indir: &std::path::Path) -> Result<Bounds, Error> {
                 p("up_proj.weight"),
                 p("down_proj.weight"),
             );
-            let have = [&g, &u, &d]
-                .iter()
-                .all(|n| st.tensors().iter().any(|t| &&t.name == n));
+            let have = [&g, &u, &d].iter().all(|n| st.has(n));
             if !have {
                 continue;
             }

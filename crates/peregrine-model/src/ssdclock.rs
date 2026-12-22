@@ -88,7 +88,7 @@ pub fn enabled() -> bool {
 /// table (the `u8::MAX` quarantine) are dropped rather than folded into a real
 /// device's history.
 pub fn observe(dev: u8, bytes: u64, elapsed: std::time::Duration) {
-    if bytes == 0 {
+    if bytes == 0 || dev == u8::MAX {
         return;
     }
     let us = elapsed.as_micros().max(1) as u64;
@@ -254,6 +254,15 @@ mod tests {
             assert!(r.contains("windows"), "{r}");
             assert!(r.contains("slowest first"), "{r}");
         }
+    }
+
+    #[test]
+    fn quarantine_ordinal_is_dropped() {
+        let before_bw = bw(u8::MAX);
+        let before_n = SAMPLES[u8::MAX as usize].load(Relaxed);
+        observe(u8::MAX, 10_000_000, std::time::Duration::from_millis(10));
+        assert_eq!(bw(u8::MAX), before_bw);
+        assert_eq!(SAMPLES[u8::MAX as usize].load(Relaxed), before_n);
     }
 
     #[test]

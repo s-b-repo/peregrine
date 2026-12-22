@@ -5,6 +5,16 @@
 //! addition is associative, so any lane grouping gives the same sum — there is
 //! no rounding until the final f32 scale multiply in [`crate::matmul`]).
 //!
+//! On x86_64, runtime feature dispatch resolves **once** at startup into a
+//! `OnceLock<Dispatch>` function-pointer table pointing at `#[inline(never)]`
+//! wrappers (per `rust-lang/rust#116573` target-feature safety guidance), so
+//! hot loops and grouped dot products never call `is_x86_feature_detected!`.
+//!
+//! On Alder Lake / Intel CPUs with AVX-VNNI (`avx2,avxvnni`, `vpdpbusd` ONLY —
+//! no `vpdpbssd` / no AVX-512), all kernels use the bias-out trick:
+//! `(q - bias) · x = q · x - bias · Σ x` with zero `sign_epi8` and exact
+//! 32-bit wraparound arithmetic (`vpdpbusd`, NOT saturating `vpdpbusds`).
+//!
 //! Weights: int8 `w[0..I]`, or packed int4 `w4[0..(I+1)/2]` where element `i`
 //! is the low nibble of byte `i/2` (even `i`) or the high nibble (odd `i`),
 //! biased by −8 into `[-8, 7]`. Activations: int8 `x[0..I]` (from `qrow_i8`).
@@ -14,7 +24,7 @@
 pub fn dot_i8i8_scalar(w: &[i8], x: &[i8], n: usize) -> i32 {
     let mut sum = 0i32;
     for i in 0..n {
-        sum += w[i] as i32 * x[i] as i32;
+        sum = sum.wrapping_add(w[i] as i32 * x[i] as i32);
     }
     sum
 }
@@ -25,30 +35,169 @@ pub fn dot_i4i8_scalar(w4: &[u8], x: &[i8], n: usize) -> i32 {
     let mut sum = 0i32;
     for i in 0..n {
         let byte = w4[i >> 1];
-        let nib = if i & 1 == 0 { (byte & 0x0F) as i32 } else { (byte >> 4) as i32 };
-        sum += (nib - 8) * x[i] as i32;
+        let nib = if i & 1 == 0 {
+            (byte & 0x0F) as i32
+        } else {
+            (byte >> 4) as i32
+        };
+        sum = sum.wrapping_add((nib - 8) * x[i] as i32);
     }
     sum
 }
 
-/// Best available int8·int8 dot for this CPU (runtime feature dispatch).
+/// packed-int2·int8 dot → i32. Reference implementation. Element `i` is the
+/// `2·(i&3)`-shifted 2-bit field of byte `i>>2`, biased by −2 into `[-2, 1]`.
+#[inline]
+pub fn dot_i2i8_scalar(w2: &[u8], x: &[i8], n: usize) -> i32 {
+    let mut sum = 0i32;
+    for i in 0..n {
+        let byte = w2[i >> 2];
+        let field = ((byte >> (2 * (i & 3))) & 0x03) as i32;
+        sum = sum.wrapping_add((field - 2) * x[i] as i32);
+    }
+    sum
+}
+
+/// Exact integer sum `Σ x[i]` over an int8 slice (helper for bias-out hoisting).
+#[inline]
+pub fn sum_i8_scalar(x: &[i8]) -> i32 {
+    let mut s = 0i32;
+    for &v in x {
+        s = s.wrapping_add(v as i32);
+    }
+    s
+}
+
+/// grouped packed-int4·int8 dot → f32. Reference implementation.
+///
+/// Returns `0.0` when `n == 0` or `gs == 0` (guards against infinite loop).
+/// Handles odd `gs` cleanly by indexing nibbles by absolute element parity.
+#[inline]
+pub fn dot_i4i8_grouped_scalar(w4: &[u8], x: &[i8], scales: &[f32], n: usize, gs: usize) -> f32 {
+    if n == 0 || gs == 0 {
+        return 0.0;
+    }
+    let mut acc = 0f32;
+    let mut start = 0usize;
+    let mut g = 0usize;
+    if gs & 1 == 0 {
+        while start < n {
+            let len = gs.min(n - start);
+            let d = dot_i4i8_scalar(&w4[start >> 1..], &x[start..], len);
+            acc += scales[g] * d as f32;
+            start += gs;
+            g += 1;
+        }
+    } else {
+        while start < n {
+            let end = (start + gs).min(n);
+            let mut d = 0i32;
+            for i in start..end {
+                let byte = w4[i >> 1];
+                let nib = if i & 1 == 0 {
+                    (byte & 0x0F) as i32
+                } else {
+                    (byte >> 4) as i32
+                };
+                d = d.wrapping_add((nib - 8) * x[i] as i32);
+            }
+            acc += scales[g] * d as f32;
+            start = end;
+            g += 1;
+        }
+    }
+    acc
+}
+
+/// **affine** int2-g64·int8 dot → f32. Reference implementation.
+pub fn dot_i2i8_g64_scalar(w2: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+    const GROUP: usize = 64;
+    const GROUP_BYTES: usize = 16;
+    let mut acc = 0f32;
+    let mut start = 0usize;
+    let mut g = 0usize;
+    while start < n {
+        let len = GROUP.min(n - start);
+        let base = g * GROUP_BYTES;
+        let mut d = 0i32;
+        let mut sx = 0i32;
+        for k in 0..len {
+            let field = ((w2[base + (k >> 2)] >> (2 * (k & 3))) & 0x03) as i32;
+            let xv = x[start + k] as i32;
+            d = d.wrapping_add(field * xv);
+            sx = sx.wrapping_add(xv);
+        }
+        acc += scales[2 * g] * d as f32 + scales[2 * g + 1] * sx as f32;
+        start += GROUP;
+        g += 1;
+    }
+    acc
+}
+
+/// int3-g64·int8 dot → f32 (colibrì's fmt 5). Reference implementation.
+pub fn dot_i3i8_g64_scalar(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+    const GROUP: usize = 64;
+    const LOW_BYTES: usize = 16;
+    const GROUP_BYTES: usize = 24;
+    let mut acc = 0f32;
+    let mut start = 0usize;
+    let mut g = 0usize;
+    while start < n {
+        let len = GROUP.min(n - start);
+        let base = g * GROUP_BYTES;
+        let mut d = 0i32;
+        for k in 0..len {
+            let lo = w3[base + (k >> 2)];
+            let hi = w3[base + LOW_BYTES + (k >> 3)];
+            let low = ((lo >> (2 * (k & 3))) & 0x03) as i32;
+            let high = ((hi >> (k & 7)) & 0x01) as i32;
+            d = d.wrapping_add(((low | (high << 2)) - 4) * x[start + k] as i32);
+        }
+        acc += scales[g] * d as f32;
+        start += GROUP;
+        g += 1;
+    }
+    acc
+}
+
+/// Exact integer sum `Σ x[i]` over an int8 slice (AVX-VNNI / AVX2 / scalar).
+#[inline]
+pub fn sum_i8(x: &[i8]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().sum_i8)(x);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        sum_i8_scalar(x)
+    }
+}
+
+/// Compute per-group integer sums `out[g] = Σ_{i in group g} x[i]`.
+/// Writes `0` entries if `gs == 0` or `x.is_empty()`.
+#[inline]
+pub fn sum_i8_groups(x: &[i8], gs: usize, out: &mut [i32]) {
+    if x.is_empty() || gs == 0 {
+        return;
+    }
+    let ng = x.len().div_ceil(gs);
+    assert!(out.len() >= ng);
+    let mut start = 0usize;
+    for slot in out.iter_mut().take(ng) {
+        let end = (start + gs).min(x.len());
+        *slot = sum_i8(&x[start..end]);
+        start = end;
+    }
+}
+
+/// Best available int8·int8 dot for this CPU (startup fn-ptr dispatch).
 #[inline]
 pub fn dot_i8i8(w: &[i8], x: &[i8], n: usize) -> i32 {
     let w = &w[..n];
     let x = &x[..n];
     #[cfg(target_arch = "x86_64")]
     {
-        // The VNNI kernel is `#[target_feature(enable = "avx2,avxvnni")]`, so BOTH
-        // must be present — checking only avxvnni would be unsound on a
-        // (hypothetical) CPU reporting avxvnni without avx2.
-        // SAFETY: each branch calls a target_feature fn only after detecting the
-        // exact features it requires at runtime.
-        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
-            return unsafe { x86::dot_i8i8_vnni(w, x, n) };
-        }
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::dot_i8i8_avx2(w, x, n) };
-        }
+        return (x86_dispatch::table().dot_i8i8)(w, x, n);
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -61,24 +210,21 @@ pub fn dot_i8i8(w: &[i8], x: &[i8], n: usize) -> i32 {
             return unsafe { aarch64::dot_i8i8_neon(w, x, n) };
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
     dot_i8i8_scalar(w, x, n)
 }
 
-/// Best available packed-int4·int8 dot for this CPU.
+/// Best available packed-int4·int8 dot for this CPU (startup fn-ptr dispatch).
 #[inline]
 pub fn dot_i4i8(w4: &[u8], x: &[i8], n: usize) -> i32 {
     let w4 = &w4[..n.div_ceil(2)];
     let x = &x[..n];
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: the avx2 kernel is only called after detecting avx2 at runtime.
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::dot_i4i8_avx2(w4, x, n) };
-        }
+        return (x86_dispatch::table().dot_i4i8)(w4, x, n);
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: as above — detection precedes each target_feature call.
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             return unsafe { aarch64::dot_i4i8_dotprod(w4, x, n) };
         }
@@ -86,121 +232,168 @@ pub fn dot_i4i8(w4: &[u8], x: &[i8], n: usize) -> i32 {
             return unsafe { aarch64::dot_i4i8_neon(w4, x, n) };
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
     dot_i4i8_scalar(w4, x, n)
 }
 
-/// grouped packed-int4·int8 dot → f32. The weight row is split into groups of
-/// `gs` input elements, each with its own f32 scale `scales[g]`; the result is
-/// `Σ_g scales[g] · (int4·int8 dot of group g)`. This is the coherence-critical
-/// path for GLM-5.2: 128-block scales preserve the fine-grained weight structure
-/// per-row scales crush (see colibrì `issue_grouped_quant.md`).
-///
-/// Every valid group size is a multiple of 16 (see [`detect_group_size`]), so a
-/// group starts at an even element index and its packed nibbles begin on a byte
-/// boundary (`start >> 1`) — the same alignment invariant [`dot_i4i8`] relies on.
-/// Reference version: uses the scalar inner dot.
-#[inline]
-pub fn dot_i4i8_grouped_scalar(w4: &[u8], x: &[i8], scales: &[f32], n: usize, gs: usize) -> f32 {
-    let mut acc = 0f32;
-    let mut start = 0usize;
-    let mut g = 0usize;
-    while start < n {
-        let len = gs.min(n - start);
-        let d = dot_i4i8_scalar(&w4[start >> 1..], &x[start..], len);
-        acc += scales[g] * d as f32;
-        start += gs;
-        g += 1;
-    }
-    acc
-}
-
-/// grouped packed-int4·int8 dot → f32, using the best available inner dot.
-///
-/// The per-group integer dot is bit-identical between scalar and SIMD (integer
-/// addition is associative), and the f32 group-scale accumulation runs in fixed
-/// group order, so this equals [`dot_i4i8_grouped_scalar`] exactly.
+/// grouped packed-int4·int8 dot → f32, keeping the entire group loop inside
+/// the dispatched `#[target_feature]` function (single `hsum256` per group).
+/// Returns `0.0` if `n == 0` or `gs == 0`; odd `gs` falls back to exact scalar.
 #[inline]
 pub fn dot_i4i8_grouped(w4: &[u8], x: &[i8], scales: &[f32], n: usize, gs: usize) -> f32 {
-    let mut acc = 0f32;
-    let mut start = 0usize;
-    let mut g = 0usize;
-    while start < n {
-        let len = gs.min(n - start);
-        let d = dot_i4i8(&w4[start >> 1..], &x[start..], len);
-        acc += scales[g] * d as f32;
-        start += gs;
-        g += 1;
+    if n == 0 || gs == 0 {
+        return 0.0;
     }
-    acc
+    let w4 = &w4[..n.div_ceil(2)];
+    let x = &x[..n];
+    let scales = &scales[..n.div_ceil(gs)];
+    if gs & 1 == 1 {
+        return dot_i4i8_grouped_scalar(w4, x, scales, n, gs);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().dot_i4i8_grouped)(w4, x, scales, n, gs);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = gs.min(n - start);
+            let d = dot_i4i8(&w4[start >> 1..], &x[start..], len);
+            acc += scales[g] * d as f32;
+            start += gs;
+            g += 1;
+        }
+        acc
+    }
 }
 
-/// packed-int2·int8 dot → i32. Reference implementation. Element `i` is the
-/// `2·(i&3)`-shifted 2-bit field of byte `i>>2`, biased by −2 into `[-2, 1]`.
+/// grouped packed-int4·int8 dot using precomputed per-group activation sums
+/// `group_sx[g] = Σ_{i in group g} x[i]`, hoisting `sum(x)` out of row loops.
 #[inline]
-pub fn dot_i2i8_scalar(w2: &[u8], x: &[i8], n: usize) -> i32 {
-    let mut sum = 0i32;
-    for i in 0..n {
-        let byte = w2[i >> 2];
-        let field = ((byte >> (2 * (i & 3))) & 0x03) as i32;
-        sum += (field - 2) * x[i] as i32;
+pub fn dot_i4i8_grouped_with_sx(
+    w4: &[u8],
+    x: &[i8],
+    group_sx: &[i32],
+    scales: &[f32],
+    n: usize,
+    gs: usize,
+) -> f32 {
+    if n == 0 || gs == 0 {
+        return 0.0;
     }
-    sum
+    let ng = n.div_ceil(gs);
+    let w4 = &w4[..n.div_ceil(2)];
+    let x = &x[..n];
+    let scales = &scales[..ng];
+    if gs & 1 == 1 {
+        return dot_i4i8_grouped_scalar(w4, x, scales, n, gs);
+    }
+    let group_sx = &group_sx[..ng];
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().dot_i4i8_grouped_with_sx)(w4, x, group_sx, scales, n, gs);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        dot_i4i8_grouped(w4, x, scales, n, gs)
+    }
 }
 
 /// Best available packed-int2·int8 dot for this CPU. Bit-identical to
-/// [`dot_i2i8_scalar`] (integer addition is associative).
+/// [`dot_i2i8_scalar`].
 #[inline]
 pub fn dot_i2i8(w2: &[u8], x: &[i8], n: usize) -> i32 {
     let w2 = &w2[..n.div_ceil(4)];
     let x = &x[..n];
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: the avx2 kernel is only called after detecting avx2 at runtime.
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86::dot_i2i8_avx2(w2, x, n) };
-        }
+        return (x86_dispatch::table().dot_i2i8)(w2, x, n);
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // No plain-NEON int2 twin: int2 is a closed negative on this engine
-        // (uniform int2-g64 measured `flip_rate` 1.000), so the format is a
-        // completeness case rather than a hot path. `sdot` costs nothing extra
-        // once the unpack is written; a second hand-rolled variant would be risk
-        // without a caller.
-        // SAFETY: detection precedes the target_feature call.
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             return unsafe { aarch64::dot_i2i8_dotprod(w2, x, n) };
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
     dot_i2i8_scalar(w2, x, n)
+}
+
+/// affine int2-g64·int8 dot → f32, using the best available inner kernel.
+#[inline]
+pub fn dot_i2i8_g64(w2: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+    let w2 = &w2[..n.div_ceil(4)];
+    let x = &x[..n];
+    let scales = &scales[..n.div_ceil(64) * 2];
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().dot_i2i8_g64)(w2, x, scales, n);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dot_i2i8_g64_scalar(w2, x, scales, n)
+}
+
+/// affine int2-g64·int8 dot using precomputed per-group activation sums
+/// `group_sx[g] = Σ_{k in group g} x[64*g + k]` (hoisted across output rows;
+/// drops the inner kernel to a single `hsum256` per group).
+#[inline]
+pub fn dot_i2i8_g64_with_sx(w2: &[u8], x: &[i8], group_sx: &[i32], scales: &[f32], n: usize) -> f32 {
+    let ng = n.div_ceil(64);
+    let w2 = &w2[..n.div_ceil(4)];
+    let x = &x[..n];
+    let group_sx = &group_sx[..ng];
+    let scales = &scales[..ng * 2];
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().dot_i2i8_g64_with_sx)(w2, x, group_sx, scales, n);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dot_i2i8_g64_scalar(w2, x, scales, n)
+}
+
+/// int3-g64·int8 dot → f32, using the best available inner kernel.
+#[inline]
+pub fn dot_i3i8_g64(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+    let groups = n.div_ceil(64);
+    let tail = n % 64;
+    let tail_bytes = if tail == 0 { 0 } else { 16 + tail.div_ceil(8) };
+    let w3 = &w3[..(n / 64) * 24 + tail_bytes];
+    let x = &x[..n];
+    let scales = &scales[..groups];
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().dot_i3i8_g64)(w3, x, scales, n);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dot_i3i8_g64_scalar(w3, x, scales, n)
+}
+
+/// int3-g64·int8 dot using precomputed per-group activation sums `group_sx[g]`.
+#[inline]
+pub fn dot_i3i8_g64_with_sx(w3: &[u8], x: &[i8], group_sx: &[i32], scales: &[f32], n: usize) -> f32 {
+    let groups = n.div_ceil(64);
+    let tail = n % 64;
+    let tail_bytes = if tail == 0 { 0 } else { 16 + tail.div_ceil(8) };
+    let w3 = &w3[..(n / 64) * 24 + tail_bytes];
+    let x = &x[..n];
+    let group_sx = &group_sx[..groups];
+    let scales = &scales[..groups];
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (x86_dispatch::table().dot_i3i8_g64_with_sx)(w3, x, group_sx, scales, n);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    dot_i3i8_g64_scalar(w3, x, scales, n)
 }
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64 {
-    //! NEON (`smull`/`sadalp`) and ARMv8.2 dot-product (`sdot`) kernels — the
-    //! ARM twins of the AVX2 and AVX-VNNI paths above, and written to the same
-    //! contract: process vector-width chunks, fall through to the scalar tail,
-    //! produce the **identical** i32 accumulator.
-    //!
-    //! `sdot` is the direct analogue of VNNI's `vpdpbusd`, and easier to use:
-    //! it is signed×signed→i32, so none of the `maddubs` sign-trick ceremony is
-    //! needed. Each instruction consumes 4 int8 pairs per 32-bit lane.
-    //!
-    //! NEON is architecturally mandatory on ARMv8-A, so the `neon` kernels are
-    //! the real floor here; the scalar reference is reached only if feature
-    //! detection somehow reports no NEON at all.
     use super::{dot_i2i8_scalar, dot_i4i8_scalar, dot_i8i8_scalar};
     use std::arch::aarch64::*;
 
-    /// `sdot acc.4s, a.16b, b.16b` — four int8 products summed into each of the
-    /// four i32 lanes.
-    ///
-    /// Written as inline assembly rather than `vdotq_s32` because that intrinsic
-    /// is still nightly-only (`stdarch_neon_dotprod`, rust-lang/rust#117224) and
-    /// this workspace is stable-only. `asm!` *is* stable, so the instruction is
-    /// reachable without a nightly toolchain; the equivalence tests below pin the
-    /// result against the scalar reference either way.
-    ///
     /// # Safety
     /// The CPU must support NEON and the dot-product extension.
     #[inline]
@@ -217,16 +410,8 @@ pub mod aarch64 {
         out
     }
 
-    /// Unpack 16 packed-int4 bytes into 32 int8 values in element order,
-    /// biased into `[-8, 7]`. Returns `(elems 0..15, elems 16..31)`.
-    ///
-    /// `vzip1q_u8`/`vzip2q_u8` are the NEON spelling of `_mm_unpacklo_epi8` /
-    /// `_mm_unpackhi_epi8`: element `i` is the low nibble of byte `i/2` for even
-    /// `i` and the high nibble for odd `i`, so zipping the low-nibble and
-    /// high-nibble vectors restores element order exactly.
-    ///
     /// # Safety
-    /// Caller must have NEON, and `by` must be a valid 16-byte load.
+    /// Caller must have NEON.
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn unpack_i4(by: uint8x16_t) -> (int8x16_t, int8x16_t) {
@@ -242,15 +427,8 @@ pub mod aarch64 {
         )
     }
 
-    /// int8·int8 via ARMv8.2 `sdot`.
-    ///
-    /// Two accumulators for the same reason the AVX2 kernel uses two: `sdot` has
-    /// multi-cycle latency and one accumulator serializes the loop on it.
-    /// Bit-identical regardless — integer addition is associative.
-    ///
     /// # Safety
-    /// The CPU must support NEON and the dot-product extension. [`super::dot_i8i8`]
-    /// checks both with `is_aarch64_feature_detected!` before calling.
+    /// The CPU must support NEON and the dot-product extension.
     #[target_feature(enable = "neon,dotprod")]
     pub unsafe fn dot_i8i8_dotprod(w: &[i8], x: &[i8], n: usize) -> i32 {
         let mut acc0 = vdupq_n_s32(0);
@@ -267,15 +445,11 @@ pub mod aarch64 {
         }
         let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
         if i < n {
-            sum += dot_i8i8_scalar(&w[i..], &x[i..], n - i);
+            sum = sum.wrapping_add(dot_i8i8_scalar(&w[i..], &x[i..], n - i));
         }
         sum
     }
 
-    /// int8·int8 on plain NEON, for ARMv8.0/8.1 without the dot-product
-    /// extension: `smull` widens i8×i8 to i16, `sadalp` pairwise-accumulates
-    /// into i32. Products are bounded by 128·128, so no intermediate saturates.
-    ///
     /// # Safety
     /// The CPU must support NEON.
     #[target_feature(enable = "neon")]
@@ -291,15 +465,11 @@ pub mod aarch64 {
         }
         let mut sum = vaddvq_s32(acc);
         if i < n {
-            sum += dot_i8i8_scalar(&w[i..], &x[i..], n - i);
+            sum = sum.wrapping_add(dot_i8i8_scalar(&w[i..], &x[i..], n - i));
         }
         sum
     }
 
-    /// packed-int4·int8 via `sdot`. This is GLM-5.2's hot path: every routed
-    /// expert weight is int4 with group scales, and [`super::dot_i4i8_grouped`]
-    /// reaches it once per group.
-    ///
     /// # Safety
     /// The CPU must support NEON and the dot-product extension.
     #[target_feature(enable = "neon,dotprod")]
@@ -315,15 +485,11 @@ pub mod aarch64 {
         }
         let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
         if i < n {
-            // `i` is a multiple of 32, so `i >> 1` lands on a byte boundary and
-            // the tail's nibble parity is preserved.
-            sum += dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i);
+            sum = sum.wrapping_add(dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i));
         }
         sum
     }
 
-    /// packed-int4·int8 on plain NEON, without the dot-product extension.
-    ///
     /// # Safety
     /// The CPU must support NEON.
     #[target_feature(enable = "neon")]
@@ -342,19 +508,11 @@ pub mod aarch64 {
         }
         let mut sum = vaddvq_s32(acc);
         if i < n {
-            sum += dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i);
+            sum = sum.wrapping_add(dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i));
         }
         sum
     }
 
-    /// packed-int2·int8 via `sdot`. 16 bytes carry 64 elements, so one load
-    /// feeds four `sdot`s.
-    ///
-    /// The 4-way interleave restores element order: byte `k` holds elements
-    /// `4k..4k+3` in its four 2-bit fields, so zipping `(f0,f1)` and `(f2,f3)`
-    /// as bytes and then zipping *those* as 16-bit lanes lands
-    /// `f0[k],f1[k],f2[k],f3[k]` consecutively.
-    ///
     /// # Safety
     /// The CPU must support NEON and the dot-product extension.
     #[target_feature(enable = "neon,dotprod")]
@@ -386,7 +544,7 @@ pub mod aarch64 {
         }
         let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
         if i < n {
-            sum += dot_i2i8_scalar(&w2[i >> 2..], &x[i..], n - i);
+            sum = sum.wrapping_add(dot_i2i8_scalar(&w2[i >> 2..], &x[i..], n - i));
         }
         sum
     }
@@ -394,16 +552,16 @@ pub mod aarch64 {
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86 {
-    //! AVX2 (maddubs sign-trick) and AVX-VNNI (`vpdpbusd`) dot kernels. Each
-    //! processes vector-width chunks then falls through to a scalar tail, so any
-    //! `n` is handled and the result equals the scalar reference exactly.
-    use super::{dot_i2i8_scalar, dot_i4i8_scalar, dot_i8i8_scalar};
-    #[cfg(target_arch = "x86_64")]
+    //! AVX2 and AVX-VNNI (`vpdpbusd` ONLY — NO `vpdpbssd`, NO AVX-512) kernels.
+    //! Every kernel uses exact integer arithmetic with zero `sign_epi8` bugs.
+    use super::{
+        dot_i2i8_scalar, dot_i4i8_grouped_scalar, dot_i4i8_scalar, dot_i8i8_scalar, sum_i8_scalar,
+    };
     use std::arch::x86_64::*;
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn hsum256(v: __m256i) -> i32 {
+    pub(crate) unsafe fn hsum256(v: __m256i) -> i32 {
         let lo = _mm256_castsi256_si128(v);
         let hi = _mm256_extracti128_si256::<1>(v);
         let mut s = _mm_add_epi32(lo, hi);
@@ -412,270 +570,674 @@ pub mod x86 {
         _mm_cvtsi128_si32(s)
     }
 
-    /// int8·int8 via AVX2 `maddubs`: |w| (unsigned) × x·sign(w). Adjacent-pair
-    /// products stay < 32767 (bound 2·128·127) so the 16-bit intermediate never
-    /// saturates — the sum is exact.
-    ///
-    /// # Safety
-    /// The CPU must support AVX2. The [`super::dot_i8i8`] dispatcher verifies this
-    /// with `is_x86_feature_detected!` before calling.
+    /// Unpack 16 packed-int4 bytes into 32 unsigned nibble bytes `[0, 15]` in order.
+    #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn dot_i8i8_avx2(w: &[i8], x: &[i8], n: usize) -> i32 {
-        let ones = _mm256_set1_epi16(1);
-        let mut acc = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i + 32 <= n {
-            let wv = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
-            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let p = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
-            i += 32;
-        }
-        let mut sum = hsum256(acc);
-        if i < n {
-            sum += dot_i8i8_scalar(&w[i..], &x[i..], n - i);
-        }
-        sum
+    pub(crate) unsafe fn unpack_i4_u8_32(ptr: *const u8, m4: __m128i) -> __m256i {
+        let by = _mm_loadu_si128(ptr as *const __m128i);
+        let lo = _mm_and_si128(by, m4);
+        let hi = _mm_and_si128(_mm_srli_epi16::<4>(by), m4);
+        let n0 = _mm_unpacklo_epi8(lo, hi);
+        let n1 = _mm_unpackhi_epi8(lo, hi);
+        _mm256_set_m128i(n1, n0)
     }
 
-    /// int8·int8 via AVX-VNNI `vpdpbusd` (256-bit): u8·s8 → s32 directly.
-    ///
-    /// # Safety
-    /// The CPU must support AVX2 and AVX-VNNI. [`super::dot_i8i8`] checks both
-    /// with `is_x86_feature_detected!` before calling.
-    #[target_feature(enable = "avx2,avxvnni")]
-    pub unsafe fn dot_i8i8_vnni(w: &[i8], x: &[i8], n: usize) -> i32 {
-        let mut acc = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i + 32 <= n {
-            let wv = _mm256_loadu_si256(w.as_ptr().add(i) as *const __m256i);
-            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let xs = _mm256_sign_epi8(xv, wv); // x · sign(w)
-            acc = _mm256_dpbusd_avx_epi32(acc, _mm256_abs_epi8(wv), xs);
-            i += 32;
-        }
-        let mut sum = hsum256(acc);
-        if i < n {
-            sum += dot_i8i8_scalar(&w[i..], &x[i..], n - i);
-        }
-        sum
-    }
-
-    /// packed-int4·int8 via AVX2. Unpacks 16 bytes → 32 nibbles in order,
-    /// biases by −8, then the same maddubs sign-trick as int8.
-    ///
-    /// # Safety
-    /// The CPU must support AVX2. [`super::dot_i4i8`] verifies this before calling.
+    /// Unpack 32 packed-int4 bytes into two vectors of 32 unsigned nibbles `[0, 15]`
+    /// using one 32-byte load + two lane permutes.
+    #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn dot_i4i8_avx2(w4: &[u8], x: &[i8], n: usize) -> i32 {
-        let m4 = _mm_set1_epi8(0x0F);
-        let b8 = _mm256_set1_epi8(8);
-        let ones = _mm256_set1_epi16(1);
-        // Two independent accumulators over two 32-element blocks per iteration.
-        // The `maddubs → madd → add` chain is several cycles deep and a single
-        // accumulator serializes every iteration on it; two chains interleave so
-        // one block's unpack overlaps the other's arithmetic. Bit-identical by
-        // the module's own argument — integer addition is associative, so the
-        // split and the final fold reassociate a sum with no rounding in it
-        // (`i4_simd_matches_scalar` pins it against the scalar reference).
-        //
-        // Written out rather than factored into a closure on purpose: a closure
-        // declared inside a `#[target_feature]` fn does NOT inherit the feature,
-        // so its intrinsics stop inlining and the "tidier" version measured 3.5x
-        // SLOWER (4.8 vs 16.9 GB/s at n=5120, `examples/idotbench.rs`).
-        let mut acc0 = _mm256_setzero_si256();
-        let mut acc1 = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i + 64 <= n {
-            let by = _mm_loadu_si128(w4.as_ptr().add(i >> 1) as *const __m128i); // 16B = 32 nibbles
-            let lo = _mm_and_si128(by, m4);
-            let hi = _mm_and_si128(_mm_srli_epi16::<4>(by), m4);
-            let n0 = _mm_unpacklo_epi8(lo, hi); // elems 0..15 (in order)
-            let n1 = _mm_unpackhi_epi8(lo, hi); // elems 16..31
-            let wv = _mm256_sub_epi8(_mm256_set_m128i(n1, n0), b8); // → [-8,7]
-            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let p = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
-            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p, ones));
-
-            let j = i + 32;
-            let by_b = _mm_loadu_si128(w4.as_ptr().add(j >> 1) as *const __m128i);
-            let lo_b = _mm_and_si128(by_b, m4);
-            let hi_b = _mm_and_si128(_mm_srli_epi16::<4>(by_b), m4);
-            let n0_b = _mm_unpacklo_epi8(lo_b, hi_b);
-            let n1_b = _mm_unpackhi_epi8(lo_b, hi_b);
-            let wv_b = _mm256_sub_epi8(_mm256_set_m128i(n1_b, n0_b), b8);
-            let xv_b = _mm256_loadu_si256(x.as_ptr().add(j) as *const __m256i);
-            let p_b = _mm256_maddubs_epi16(_mm256_sign_epi8(wv_b, wv_b), _mm256_sign_epi8(xv_b, wv_b));
-            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p_b, ones));
-            i += 64;
-        }
-        // Odd trailing 32-element block (n not a multiple of 64).
-        while i + 32 <= n {
-            let by = _mm_loadu_si128(w4.as_ptr().add(i >> 1) as *const __m128i);
-            let lo = _mm_and_si128(by, m4);
-            let hi = _mm_and_si128(_mm_srli_epi16::<4>(by), m4);
-            let n0 = _mm_unpacklo_epi8(lo, hi);
-            let n1 = _mm_unpackhi_epi8(lo, hi);
-            let wv = _mm256_sub_epi8(_mm256_set_m128i(n1, n0), b8);
-            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let p = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
-            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p, ones));
-            i += 32;
-        }
-        let mut sum = hsum256(_mm256_add_epi32(acc0, acc1));
-        if i < n {
-            // `i` is a multiple of 32 (even), so element `i` is the low nibble of
-            // byte `i/2` — slicing both w4 (by byte) and x (by element) stays aligned.
-            sum += dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i);
-        }
-        sum
+    pub(crate) unsafe fn unpack_i4_u8_64(ptr: *const u8, m4: __m256i) -> (__m256i, __m256i) {
+        let by = _mm256_loadu_si256(ptr as *const __m256i);
+        let lo = _mm256_and_si256(by, m4);
+        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(by), m4);
+        let p0 = _mm256_unpacklo_epi8(lo, hi); // lane0: 0..15, lane1: 32..47
+        let p1 = _mm256_unpackhi_epi8(lo, hi); // lane0: 16..31, lane1: 48..63
+        let w0 = _mm256_permute2x128_si256::<0x20>(p0, p1);
+        let w1 = _mm256_permute2x128_si256::<0x31>(p0, p1);
+        (w0, w1)
     }
 
-    /// packed-int2·int8 via AVX2. Unpacks 8 bytes → 32 fields in order: extract the
-    /// four 2-bit fields (`&3`, `>>2&3`, `>>4&3`, `>>6&3`) into byte lanes, then a
-    /// two-level `unpack` interleaves them so lane `4k+j` holds byte `k`'s field
-    /// `j`; bias by −2 into `[-2,1]` and run the same `maddubs` sign-trick as int4.
-    ///
-    /// # Safety
-    /// The CPU must support AVX2. [`super::dot_i2i8`] verifies this before calling.
+    /// Unpack 8 packed-int2 bytes into 32 unsigned 2-bit bytes `[0, 3]` in order.
+    #[inline]
     #[target_feature(enable = "avx2")]
-    pub unsafe fn dot_i2i8_avx2(w2: &[u8], x: &[i8], n: usize) -> i32 {
-        let m2 = _mm_set1_epi8(0x03);
-        let b2 = _mm256_set1_epi8(2);
-        let ones = _mm256_set1_epi16(1);
-        let mut acc = _mm256_setzero_si256();
-        let mut i = 0usize;
-        while i + 32 <= n {
-            let by = _mm_loadl_epi64(w2.as_ptr().add(i >> 2) as *const __m128i); // 8B = 32 fields
-            // f_j[k] = field j of byte k (>>2 clears higher bits before the mask)
-            let f0 = _mm_and_si128(by, m2);
-            let f1 = _mm_and_si128(_mm_srli_epi16::<2>(by), m2);
-            let f2 = _mm_and_si128(_mm_srli_epi16::<4>(by), m2);
-            let f3 = _mm_and_si128(_mm_srli_epi16::<6>(by), m2);
-            // interleave to [f0[0],f1[0],f2[0],f3[0], f0[1],...] = elements in order
-            let lo01 = _mm_unpacklo_epi8(f0, f1);
-            let lo23 = _mm_unpacklo_epi8(f2, f3);
-            let r_lo = _mm_unpacklo_epi16(lo01, lo23); // elements 0..15
-            let r_hi = _mm_unpackhi_epi16(lo01, lo23); // elements 16..31
-            let wv = _mm256_sub_epi8(_mm256_set_m128i(r_hi, r_lo), b2); // → [-2,1]
-            let xv = _mm256_loadu_si256(x.as_ptr().add(i) as *const __m256i);
-            let p = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
-            i += 32;
-        }
-        let mut sum = hsum256(acc);
-        if i < n {
-            // `i` is a multiple of 32, so element `i` is field 0 of byte `i/4`.
-            sum += dot_i2i8_scalar(&w2[i >> 2..], &x[i..], n - i);
-        }
-        sum
-    }
-}
-
-/// **affine** int2-g64·int8 dot → f32. Reference implementation.
-///
-/// Each 64-value group is 16 bytes (four 2-bit fields per byte, the int2
-/// layout) and carries **two** f32 in `scales`, interleaved `[s, z]`. Fields are
-/// unsigned `[0, 3]`; the bias is the group's own zero-point, not a constant.
-///
-/// The affine form decomposes so the integer dot survives intact:
-///
-/// ```text
-///   Σ (q·s + z)·x  =  s·Σ(q·x)  +  z·Σ(x)
-/// ```
-///
-/// so a group needs the usual integer dot *plus* a plain sum of that group's
-/// activations. That second accumulator is the whole cost of the zero-point —
-/// no float enters until the per-group scale multiply, exactly as in
-/// [`dot_i3i8_g64_scalar`].
-pub fn dot_i2i8_g64_scalar(w2: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
-    const GROUP: usize = 64;
-    const GROUP_BYTES: usize = 16;
-    let mut acc = 0f32;
-    let mut start = 0usize;
-    let mut g = 0usize;
-    while start < n {
-        let len = GROUP.min(n - start);
-        let base = g * GROUP_BYTES;
-        let mut d = 0i32; // Σ q·x
-        let mut sx = 0i32; // Σ x
-        for k in 0..len {
-            let field = ((w2[base + (k >> 2)] >> (2 * (k & 3))) & 0x03) as i32;
-            let xv = x[start + k] as i32;
-            d += field * xv;
-            sx += xv;
-        }
-        acc += scales[2 * g] * d as f32 + scales[2 * g + 1] * sx as f32;
-        start += GROUP;
-        g += 1;
-    }
-    acc
-}
-
-/// affine int2-g64·int8 dot → f32, using the best available inner kernel.
-///
-/// Bit-identical to [`dot_i2i8_g64_scalar`]: both accumulate the group's two
-/// integer sums exactly and apply the same two float multiplies in the same
-/// order. Gated by `int2_g64_avx2_matches_scalar`.
-pub fn dot_i2i8_g64(w2: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
-    let w2 = &w2[..n.div_ceil(4)];
-    let x = &x[..n];
-    let scales = &scales[..n.div_ceil(64) * 2];
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: the avx2 kernel is only called after detecting avx2 at runtime.
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86_i2g::dot_i2i8_g64_avx2(w2, x, scales, n) };
-        }
-    }
-    dot_i2i8_g64_scalar(w2, x, scales, n)
-}
-
-#[cfg(target_arch = "x86_64")]
-mod x86_i2g {
-    use super::x86::hsum256;
-    use std::arch::x86_64::*;
-
-    const GROUP: usize = 64;
-    const GROUP_BYTES: usize = 16;
-
-    /// `(Σ q·x, Σ x)` over 32 consecutive elements starting at packed byte
-    /// `wp` and activation pointer `xp`.
-    ///
-    /// The unsigned field layout is what makes this simpler than the biased
-    /// per-row int2 kernel: `q ∈ [0,3]` is already a valid unsigned operand for
-    /// `maddubs`, so the sign-shuffle dance that kernel needs is unnecessary
-    /// here. Products stay in `[-384, 381]` and pairwise sums in `[-768, 762]`,
-    /// well inside i16.
-    ///
-    /// # Safety
-    /// AVX2 required; `wp` must have 8 readable bytes and `xp` 32.
-    #[target_feature(enable = "avx2")]
-    unsafe fn block32(wp: *const u8, xp: *const i8) -> (__m256i, __m256i) {
-        let m2 = _mm_set1_epi8(0x03);
-        let ones16 = _mm256_set1_epi16(1);
-        let by = _mm_loadl_epi64(wp as *const __m128i); // 8 B = 32 fields
+    pub(super) unsafe fn unpack_i2_u8_32(ptr: *const u8, m2: __m128i) -> __m256i {
+        let by = _mm_loadl_epi64(ptr as *const __m128i);
         let f0 = _mm_and_si128(by, m2);
         let f1 = _mm_and_si128(_mm_srli_epi16::<2>(by), m2);
         let f2 = _mm_and_si128(_mm_srli_epi16::<4>(by), m2);
         let f3 = _mm_and_si128(_mm_srli_epi16::<6>(by), m2);
         let lo01 = _mm_unpacklo_epi8(f0, f1);
         let lo23 = _mm_unpacklo_epi8(f2, f3);
-        let r_lo = _mm_unpacklo_epi16(lo01, lo23); // elements 0..15
-        let r_hi = _mm_unpackhi_epi16(lo01, lo23); // elements 16..31
-        let wv = _mm256_set_m128i(r_hi, r_lo); // unsigned [0,3], in order
-        let xv = _mm256_loadu_si256(xp as *const __m256i);
-        // Σ q·x — q is the unsigned operand, x the signed one.
-        let d = _mm256_madd_epi16(_mm256_maddubs_epi16(wv, xv), ones16);
-        // Σ x — same shape with every weight forced to 1.
-        let sx = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_set1_epi8(1), xv), ones16);
-        (d, sx)
+        let r_lo = _mm_unpacklo_epi16(lo01, lo23);
+        let r_hi = _mm_unpackhi_epi16(lo01, lo23);
+        _mm256_set_m128i(r_hi, r_lo)
     }
 
+    /// Exact `Σ x[i]` via AVX2 (`maddubs(1, x)` never overflows i16: `|2*128| << 32767`).
+    ///
     /// # Safety
-    /// AVX2 required. [`super::dot_i2i8_g64`] verifies this before calling.
+    /// CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn sum_i8_avx2(x: &[i8]) -> i32 {
+        let n = x.len();
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let xp = x.as_ptr();
+        while i + 64 <= n {
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+            s1 = _mm256_add_epi32(s1, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x1), ones16));
+            i += 64;
+        }
+        while i + 32 <= n {
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+            i += 32;
+        }
+        let mut sum = hsum256(_mm256_add_epi32(s0, s1));
+        if i < n {
+            sum = sum.wrapping_add(sum_i8_scalar(&x[i..]));
+        }
+        sum
+    }
+
+    /// Exact `Σ x[i]` via AVX-VNNI `vpdpbusd`.
+    ///
+    /// # Safety
+    /// CPU must support AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn sum_i8_vnni(x: &[i8]) -> i32 {
+        let n = x.len();
+        let ones8 = _mm256_set1_epi8(1);
+        let mut s0 = _mm256_setzero_si256();
+        let mut s1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let xp = x.as_ptr();
+        while i + 64 <= n {
+            s0 = _mm256_dpbusd_avx_epi32(s0, ones8, _mm256_loadu_si256(xp.add(i) as *const __m256i));
+            s1 = _mm256_dpbusd_avx_epi32(s1, ones8, _mm256_loadu_si256(xp.add(i + 32) as *const __m256i));
+            i += 64;
+        }
+        while i + 32 <= n {
+            s0 = _mm256_dpbusd_avx_epi32(s0, ones8, _mm256_loadu_si256(xp.add(i) as *const __m256i));
+            i += 32;
+        }
+        let mut sum = hsum256(_mm256_add_epi32(s0, s1));
+        if i < n {
+            sum = sum.wrapping_add(sum_i8_scalar(&x[i..]));
+        }
+        sum
+    }
+
+    /// int8·int8 via AVX2 widening `cvtepi8_epi16` + `madd_epi16` → `i32`.
+    ///
+    /// Replaces the old `sign_epi8` trick which returned the wrong sign for
+    /// `w == -128 && x == -128` AND for any `w < 0 && x == -128` (and could
+    /// saturate `maddubs_epi16` on adjacent `(-128,-128)` pairs). Here every
+    /// pair sums to at most `2 * 16384 = 32768`, directly in `i32` lanes.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i8i8_avx2(w: &[i8], x: &[i8], n: usize) -> i32 {
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 32 <= n {
+            let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp.add(i) as *const __m128i));
+            let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(i) as *const __m128i));
+            let w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp.add(i + 16) as *const __m128i));
+            let x1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(i + 16) as *const __m128i));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(w0, x0));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(w1, x1));
+            i += 32;
+        }
+        while i + 16 <= n {
+            let w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(wp.add(i) as *const __m128i));
+            let x0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(xp.add(i) as *const __m128i));
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(w0, x0));
+            i += 16;
+        }
+        let mut sum = hsum256(_mm256_add_epi32(acc0, acc1));
+        if i < n {
+            sum = sum.wrapping_add(dot_i8i8_scalar(&w[i..], &x[i..], n - i));
+        }
+        sum
+    }
+
+    /// int8·int8 via AVX-VNNI `vpdpbusd` using bias-128 (`w_u = w ^ 0x80 ∈ [0,255]`):
+    /// `Σ (w · x) = Σ (w_u · x) - 128 · Σ x`.
+    ///
+    /// Zero `sign_epi8`, exact for ALL `(w, x) ∈ [-128, 127]^2` including
+    /// `(-128, -128)` and `w < 0, x == -128` (`vpdpbusd` is wrapping 32-bit
+    /// addition, so the modular identity holds for every `n`).
+    ///
+    /// # Safety
+    /// The CPU must support AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i8i8_vnni(w: &[i8], x: &[i8], n: usize) -> i32 {
+        let bias = _mm256_set1_epi8(-128i8);
+        let ones = _mm256_set1_epi8(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut sx0 = _mm256_setzero_si256();
+        let mut sx1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let wp = w.as_ptr();
+        let xp = x.as_ptr();
+        while i + 64 <= n {
+            let wu0 = _mm256_xor_si256(_mm256_loadu_si256(wp.add(i) as *const __m256i), bias);
+            let xv0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, wu0, xv0);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, xv0);
+
+            let wu1 = _mm256_xor_si256(_mm256_loadu_si256(wp.add(i + 32) as *const __m256i), bias);
+            let xv1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            acc1 = _mm256_dpbusd_avx_epi32(acc1, wu1, xv1);
+            sx1 = _mm256_dpbusd_avx_epi32(sx1, ones, xv1);
+            i += 64;
+        }
+        while i + 32 <= n {
+            let wu0 = _mm256_xor_si256(_mm256_loadu_si256(wp.add(i) as *const __m256i), bias);
+            let xv0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, wu0, xv0);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, xv0);
+            i += 32;
+        }
+        let acc = _mm256_add_epi32(acc0, acc1);
+        let sx = _mm256_add_epi32(sx0, sx1);
+        let mut sum = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<7>(sx)));
+        if i < n {
+            sum = sum.wrapping_add(dot_i8i8_scalar(&w[i..], &x[i..], n - i));
+        }
+        sum
+    }
+
+    /// packed-int4·int8 via AVX2 bias-out trick: `(q-8)·x = q·x - 8·Σx`.
+    /// `q ∈ [0, 15]` is already unsigned, so `maddubs(q, x)` never overflows i16
+    /// (`2 * 15 * 128 = 3840 << 32767`) and `sign_epi8` is completely eliminated.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i4i8_avx2(w4: &[u8], x: &[i8], n: usize) -> i32 {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m4_128 = _mm_set1_epi8(0x0F);
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut sx0 = _mm256_setzero_si256();
+        let mut sx1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let wp = w4.as_ptr();
+        let xp = x.as_ptr();
+        while i + 64 <= n {
+            let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16));
+            sx0 = _mm256_add_epi32(sx0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones16));
+            sx1 = _mm256_add_epi32(sx1, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x1), ones16));
+            i += 64;
+        }
+        while i + 32 <= n {
+            let w0 = unpack_i4_u8_32(wp.add(i >> 1), m4_128);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16));
+            sx0 = _mm256_add_epi32(sx0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+            i += 32;
+        }
+        let acc = _mm256_add_epi32(acc0, acc1);
+        let sx = _mm256_add_epi32(sx0, sx1);
+        let mut sum = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<3>(sx)));
+        if i < n {
+            sum = sum.wrapping_add(dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i));
+        }
+        sum
+    }
+
+    /// packed-int4·int8 via AVX-VNNI `vpdpbusd` using the bias-out trick:
+    /// `(q - 8) · x = q · x - 8 · Σ x`. Zero `sub_epi8`, zero `sign_epi8`,
+    /// 4 accumulators over 128 elements per iteration, single `hsum256`.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i4i8_vnni(w4: &[u8], x: &[i8], n: usize) -> i32 {
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m4_128 = _mm_set1_epi8(0x0F);
+        let ones = _mm256_set1_epi8(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut sx0 = _mm256_setzero_si256();
+        let mut sx1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let wp = w4.as_ptr();
+        let xp = x.as_ptr();
+        while i + 128 <= n {
+            let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+            acc1 = _mm256_dpbusd_avx_epi32(acc1, w1, x1);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+            sx1 = _mm256_dpbusd_avx_epi32(sx1, ones, x1);
+
+            let (w2, w3) = unpack_i4_u8_64(wp.add((i + 64) >> 1), m4);
+            let x2 = _mm256_loadu_si256(xp.add(i + 64) as *const __m256i);
+            let x3 = _mm256_loadu_si256(xp.add(i + 96) as *const __m256i);
+            acc2 = _mm256_dpbusd_avx_epi32(acc2, w2, x2);
+            acc3 = _mm256_dpbusd_avx_epi32(acc3, w3, x3);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x2);
+            sx1 = _mm256_dpbusd_avx_epi32(sx1, ones, x3);
+            i += 128;
+        }
+        while i + 64 <= n {
+            let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+            acc1 = _mm256_dpbusd_avx_epi32(acc1, w1, x1);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+            sx1 = _mm256_dpbusd_avx_epi32(sx1, ones, x1);
+            i += 64;
+        }
+        while i + 32 <= n {
+            let w0 = unpack_i4_u8_32(wp.add(i >> 1), m4_128);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+            i += 32;
+        }
+        let acc = _mm256_add_epi32(_mm256_add_epi32(acc0, acc1), _mm256_add_epi32(acc2, acc3));
+        let sx = _mm256_add_epi32(sx0, sx1);
+        let mut sum = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<3>(sx)));
+        if i < n {
+            sum = sum.wrapping_add(dot_i4i8_scalar(&w4[i >> 1..], &x[i..], n - i));
+        }
+        sum
+    }
+
+    /// grouped packed-int4·int8 via AVX2 with the group loop INSIDE
+    /// `#[target_feature]` (eliminates per-group dispatch and uses 1 `hsum256`
+    /// per group). Precondition: `gs > 0 && gs & 1 == 0`.
+    ///
+    /// # Safety
+    /// CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i4i8_grouped_avx2(
+        w4: &[u8],
+        x: &[i8],
+        scales: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        if n == 0 || gs == 0 {
+            return 0.0;
+        }
+        if gs & 1 == 1 {
+            return dot_i4i8_grouped_scalar(w4, x, scales, n, gs);
+        }
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m4_128 = _mm_set1_epi8(0x0F);
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut out = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        let wp = w4.as_ptr();
+        let xp = x.as_ptr();
+        while start < n {
+            let len = gs.min(n - start);
+            let g_end = start + len;
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let mut sx0 = _mm256_setzero_si256();
+            let mut sx1 = _mm256_setzero_si256();
+            let mut i = start;
+            while i + 64 <= g_end {
+                let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+                let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16));
+                sx0 = _mm256_add_epi32(sx0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones16));
+                sx1 = _mm256_add_epi32(sx1, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x1), ones16));
+                i += 64;
+            }
+            while i + 32 <= g_end {
+                let w0 = unpack_i4_u8_32(wp.add(i >> 1), m4_128);
+                let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16));
+                sx0 = _mm256_add_epi32(sx0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+                i += 32;
+            }
+            let acc = _mm256_add_epi32(acc0, acc1);
+            let sx = _mm256_add_epi32(sx0, sx1);
+            let mut d = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<3>(sx)));
+            if i < g_end {
+                d = d.wrapping_add(dot_i4i8_scalar(&w4[i >> 1..], &x[i..], g_end - i));
+            }
+            out += scales[g] * d as f32;
+            start = g_end;
+            g += 1;
+        }
+        out
+    }
+
+    /// grouped packed-int4·int8 via AVX-VNNI `vpdpbusd` with the group loop
+    /// INSIDE `#[target_feature]` (hoisted constants, 1 `hsum256` per group).
+    ///
+    /// # Safety
+    /// CPU must support AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i4i8_grouped_vnni(
+        w4: &[u8],
+        x: &[i8],
+        scales: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        if n == 0 || gs == 0 {
+            return 0.0;
+        }
+        if gs & 1 == 1 {
+            return dot_i4i8_grouped_scalar(w4, x, scales, n, gs);
+        }
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m4_128 = _mm_set1_epi8(0x0F);
+        let ones = _mm256_set1_epi8(1);
+        let mut out = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        let wp = w4.as_ptr();
+        let xp = x.as_ptr();
+        while start < n {
+            let len = gs.min(n - start);
+            let g_end = start + len;
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let mut sx0 = _mm256_setzero_si256();
+            let mut sx1 = _mm256_setzero_si256();
+            let mut i = start;
+            while i + 64 <= g_end {
+                let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+                let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+                acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+                acc1 = _mm256_dpbusd_avx_epi32(acc1, w1, x1);
+                sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+                sx1 = _mm256_dpbusd_avx_epi32(sx1, ones, x1);
+                i += 64;
+            }
+            while i + 32 <= g_end {
+                let w0 = unpack_i4_u8_32(wp.add(i >> 1), m4_128);
+                let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+                sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+                i += 32;
+            }
+            let acc = _mm256_add_epi32(acc0, acc1);
+            let sx = _mm256_add_epi32(sx0, sx1);
+            let mut d = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<3>(sx)));
+            if i < g_end {
+                d = d.wrapping_add(dot_i4i8_scalar(&w4[i >> 1..], &x[i..], g_end - i));
+            }
+            out += scales[g] * d as f32;
+            start = g_end;
+            g += 1;
+        }
+        out
+    }
+
+    /// grouped packed-int4·int8 via AVX-VNNI with hoisted `group_sx[g]`.
+    ///
+    /// # Safety
+    /// CPU must support AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i4i8_grouped_with_sx_vnni(
+        w4: &[u8],
+        x: &[i8],
+        group_sx: &[i32],
+        scales: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        if n == 0 || gs == 0 {
+            return 0.0;
+        }
+        if gs & 1 == 1 {
+            return dot_i4i8_grouped_scalar(w4, x, scales, n, gs);
+        }
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m4_128 = _mm_set1_epi8(0x0F);
+        let mut out = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        let wp = w4.as_ptr();
+        let xp = x.as_ptr();
+        while start < n {
+            let len = gs.min(n - start);
+            let g_end = start + len;
+            let d = if len & 31 == 0 {
+                let mut acc0 = _mm256_setzero_si256();
+                let mut acc1 = _mm256_setzero_si256();
+                let mut i = start;
+                while i + 64 <= g_end {
+                    let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+                    acc0 = _mm256_dpbusd_avx_epi32(
+                        acc0,
+                        w0,
+                        _mm256_loadu_si256(xp.add(i) as *const __m256i),
+                    );
+                    acc1 = _mm256_dpbusd_avx_epi32(
+                        acc1,
+                        w1,
+                        _mm256_loadu_si256(xp.add(i + 32) as *const __m256i),
+                    );
+                    i += 64;
+                }
+                while i + 32 <= g_end {
+                    let w0 = unpack_i4_u8_32(wp.add(i >> 1), m4_128);
+                    acc0 = _mm256_dpbusd_avx_epi32(
+                        acc0,
+                        w0,
+                        _mm256_loadu_si256(xp.add(i) as *const __m256i),
+                    );
+                    i += 32;
+                }
+                hsum256(_mm256_add_epi32(acc0, acc1)).wrapping_sub(group_sx[g].wrapping_shl(3))
+            } else {
+                dot_i4i8_scalar(&w4[start >> 1..], &x[start..], len)
+            };
+            out += scales[g] * d as f32;
+            start = g_end;
+            g += 1;
+        }
+        out
+    }
+
+    /// grouped packed-int4·int8 via AVX2 with hoisted `group_sx[g]`.
+    ///
+    /// # Safety
+    /// CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i4i8_grouped_with_sx_avx2(
+        w4: &[u8],
+        x: &[i8],
+        group_sx: &[i32],
+        scales: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        if n == 0 || gs == 0 {
+            return 0.0;
+        }
+        if gs & 1 == 1 {
+            return dot_i4i8_grouped_scalar(w4, x, scales, n, gs);
+        }
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m4_128 = _mm_set1_epi8(0x0F);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut out = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        let wp = w4.as_ptr();
+        let xp = x.as_ptr();
+        while start < n {
+            let len = gs.min(n - start);
+            let g_end = start + len;
+            let d = if len & 31 == 0 {
+                let mut acc0 = _mm256_setzero_si256();
+                let mut acc1 = _mm256_setzero_si256();
+                let mut i = start;
+                while i + 64 <= g_end {
+                    let (w0, w1) = unpack_i4_u8_64(wp.add(i >> 1), m4);
+                    let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                    let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+                    acc0 = _mm256_add_epi32(
+                        acc0,
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16),
+                    );
+                    acc1 = _mm256_add_epi32(
+                        acc1,
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones16),
+                    );
+                    i += 64;
+                }
+                while i + 32 <= g_end {
+                    let w0 = unpack_i4_u8_32(wp.add(i >> 1), m4_128);
+                    let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+                    acc0 = _mm256_add_epi32(
+                        acc0,
+                        _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16),
+                    );
+                    i += 32;
+                }
+                hsum256(_mm256_add_epi32(acc0, acc1)).wrapping_sub(group_sx[g].wrapping_shl(3))
+            } else {
+                dot_i4i8_scalar(&w4[start >> 1..], &x[start..], len)
+            };
+            out += scales[g] * d as f32;
+            start = g_end;
+            g += 1;
+        }
+        out
+    }
+
+    /// packed-int2·int8 via AVX2 bias-out trick: `(q - 2) · x = q · x - 2 · Σ x`.
+    /// 2 accumulators over 64 elements/iter, zero `sign_epi8`, single `hsum256`.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i2i8_avx2(w2: &[u8], x: &[i8], n: usize) -> i32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut sx0 = _mm256_setzero_si256();
+        let mut sx1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let wp = w2.as_ptr();
+        let xp = x.as_ptr();
+        while i + 64 <= n {
+            let w0 = unpack_i2_u8_32(wp.add(i >> 2), m2);
+            let w1 = unpack_i2_u8_32(wp.add((i + 32) >> 2), m2);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16));
+            sx0 = _mm256_add_epi32(sx0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones16));
+            sx1 = _mm256_add_epi32(sx1, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x1), ones16));
+            i += 64;
+        }
+        while i + 32 <= n {
+            let w0 = unpack_i2_u8_32(wp.add(i >> 2), m2);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16));
+            sx0 = _mm256_add_epi32(sx0, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16));
+            i += 32;
+        }
+        let acc = _mm256_add_epi32(acc0, acc1);
+        let sx = _mm256_add_epi32(sx0, sx1);
+        let mut sum = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<1>(sx)));
+        if i < n {
+            sum = sum.wrapping_add(dot_i2i8_scalar(&w2[i >> 2..], &x[i..], n - i));
+        }
+        sum
+    }
+
+    /// packed-int2·int8 via AVX-VNNI `vpdpbusd` using bias-out:
+    /// `(q - 2) · x = q · x - 2 · Σ x`. Zero `sign_epi8`, 2 accumulators, 1 `hsum256`.
+    ///
+    /// # Safety
+    /// CPU must support AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i2i8_vnni(w2: &[u8], x: &[i8], n: usize) -> i32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let ones = _mm256_set1_epi8(1);
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut sx0 = _mm256_setzero_si256();
+        let mut sx1 = _mm256_setzero_si256();
+        let mut i = 0usize;
+        let wp = w2.as_ptr();
+        let xp = x.as_ptr();
+        while i + 64 <= n {
+            let w0 = unpack_i2_u8_32(wp.add(i >> 2), m2);
+            let w1 = unpack_i2_u8_32(wp.add((i + 32) >> 2), m2);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            let x1 = _mm256_loadu_si256(xp.add(i + 32) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+            acc1 = _mm256_dpbusd_avx_epi32(acc1, w1, x1);
+            sx1 = _mm256_dpbusd_avx_epi32(sx1, ones, x1);
+            i += 64;
+        }
+        while i + 32 <= n {
+            let w0 = unpack_i2_u8_32(wp.add(i >> 2), m2);
+            let x0 = _mm256_loadu_si256(xp.add(i) as *const __m256i);
+            acc0 = _mm256_dpbusd_avx_epi32(acc0, w0, x0);
+            sx0 = _mm256_dpbusd_avx_epi32(sx0, ones, x0);
+            i += 32;
+        }
+        let acc = _mm256_add_epi32(acc0, acc1);
+        let sx = _mm256_add_epi32(sx0, sx1);
+        let mut sum = hsum256(_mm256_sub_epi32(acc, _mm256_slli_epi32::<1>(sx)));
+        if i < n {
+            sum = sum.wrapping_add(dot_i2i8_scalar(&w2[i >> 2..], &x[i..], n - i));
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_i2g {
+    use super::x86::{hsum256, unpack_i2_u8_32};
+    use std::arch::x86_64::*;
+
+    const GROUP: usize = 64;
+    const GROUP_BYTES: usize = 16;
+
+    /// # Safety
+    /// AVX2 required.
     #[target_feature(enable = "avx2")]
     pub unsafe fn dot_i2i8_g64_avx2(w2: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
         let mut acc = 0f32;
         let mut start = 0usize;
         let mut g = 0usize;
@@ -683,22 +1245,161 @@ mod x86_i2g {
             let len = GROUP.min(n - start);
             let base = g * GROUP_BYTES;
             let (d, sx) = if len == GROUP {
-                // A group is exactly two 32-element blocks, so the vector loop
-                // never straddles a group boundary and the per-group scale stays
-                // exact.
-                let (d0, s0) = block32(w2.as_ptr().add(base), x.as_ptr().add(start));
-                let (d1, s1) = block32(w2.as_ptr().add(base + 8), x.as_ptr().add(start + 32));
-                (hsum256(_mm256_add_epi32(d0, d1)), hsum256(_mm256_add_epi32(s0, s1)))
+                let w0 = unpack_i2_u8_32(w2.as_ptr().add(base), m2);
+                let w1 = unpack_i2_u8_32(w2.as_ptr().add(base + 8), m2);
+                let x0 = _mm256_loadu_si256(x.as_ptr().add(start) as *const __m256i);
+                let x1 = _mm256_loadu_si256(x.as_ptr().add(start + 32) as *const __m256i);
+                let d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16);
+                let d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones16);
+                let s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16);
+                let s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x1), ones16);
+                (
+                    hsum256(_mm256_add_epi32(d0, d1)),
+                    hsum256(_mm256_add_epi32(s0, s1)),
+                )
             } else {
-                // Ragged final group: fall back rather than masking. Integer
-                // sums are order-independent, so this is still bit-identical.
                 let mut d = 0i32;
                 let mut sxs = 0i32;
                 for k in 0..len {
                     let field = ((w2[base + (k >> 2)] >> (2 * (k & 3))) & 0x03) as i32;
                     let xv = x[start + k] as i32;
-                    d += field * xv;
-                    sxs += xv;
+                    d = d.wrapping_add(field * xv);
+                    sxs = sxs.wrapping_add(xv);
+                }
+                (d, sxs)
+            };
+            acc += scales[2 * g] * d as f32 + scales[2 * g + 1] * sx as f32;
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+
+    /// # Safety
+    /// AVX2 and AVX-VNNI required.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i2i8_g64_vnni(w2: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let ones = _mm256_set1_epi8(1);
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            let (d, sx) = if len == GROUP {
+                let w0 = unpack_i2_u8_32(w2.as_ptr().add(base), m2);
+                let w1 = unpack_i2_u8_32(w2.as_ptr().add(base + 8), m2);
+                let x0 = _mm256_loadu_si256(x.as_ptr().add(start) as *const __m256i);
+                let x1 = _mm256_loadu_si256(x.as_ptr().add(start + 32) as *const __m256i);
+                let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w0, x0);
+                let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w1, x1);
+                let s0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ones, x0);
+                let s1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ones, x1);
+                (
+                    hsum256(_mm256_add_epi32(d0, d1)),
+                    hsum256(_mm256_add_epi32(s0, s1)),
+                )
+            } else {
+                let mut d = 0i32;
+                let mut sxs = 0i32;
+                for k in 0..len {
+                    let field = ((w2[base + (k >> 2)] >> (2 * (k & 3))) & 0x03) as i32;
+                    let xv = x[start + k] as i32;
+                    d = d.wrapping_add(field * xv);
+                    sxs = sxs.wrapping_add(xv);
+                }
+                (d, sxs)
+            };
+            acc += scales[2 * g] * d as f32 + scales[2 * g + 1] * sx as f32;
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+
+    /// Affine int2-g64 via AVX-VNNI with hoisted `group_sx[g]` — single
+    /// `hsum256` per group, zero `Σx` work inside the weight loop.
+    ///
+    /// # Safety
+    /// AVX2 and AVX-VNNI required.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i2i8_g64_with_sx_vnni(
+        w2: &[u8],
+        x: &[i8],
+        group_sx: &[i32],
+        scales: &[f32],
+        n: usize,
+    ) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            let (d, sx) = if len == GROUP {
+                let w0 = unpack_i2_u8_32(w2.as_ptr().add(base), m2);
+                let w1 = unpack_i2_u8_32(w2.as_ptr().add(base + 8), m2);
+                let x0 = _mm256_loadu_si256(x.as_ptr().add(start) as *const __m256i);
+                let x1 = _mm256_loadu_si256(x.as_ptr().add(start + 32) as *const __m256i);
+                let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w0, x0);
+                let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), w1, x1);
+                (hsum256(_mm256_add_epi32(d0, d1)), group_sx[g])
+            } else {
+                let mut d = 0i32;
+                let mut sxs = 0i32;
+                for k in 0..len {
+                    let field = ((w2[base + (k >> 2)] >> (2 * (k & 3))) & 0x03) as i32;
+                    let xv = x[start + k] as i32;
+                    d = d.wrapping_add(field * xv);
+                    sxs = sxs.wrapping_add(xv);
+                }
+                (d, sxs)
+            };
+            acc += scales[2 * g] * d as f32 + scales[2 * g + 1] * sx as f32;
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+
+    /// Affine int2-g64 via AVX2 with hoisted `group_sx[g]`.
+    ///
+    /// # Safety
+    /// AVX2 required.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i2i8_g64_with_sx_avx2(
+        w2: &[u8],
+        x: &[i8],
+        group_sx: &[i32],
+        scales: &[f32],
+        n: usize,
+    ) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let ones16 = _mm256_set1_epi16(1);
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            let (d, sx) = if len == GROUP {
+                let w0 = unpack_i2_u8_32(w2.as_ptr().add(base), m2);
+                let w1 = unpack_i2_u8_32(w2.as_ptr().add(base + 8), m2);
+                let x0 = _mm256_loadu_si256(x.as_ptr().add(start) as *const __m256i);
+                let x1 = _mm256_loadu_si256(x.as_ptr().add(start + 32) as *const __m256i);
+                let d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w0, x0), ones16);
+                let d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w1, x1), ones16);
+                (hsum256(_mm256_add_epi32(d0, d1)), group_sx[g])
+            } else {
+                let mut d = 0i32;
+                let mut sxs = 0i32;
+                for k in 0..len {
+                    let field = ((w2[base + (k >> 2)] >> (2 * (k & 3))) & 0x03) as i32;
+                    let xv = x[start + k] as i32;
+                    d = d.wrapping_add(field * xv);
+                    sxs = sxs.wrapping_add(xv);
                 }
                 (d, sxs)
             };
@@ -710,161 +1411,474 @@ mod x86_i2g {
     }
 }
 
-/// int3-g64·int8 dot → f32 (colibrì's fmt 5).
-///
-/// Each 64-value group is 24 bytes — a 16-byte low plane holding bits 0-1 in the
-/// int2 layout, then an 8-byte high plane holding bit 2 one bit per value — plus
-/// one f32 scale. Values are stored biased `+4`, so they decode to `[-4, 3]`.
-///
-/// The integer dot is accumulated per group and scaled once, the same shape as
-/// [`dot_i4i8_grouped`]: per-group scales cannot be factored out of a single
-/// integer accumulator. colibrì has no int8-activation path for this format
-/// ("int3 has no IDOT in v1: int8 activations don't compose with per-group
-/// accumulation without a kernel restructure") — that restructure is what
-/// `dot_i4i8_grouped` already is here, so int3 composes with it for free.
-pub fn dot_i3i8_g64_scalar(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+#[cfg(target_arch = "x86_64")]
+mod x86_i3 {
+    use super::dot_i3i8_g64_scalar;
+    use super::x86::{hsum256, unpack_i2_u8_32};
+    use std::arch::x86_64::*;
+
     const GROUP: usize = 64;
     const LOW_BYTES: usize = 16;
     const GROUP_BYTES: usize = 24;
-    let mut acc = 0f32;
-    let mut start = 0usize;
-    let mut g = 0usize;
-    while start < n {
-        let len = GROUP.min(n - start);
-        let base = g * GROUP_BYTES;
-        let mut d = 0i32;
-        for k in 0..len {
-            let lo = w3[base + (k >> 2)];
-            let hi = w3[base + LOW_BYTES + (k >> 3)];
-            let low = ((lo >> (2 * (k & 3))) & 0x03) as i32;
-            let high = ((hi >> (k & 7)) & 0x01) as i32;
-            d += ((low | (high << 2)) - 4) * x[start + k] as i32;
-        }
-        acc += scales[g] * d as f32;
-        start += GROUP;
-        g += 1;
+
+    /// Unpack one 32-element half of a 3-bit g64 group into unsigned `[0, 7]`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn unpack_i3_u8_32(
+        w3_ptr: *const u8,
+        half_idx: usize,
+        m2: __m128i,
+        b4: __m256i,
+        bitmask: __m256i,
+        spread: __m256i,
+    ) -> __m256i {
+        let k = half_idx * 32;
+        let low = unpack_i2_u8_32(w3_ptr.add(k >> 2), m2);
+        let hp = w3_ptr.add(LOW_BYTES + (k >> 3)) as *const i32;
+        let bcast = _mm256_shuffle_epi8(_mm256_set1_epi32(hp.read_unaligned()), spread);
+        let isset = _mm256_cmpeq_epi8(_mm256_and_si256(bcast, bitmask), bitmask);
+        let high = _mm256_and_si256(isset, b4);
+        _mm256_or_si256(low, high)
     }
-    acc
+
+    /// int3-g64 via AVX2 bias-out trick: `(q - 4) · x = q · x - 4 · Σ x`.
+    /// Constants hoisted outside the group loop; 2 independent accumulators;
+    /// single `hsum256` per group.
+    ///
+    /// # Safety
+    /// Caller has verified AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i3i8_g64_avx2(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let b4 = _mm256_set1_epi8(4);
+        let ones8 = _mm256_set1_epi8(1);
+        let ones16 = _mm256_set1_epi16(1);
+        let bitmask = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64,
+            -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8,
+        );
+        let spread = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            if len == GROUP {
+                let wp = w3.as_ptr().add(base);
+                let xp = x.as_ptr().add(start);
+                let q0 = unpack_i3_u8_32(wp, 0, m2, b4, bitmask, spread);
+                let q1 = unpack_i3_u8_32(wp, 1, m2, b4, bitmask, spread);
+                let x0 = _mm256_loadu_si256(xp as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+                let d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0, x0), ones16);
+                let d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16);
+                let s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x0), ones16);
+                let s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, x1), ones16);
+                let d = hsum256(_mm256_sub_epi32(
+                    _mm256_add_epi32(d0, d1),
+                    _mm256_slli_epi32::<2>(_mm256_add_epi32(s0, s1)),
+                ));
+                acc += scales[g] * d as f32;
+            } else {
+                acc += dot_i3i8_g64_scalar(&w3[base..], &x[start..], &scales[g..g + 1], len);
+            }
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+
+    /// int3-g64 via AVX-VNNI `vpdpbusd` using bias-out: `(q - 4) · x = q · x - 4 · Σ x`.
+    /// Zero `sign_epi8`, hoisted constants, 2 accumulators, 1 `hsum256`/group.
+    ///
+    /// # Safety
+    /// Caller has verified AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i3i8_g64_vnni(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let b4 = _mm256_set1_epi8(4);
+        let ones = _mm256_set1_epi8(1);
+        let bitmask = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64,
+            -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8,
+        );
+        let spread = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            if len == GROUP {
+                let wp = w3.as_ptr().add(base);
+                let xp = x.as_ptr().add(start);
+                let q0 = unpack_i3_u8_32(wp, 0, m2, b4, bitmask, spread);
+                let q1 = unpack_i3_u8_32(wp, 1, m2, b4, bitmask, spread);
+                let x0 = _mm256_loadu_si256(xp as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+                let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q0, x0);
+                let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q1, x1);
+                let s0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ones, x0);
+                let s1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), ones, x1);
+                let d = hsum256(_mm256_sub_epi32(
+                    _mm256_add_epi32(d0, d1),
+                    _mm256_slli_epi32::<2>(_mm256_add_epi32(s0, s1)),
+                ));
+                acc += scales[g] * d as f32;
+            } else {
+                acc += dot_i3i8_g64_scalar(&w3[base..], &x[start..], &scales[g..g + 1], len);
+            }
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+
+    /// int3-g64 via AVX-VNNI with hoisted `group_sx[g]`.
+    ///
+    /// # Safety
+    /// Caller has verified AVX2 and AVX-VNNI.
+    #[target_feature(enable = "avx2,avxvnni")]
+    pub unsafe fn dot_i3i8_g64_with_sx_vnni(
+        w3: &[u8],
+        x: &[i8],
+        group_sx: &[i32],
+        scales: &[f32],
+        n: usize,
+    ) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let b4 = _mm256_set1_epi8(4);
+        let bitmask = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64,
+            -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8,
+        );
+        let spread = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            if len == GROUP {
+                let wp = w3.as_ptr().add(base);
+                let xp = x.as_ptr().add(start);
+                let q0 = unpack_i3_u8_32(wp, 0, m2, b4, bitmask, spread);
+                let q1 = unpack_i3_u8_32(wp, 1, m2, b4, bitmask, spread);
+                let x0 = _mm256_loadu_si256(xp as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+                let d0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q0, x0);
+                let d1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), q1, x1);
+                let d = hsum256(_mm256_add_epi32(d0, d1)).wrapping_sub(group_sx[g].wrapping_shl(2));
+                acc += scales[g] * d as f32;
+            } else {
+                acc += dot_i3i8_g64_scalar(&w3[base..], &x[start..], &scales[g..g + 1], len);
+            }
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+
+    /// int3-g64 via AVX2 with hoisted `group_sx[g]`.
+    ///
+    /// # Safety
+    /// Caller has verified AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn dot_i3i8_g64_with_sx_avx2(
+        w3: &[u8],
+        x: &[i8],
+        group_sx: &[i32],
+        scales: &[f32],
+        n: usize,
+    ) -> f32 {
+        let m2 = _mm_set1_epi8(0x03);
+        let b4 = _mm256_set1_epi8(4);
+        let ones16 = _mm256_set1_epi16(1);
+        let bitmask = _mm256_setr_epi8(
+            1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64,
+            -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8,
+        );
+        let spread = _mm256_setr_epi8(
+            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
+            3, 3, 3,
+        );
+        let mut acc = 0f32;
+        let mut start = 0usize;
+        let mut g = 0usize;
+        while start < n {
+            let len = GROUP.min(n - start);
+            let base = g * GROUP_BYTES;
+            if len == GROUP {
+                let wp = w3.as_ptr().add(base);
+                let xp = x.as_ptr().add(start);
+                let q0 = unpack_i3_u8_32(wp, 0, m2, b4, bitmask, spread);
+                let q1 = unpack_i3_u8_32(wp, 1, m2, b4, bitmask, spread);
+                let x0 = _mm256_loadu_si256(xp as *const __m256i);
+                let x1 = _mm256_loadu_si256(xp.add(32) as *const __m256i);
+                let d0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0, x0), ones16);
+                let d1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1, x1), ones16);
+                let d = hsum256(_mm256_add_epi32(d0, d1)).wrapping_sub(group_sx[g].wrapping_shl(2));
+                acc += scales[g] * d as f32;
+            } else {
+                acc += dot_i3i8_g64_scalar(&w3[base..], &x[start..], &scales[g..g + 1], len);
+            }
+            start += GROUP;
+            g += 1;
+        }
+        acc
+    }
+}
+
+/// Startup-initialized function-pointer dispatch table for x86_64. Every entry
+/// is a `#[inline(never)]` wrapper isolating `#[target_feature]` boundaries
+/// per `rust-lang/rust#116573` — zero feature detection inside hot loops.
+#[cfg(target_arch = "x86_64")]
+mod x86_dispatch {
+    use super::*;
+    use std::sync::OnceLock;
+
+    pub(super) struct Dispatch {
+        pub(super) sum_i8: fn(&[i8]) -> i32,
+        pub(super) dot_i8i8: fn(&[i8], &[i8], usize) -> i32,
+        pub(super) dot_i4i8: fn(&[u8], &[i8], usize) -> i32,
+        pub(super) dot_i4i8_grouped: fn(&[u8], &[i8], &[f32], usize, usize) -> f32,
+        pub(super) dot_i4i8_grouped_with_sx: fn(&[u8], &[i8], &[i32], &[f32], usize, usize) -> f32,
+        pub(super) dot_i2i8: fn(&[u8], &[i8], usize) -> i32,
+        pub(super) dot_i2i8_g64: fn(&[u8], &[i8], &[f32], usize) -> f32,
+        pub(super) dot_i2i8_g64_with_sx: fn(&[u8], &[i8], &[i32], &[f32], usize) -> f32,
+        pub(super) dot_i3i8_g64: fn(&[u8], &[i8], &[f32], usize) -> f32,
+        pub(super) dot_i3i8_g64_with_sx: fn(&[u8], &[i8], &[i32], &[f32], usize) -> f32,
+    }
+
+    #[inline(never)]
+    fn sum_i8_vnni_w(x: &[i8]) -> i32 {
+        unsafe { x86::sum_i8_vnni(x) }
+    }
+    #[inline(never)]
+    fn sum_i8_avx2_w(x: &[i8]) -> i32 {
+        unsafe { x86::sum_i8_avx2(x) }
+    }
+    #[inline(never)]
+    fn sum_i8_scalar_w(x: &[i8]) -> i32 {
+        sum_i8_scalar(x)
+    }
+
+    #[inline(never)]
+    fn dot_i8i8_vnni_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+        unsafe { x86::dot_i8i8_vnni(w, x, n) }
+    }
+    #[inline(never)]
+    fn dot_i8i8_avx2_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+        unsafe { x86::dot_i8i8_avx2(w, x, n) }
+    }
+    #[inline(never)]
+    fn dot_i8i8_scalar_w(w: &[i8], x: &[i8], n: usize) -> i32 {
+        dot_i8i8_scalar(w, x, n)
+    }
+
+    #[inline(never)]
+    fn dot_i4i8_vnni_w(w4: &[u8], x: &[i8], n: usize) -> i32 {
+        unsafe { x86::dot_i4i8_vnni(w4, x, n) }
+    }
+    #[inline(never)]
+    fn dot_i4i8_avx2_w(w4: &[u8], x: &[i8], n: usize) -> i32 {
+        unsafe { x86::dot_i4i8_avx2(w4, x, n) }
+    }
+    #[inline(never)]
+    fn dot_i4i8_scalar_w(w4: &[u8], x: &[i8], n: usize) -> i32 {
+        dot_i4i8_scalar(w4, x, n)
+    }
+
+    #[inline(never)]
+    fn dot_i4i8_grouped_vnni_w(w4: &[u8], x: &[i8], s: &[f32], n: usize, gs: usize) -> f32 {
+        unsafe { x86::dot_i4i8_grouped_vnni(w4, x, s, n, gs) }
+    }
+    #[inline(never)]
+    fn dot_i4i8_grouped_avx2_w(w4: &[u8], x: &[i8], s: &[f32], n: usize, gs: usize) -> f32 {
+        unsafe { x86::dot_i4i8_grouped_avx2(w4, x, s, n, gs) }
+    }
+    #[inline(never)]
+    fn dot_i4i8_grouped_scalar_w(w4: &[u8], x: &[i8], s: &[f32], n: usize, gs: usize) -> f32 {
+        dot_i4i8_grouped_scalar(w4, x, s, n, gs)
+    }
+
+    #[inline(never)]
+    fn dot_i4i8_grouped_sx_vnni_w(
+        w4: &[u8],
+        x: &[i8],
+        gsx: &[i32],
+        s: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        unsafe { x86::dot_i4i8_grouped_with_sx_vnni(w4, x, gsx, s, n, gs) }
+    }
+    #[inline(never)]
+    fn dot_i4i8_grouped_sx_avx2_w(
+        w4: &[u8],
+        x: &[i8],
+        gsx: &[i32],
+        s: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        unsafe { x86::dot_i4i8_grouped_with_sx_avx2(w4, x, gsx, s, n, gs) }
+    }
+    #[inline(never)]
+    fn dot_i4i8_grouped_sx_scalar_w(
+        w4: &[u8],
+        x: &[i8],
+        _gsx: &[i32],
+        s: &[f32],
+        n: usize,
+        gs: usize,
+    ) -> f32 {
+        dot_i4i8_grouped_scalar(w4, x, s, n, gs)
+    }
+
+    #[inline(never)]
+    fn dot_i2i8_vnni_w(w2: &[u8], x: &[i8], n: usize) -> i32 {
+        unsafe { x86::dot_i2i8_vnni(w2, x, n) }
+    }
+    #[inline(never)]
+    fn dot_i2i8_avx2_w(w2: &[u8], x: &[i8], n: usize) -> i32 {
+        unsafe { x86::dot_i2i8_avx2(w2, x, n) }
+    }
+    #[inline(never)]
+    fn dot_i2i8_scalar_w(w2: &[u8], x: &[i8], n: usize) -> i32 {
+        dot_i2i8_scalar(w2, x, n)
+    }
+
+    #[inline(never)]
+    fn dot_i2i8_g64_vnni_w(w2: &[u8], x: &[i8], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i2g::dot_i2i8_g64_vnni(w2, x, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i2i8_g64_avx2_w(w2: &[u8], x: &[i8], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i2g::dot_i2i8_g64_avx2(w2, x, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i2i8_g64_scalar_w(w2: &[u8], x: &[i8], s: &[f32], n: usize) -> f32 {
+        dot_i2i8_g64_scalar(w2, x, s, n)
+    }
+
+    #[inline(never)]
+    fn dot_i2i8_g64_sx_vnni_w(w2: &[u8], x: &[i8], gsx: &[i32], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i2g::dot_i2i8_g64_with_sx_vnni(w2, x, gsx, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i2i8_g64_sx_avx2_w(w2: &[u8], x: &[i8], gsx: &[i32], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i2g::dot_i2i8_g64_with_sx_avx2(w2, x, gsx, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i2i8_g64_sx_scalar_w(w2: &[u8], x: &[i8], _gsx: &[i32], s: &[f32], n: usize) -> f32 {
+        dot_i2i8_g64_scalar(w2, x, s, n)
+    }
+
+    #[inline(never)]
+    fn dot_i3i8_g64_vnni_w(w3: &[u8], x: &[i8], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i3::dot_i3i8_g64_vnni(w3, x, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i3i8_g64_avx2_w(w3: &[u8], x: &[i8], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i3::dot_i3i8_g64_avx2(w3, x, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i3i8_g64_scalar_w(w3: &[u8], x: &[i8], s: &[f32], n: usize) -> f32 {
+        dot_i3i8_g64_scalar(w3, x, s, n)
+    }
+
+    #[inline(never)]
+    fn dot_i3i8_g64_sx_vnni_w(w3: &[u8], x: &[i8], gsx: &[i32], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i3::dot_i3i8_g64_with_sx_vnni(w3, x, gsx, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i3i8_g64_sx_avx2_w(w3: &[u8], x: &[i8], gsx: &[i32], s: &[f32], n: usize) -> f32 {
+        unsafe { x86_i3::dot_i3i8_g64_with_sx_avx2(w3, x, gsx, s, n) }
+    }
+    #[inline(never)]
+    fn dot_i3i8_g64_sx_scalar_w(w3: &[u8], x: &[i8], _gsx: &[i32], s: &[f32], n: usize) -> f32 {
+        dot_i3i8_g64_scalar(w3, x, s, n)
+    }
+
+    #[inline]
+    pub(super) fn table() -> &'static Dispatch {
+        static TABLE: OnceLock<Dispatch> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let has_avx2 = std::is_x86_feature_detected!("avx2");
+            let has_vnni = has_avx2 && std::is_x86_feature_detected!("avxvnni");
+            if has_vnni {
+                Dispatch {
+                    sum_i8: sum_i8_vnni_w,
+                    dot_i8i8: dot_i8i8_vnni_w,
+                    dot_i4i8: dot_i4i8_vnni_w,
+                    dot_i4i8_grouped: dot_i4i8_grouped_vnni_w,
+                    dot_i4i8_grouped_with_sx: dot_i4i8_grouped_sx_vnni_w,
+                    dot_i2i8: dot_i2i8_vnni_w,
+                    dot_i2i8_g64: dot_i2i8_g64_vnni_w,
+                    dot_i2i8_g64_with_sx: dot_i2i8_g64_sx_vnni_w,
+                    dot_i3i8_g64: dot_i3i8_g64_vnni_w,
+                    dot_i3i8_g64_with_sx: dot_i3i8_g64_sx_vnni_w,
+                }
+            } else if has_avx2 {
+                Dispatch {
+                    sum_i8: sum_i8_avx2_w,
+                    dot_i8i8: dot_i8i8_avx2_w,
+                    dot_i4i8: dot_i4i8_avx2_w,
+                    dot_i4i8_grouped: dot_i4i8_grouped_avx2_w,
+                    dot_i4i8_grouped_with_sx: dot_i4i8_grouped_sx_avx2_w,
+                    dot_i2i8: dot_i2i8_avx2_w,
+                    dot_i2i8_g64: dot_i2i8_g64_avx2_w,
+                    dot_i2i8_g64_with_sx: dot_i2i8_g64_sx_avx2_w,
+                    dot_i3i8_g64: dot_i3i8_g64_avx2_w,
+                    dot_i3i8_g64_with_sx: dot_i3i8_g64_sx_avx2_w,
+                }
+            } else {
+                Dispatch {
+                    sum_i8: sum_i8_scalar_w,
+                    dot_i8i8: dot_i8i8_scalar_w,
+                    dot_i4i8: dot_i4i8_scalar_w,
+                    dot_i4i8_grouped: dot_i4i8_grouped_scalar_w,
+                    dot_i4i8_grouped_with_sx: dot_i4i8_grouped_sx_scalar_w,
+                    dot_i2i8: dot_i2i8_scalar_w,
+                    dot_i2i8_g64: dot_i2i8_g64_scalar_w,
+                    dot_i2i8_g64_with_sx: dot_i2i8_g64_sx_scalar_w,
+                    dot_i3i8_g64: dot_i3i8_g64_scalar_w,
+                    dot_i3i8_g64_with_sx: dot_i3i8_g64_sx_scalar_w,
+                }
+            }
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn int2_g64_avx2_matches_scalar() {
-        // Same contract as int3-g64 below: the scalar kernel is the reference
-        // and the SIMD variant must equal it bit-for-bit, not within a
-        // tolerance. Both integer accumulators are exact and the two float
-        // multiplies happen in the same order, so equality is achievable.
-        //
-        // Packing is done here rather than through `quant_i2_g64`, so this pits
-        // the two kernels against each other rather than against a shared
-        // producer bug.
-        fn pack(codes: &[u8]) -> Vec<u8> {
-            let ng = codes.len().div_ceil(64);
-            let mut q = vec![0u8; ng * 16];
-            for (k, &u) in codes.iter().enumerate() {
-                let (g, j) = (k / 64, k % 64);
-                q[g * 16 + (j >> 2)] |= (u & 0x03) << (2 * (j & 3));
-            }
-            q
-        }
-        // Widths that exercise a whole group, several groups, and every ragged
-        // remainder class around the 32-element vector block.
-        for n in [64usize, 128, 192, 200, 63, 65, 32, 31, 1] {
-            let codes: Vec<u8> = (0..n).map(|k| (k * 7 % 4) as u8).collect();
-            let q = pack(&codes);
-            let ng = n.div_ceil(64);
-            // Interleaved [scale, zero]; zeros deliberately non-zero and signed,
-            // since a zero-point of 0 would hide the whole Σx term.
-            let sc: Vec<f32> = (0..ng)
-                .flat_map(|g| [0.125 + g as f32 * 0.5, -0.75 + g as f32 * 0.25])
-                .collect();
-            // Activations spanning the i8 extremes: the Σx accumulator is where
-            // a saturating or unsigned mistake would show up.
-            let x: Vec<i8> = (0..n).map(|k| ((((k * 37) % 255) as i32) - 128) as i8).collect();
-            let want = dot_i2i8_g64_scalar(&q, &x, &sc, n);
-            let got = dot_i2i8_g64(&q, &x, &sc, n);
-            assert_eq!(want.to_bits(), got.to_bits(), "n={n}: avx2 must be bit-identical to scalar");
-        }
-    }
-
-    #[test]
-    fn int2_g64_dot_matches_dequantized_reference() {
-        // The kernel and the container decoder must agree: quantize, then check
-        // the kernel against a plain f32 dot over what `QtView` says the bytes
-        // mean. This is the pairing that would catch a bias or ordering mismatch
-        // between producer and consumer, which no kernel-vs-kernel test can see.
-        let n = 128usize;
-        let codes: Vec<u8> = (0..n).map(|k| (k * 3 % 4) as u8).collect();
-        let ng = n.div_ceil(64);
-        let mut q = vec![0u8; ng * 16];
-        for (k, &u) in codes.iter().enumerate() {
-            q[(k / 64) * 16 + ((k % 64) >> 2)] |= (u & 0x03) << (2 * ((k % 64) & 3));
-        }
-        let sc: Vec<f32> = (0..ng).flat_map(|g| [0.5 + g as f32, -1.25 * (g + 1) as f32]).collect();
-        let x: Vec<i8> = (0..n).map(|k| ((k % 17) as i32 - 8) as i8).collect();
-
-        let mut want = 0f64;
-        for k in 0..n {
-            let g = k / 64;
-            let w = codes[k] as f64 * sc[2 * g] as f64 + sc[2 * g + 1] as f64;
-            want += w * x[k] as f64;
-        }
-        let got = dot_i2i8_g64(&q, &x, &sc, n) as f64;
-        assert!((got - want).abs() < 1e-3, "kernel {got} vs dequantized reference {want}");
-    }
-
-    #[test]
-    fn int3_g64_avx2_matches_scalar() {
-        // Every format here ships a scalar reference and a SIMD variant checked
-        // bit-for-bit against it (docs/testing-and-quality.md). int3 shipped with
-        // only the scalar half, so an int3 checkpoint computed slower than the
-        // int4 it replaced. The per-group integer dot is exact in both paths, so
-        // equality here is bit-equality, not a tolerance.
-        //
-        // The packing is done here rather than via the encoder, so this tests the
-        // two kernels against each other and not against a shared producer bug.
-        fn pack(codes: &[u8]) -> Vec<u8> {
-            let ng = codes.len().div_ceil(64);
-            let mut q = vec![0u8; ng * 24];
-            for (k, &u) in codes.iter().enumerate() {
-                let (g, j) = (k / 64, k % 64);
-                let base = g * 24;
-                q[base + (j >> 2)] |= (u & 0x03) << (2 * (j & 3));
-                q[base + 16 + (j >> 3)] |= ((u >> 2) & 0x01) << (j & 7);
-            }
-            q
-        }
-        for n in [64usize, 128, 200, 63, 65, 32] {
-            // every code in [0,7] appears, so both planes vary
-            let codes: Vec<u8> = (0..n).map(|k| (k * 5 % 8) as u8).collect();
-            let q = pack(&codes);
-            let ng = n.div_ceil(64);
-            let sc: Vec<f32> = (0..ng).map(|g| 0.125 + g as f32 * 0.5).collect();
-            let x: Vec<i8> = (0..n).map(|k| ((k * 53 % 255) as i32 - 127) as i8).collect();
-            let want = dot_i3i8_g64_scalar(&q, &x, &sc, n);
-            let got = dot_i3i8_g64(&q, &x, &sc, n);
-            assert_eq!(want.to_bits(), got.to_bits(), "n={n}: SIMD path diverged from the reference");
-        }
-    }
-
     use super::*;
 
-    // Deterministic LCG so tests need no rng crate and no Date/random.
     struct Lcg(u64);
     impl Lcg {
         fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0
         }
         fn i8_full(&mut self) -> i8 {
             (self.next() >> 33) as i8
         }
-        fn i8_127(&mut self) -> i8 {
-            ((self.next() >> 33) as i32 % 255 - 127) as i8
-        }
         fn nib(&mut self) -> i32 {
-            (self.next() >> 40) as i32 % 16 - 8 // [-8,7]
+            (self.next() >> 40) as i32 % 16 - 8
         }
     }
 
@@ -882,117 +1896,106 @@ mod tests {
         out
     }
 
-    // Lengths chosen to exercise the SIMD body plus every tail remainder.
-    const LENS: [usize; 12] = [1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 100, 257];
+    const LENS: [usize; 14] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 100, 128, 257];
 
     #[test]
-    fn i8_simd_matches_scalar() {
+    fn i8_neg128_times_neg128_and_signed_extremes() {
+        // Explicit public-API regression test for the old sign_epi8 bug where
+        // w == -128 && x == -128 (and w < 0 && x == -128) yielded the wrong sign
+        // or saturated maddubs_epi16.
+        for n in [1usize, 16, 32, 33, 64, 128, 257] {
+            let w_all = vec![-128i8; n];
+            let x_all = vec![-128i8; n];
+            let want = n as i32 * 16_384;
+            assert_eq!(dot_i8i8_scalar(&w_all, &x_all, n), want);
+            assert_eq!(dot_i8i8(&w_all, &x_all, n), want, "dispatch -128*-128 n={n}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { x86::dot_i8i8_avx2(&w_all, &x_all, n) },
+                        want,
+                        "avx2 -128*-128 n={n}"
+                    );
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(
+                        unsafe { x86::dot_i8i8_vnni(&w_all, &x_all, n) },
+                        want,
+                        "vnni -128*-128 n={n}"
+                    );
+                }
+            }
+
+            let w_neg = vec![-5i8; n];
+            let want_neg = n as i32 * 640;
+            assert_eq!(dot_i8i8(&w_neg, &x_all, n), want_neg, "dispatch -5*-128 n={n}");
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { x86::dot_i8i8_avx2(&w_neg, &x_all, n) },
+                        want_neg,
+                        "avx2 -5*-128 n={n}"
+                    );
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(
+                        unsafe { x86::dot_i8i8_vnni(&w_neg, &x_all, n) },
+                        want_neg,
+                        "vnni -5*-128 n={n}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn i8_simd_matches_scalar_full_range() {
         let mut rng = Lcg(0x1234_5678);
         for &n in &LENS {
             let w: Vec<i8> = (0..n).map(|_| rng.i8_full()).collect();
-            let x: Vec<i8> = (0..n).map(|_| rng.i8_127()).collect();
+            let x: Vec<i8> = (0..n).map(|_| rng.i8_full()).collect();
             let reference = dot_i8i8_scalar(&w, &x, n);
             #[cfg(target_arch = "x86_64")]
             {
                 if std::is_x86_feature_detected!("avx2") {
                     assert_eq!(unsafe { x86::dot_i8i8_avx2(&w, &x, n) }, reference, "avx2 n={n}");
+                    assert_eq!(unsafe { x86::sum_i8_avx2(&x) }, sum_i8_scalar(&x), "sum avx2 n={n}");
                 }
-                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni") {
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
                     assert_eq!(unsafe { x86::dot_i8i8_vnni(&w, &x, n) }, reference, "vnni n={n}");
+                    assert_eq!(unsafe { x86::sum_i8_vnni(&x) }, sum_i8_scalar(&x), "sum vnni n={n}");
                 }
             }
             #[cfg(target_arch = "aarch64")]
             {
-                // Both ARM kernels, not just the one dispatch picks: a box
-                // without `dotprod` runs the `smull` path and nothing else would
-                // ever check it.
                 if std::arch::is_aarch64_feature_detected!("neon") {
                     assert_eq!(unsafe { aarch64::dot_i8i8_neon(&w, &x, n) }, reference, "neon n={n}");
                 }
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    assert_eq!(unsafe { aarch64::dot_i8i8_dotprod(&w, &x, n) }, reference, "sdot n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i8i8_dotprod(&w, &x, n) },
+                        reference,
+                        "sdot n={n}"
+                    );
                 }
             }
             assert_eq!(dot_i8i8(&w, &x, n), reference, "dispatch n={n}");
+            assert_eq!(sum_i8(&x), sum_i8_scalar(&x), "sum dispatch n={n}");
         }
     }
 
     #[test]
-    fn i4_grouped_scalar_matches_dispatch_and_hand() {
-        let mut rng = Lcg(0xdead_beef);
-        // (n, gs) pairs: exact multiples and ragged tails, gs>n, single group.
-        for &(n, gs) in &[(32usize, 16usize), (96, 32), (128, 128), (70, 16), (10, 16), (256, 64)] {
-            let vals: Vec<i32> = (0..n).map(|_| rng.nib()).collect();
-            let w4 = pack_i4(&vals);
-            let x: Vec<i8> = (0..n).map(|_| rng.i8_127()).collect();
-            let ng = n.div_ceil(gs);
-            let scales: Vec<f32> = (0..ng).map(|g| 0.01 + 0.05 * g as f32).collect();
-
-            // hand reference: Σ_g scale[g] · Σ_{i in g} val[i]·x[i]
-            let mut hand = 0f32;
-            for (g, &scale) in scales.iter().enumerate().take(ng) {
-                let (s, e) = (g * gs, ((g + 1) * gs).min(n));
-                let d: i32 = (s..e).map(|i| vals[i] * x[i] as i32).sum();
-                hand += scale * d as f32;
-            }
-            let scal = dot_i4i8_grouped_scalar(&w4, &x, &scales, n, gs);
-            let disp = dot_i4i8_grouped(&w4, &x, &scales, n, gs);
-            assert_eq!(scal, hand, "grouped scalar n={n} gs={gs}");
-            assert_eq!(disp, scal, "grouped dispatch==scalar n={n} gs={gs}");
-        }
-    }
-
-    #[test]
-    fn i2_scalar_matches_hand() {
-        let mut rng = Lcg(0x2222_2222);
-        for &n in &LENS {
-            let vals: Vec<i32> = (0..n).map(|_| (rng.next() >> 40) as i32 % 4 - 2).collect(); // [-2,1]
-            // pack 4 fields/byte, field i in bits [2*(i&3) .. +2)
-            let mut w2 = vec![0u8; n.div_ceil(4)];
-            for (i, &v) in vals.iter().enumerate() {
-                w2[i >> 2] |= (((v + 2) as u8) & 0x03) << (2 * (i & 3));
-            }
-            let x: Vec<i8> = (0..n).map(|_| rng.i8_127()).collect();
-            let hand: i32 = vals.iter().zip(&x).map(|(&v, &xi)| v * xi as i32).sum();
-            assert_eq!(dot_i2i8_scalar(&w2, &x, n), hand, "int2 n={n}");
-        }
-    }
-
-    #[test]
-    fn i2_simd_matches_scalar() {
-        let mut rng = Lcg(0x1357_2468);
-        for &n in &LENS {
-            let vals: Vec<i32> = (0..n).map(|_| (rng.next() >> 40) as i32 % 4 - 2).collect(); // [-2,1]
-            let mut w2 = vec![0u8; n.div_ceil(4)];
-            for (i, &v) in vals.iter().enumerate() {
-                w2[i >> 2] |= (((v + 2) as u8) & 0x03) << (2 * (i & 3));
-            }
-            let x: Vec<i8> = (0..n).map(|_| rng.i8_127()).collect();
-            let reference = dot_i2i8_scalar(&w2, &x, n);
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::is_x86_feature_detected!("avx2") {
-                    assert_eq!(unsafe { x86::dot_i2i8_avx2(&w2, &x, n) }, reference, "avx2 i2 n={n}");
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    assert_eq!(unsafe { aarch64::dot_i2i8_dotprod(&w2, &x, n) }, reference, "sdot i2 n={n}");
-                }
-            }
-            assert_eq!(dot_i2i8(&w2, &x, n), reference, "dispatch i2 n={n}");
-        }
-    }
-
-    #[test]
-    fn i4_simd_matches_scalar() {
+    fn i4_simd_matches_scalar_full_range() {
         let mut rng = Lcg(0x9e37_79b9);
         for &n in &LENS {
             let vals: Vec<i32> = (0..n).map(|_| rng.nib()).collect();
             let w4 = pack_i4(&vals);
-            let x: Vec<i8> = (0..n).map(|_| rng.i8_127()).collect();
-            // scalar sanity: unpack must reproduce the packed values
+            let x: Vec<i8> = (0..n).map(|_| rng.i8_full()).collect();
             let reference = dot_i4i8_scalar(&w4, &x, n);
             let hand: i32 = vals.iter().zip(&x).map(|(&v, &xi)| v * xi as i32).sum();
             assert_eq!(reference, hand, "pack/unpack n={n}");
@@ -1001,6 +2004,10 @@ mod tests {
                 if std::is_x86_feature_detected!("avx2") {
                     assert_eq!(unsafe { x86::dot_i4i8_avx2(&w4, &x, n) }, reference, "avx2 i4 n={n}");
                 }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(unsafe { x86::dot_i4i8_vnni(&w4, &x, n) }, reference, "vnni i4 n={n}");
+                }
             }
             #[cfg(target_arch = "aarch64")]
             {
@@ -1008,129 +2015,284 @@ mod tests {
                     assert_eq!(unsafe { aarch64::dot_i4i8_neon(&w4, &x, n) }, reference, "neon i4 n={n}");
                 }
                 if std::arch::is_aarch64_feature_detected!("dotprod") {
-                    assert_eq!(unsafe { aarch64::dot_i4i8_dotprod(&w4, &x, n) }, reference, "sdot i4 n={n}");
+                    assert_eq!(
+                        unsafe { aarch64::dot_i4i8_dotprod(&w4, &x, n) },
+                        reference,
+                        "sdot i4 n={n}"
+                    );
                 }
             }
             assert_eq!(dot_i4i8(&w4, &x, n), reference, "dispatch i4 n={n}");
         }
-    }
-}
-
-/// int3-g64·int8 dot → f32, using the best available inner kernel.
-///
-/// Bit-identical to [`dot_i3i8_g64_scalar`]: the per-group integer dot is exact
-/// in both paths (no float rounding until the per-group scale multiply, which is
-/// applied in the same order), so the SIMD path is a speed change only. Gated by
-/// `int3_g64_avx2_matches_scalar`.
-pub fn dot_i3i8_g64(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
-    let groups = n.div_ceil(64);
-    let tail = n % 64;
-    let tail_bytes = if tail == 0 { 0 } else { 16 + tail.div_ceil(8) };
-    let w3 = &w3[..(n / 64) * 24 + tail_bytes];
-    let x = &x[..n];
-    let scales = &scales[..groups];
-    #[cfg(target_arch = "x86_64")]
-    {
-        // SAFETY: the avx2 kernel is only called after detecting avx2 at runtime.
-        if std::is_x86_feature_detected!("avx2") {
-            return unsafe { x86_i3::dot_i3i8_g64_avx2(w3, x, scales, n) };
+        // Extreme nibble/x combinations: q=0, q=15, x=-128, x=127.
+        for q in [0i32, 15] {
+            for xv in [-128i8, 127] {
+                let vals = vec![q - 8; 137];
+                let w4 = pack_i4(&vals);
+                let x = vec![xv; 137];
+                let want = 137 * (q - 8) * xv as i32;
+                assert_eq!(dot_i4i8(&w4, &x, 137), want);
+            }
         }
     }
-    dot_i3i8_g64_scalar(w3, x, scales, n)
-}
 
-#[cfg(target_arch = "x86_64")]
-mod x86_i3 {
-    use super::dot_i3i8_g64_scalar;
-    use super::x86::hsum256;
-    use std::arch::x86_64::*;
+    #[test]
+    fn i4_grouped_guards_gs_zero_and_odd_gs() {
+        let vals: Vec<i32> = (0..75).map(|i| (i * 5 % 16) - 8).collect();
+        let w4 = pack_i4(&vals);
+        let x: Vec<i8> = (0..75).map(|i| ((i * 29 % 256) as i32 - 128) as i8).collect();
+        let scales = vec![0.25f32; 75];
 
-    const GROUP: usize = 64;
-    const LOW_BYTES: usize = 16;
-    const GROUP_BYTES: usize = 24;
-
-    /// One full 64-value group as two 32-value halves.
-    ///
-    /// The low plane is byte-for-byte the int2 layout, so its unpack is the same
-    /// shuffle `dot_i2i8_avx2` uses. The high plane is one bit per value: four
-    /// bytes cover 32 values, so each source byte is broadcast across eight lanes
-    /// and tested against a per-lane bit mask, yielding 4 where the bit is set.
-    /// `low | high` reproduces the biased `[0,7]` code, and subtracting 4 gives
-    /// the stored `[-4,3]`.
-    ///
-    /// # Safety
-    /// Caller has verified AVX2. `w3` must hold a whole 24-byte group at `base`
-    /// and `x` 64 readable elements at `xoff`.
-    #[target_feature(enable = "avx2")]
-    unsafe fn group_dot(w3: &[u8], base: usize, x: &[i8], xoff: usize) -> i32 {
-        let m2 = _mm_set1_epi8(0x03);
-        let b4 = _mm256_set1_epi8(4);
-        let ones = _mm256_set1_epi16(1);
-        let bitmask = _mm256_setr_epi8(
-            1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8, 1, 2, 4, 8, 16, 32, 64,
-            -128i8, 1, 2, 4, 8, 16, 32, 64, -128i8,
+        // gs == 0 must return 0.0 instead of looping forever.
+        assert_eq!(dot_i4i8_grouped_scalar(&w4, &x, &scales, 75, 0).to_bits(), 0.0f32.to_bits());
+        assert_eq!(dot_i4i8_grouped(&w4, &x, &scales, 75, 0).to_bits(), 0.0f32.to_bits());
+        assert_eq!(
+            dot_i4i8_grouped_with_sx(&w4, &x, &[], &scales, 75, 0).to_bits(),
+            0.0f32.to_bits()
         );
-        // byte k of the shuffle result takes source byte k/8, per 128-bit lane
-        let spread = _mm256_setr_epi8(
-            0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3,
-            3, 3, 3,
-        );
-        let mut acc = _mm256_setzero_si256();
-        for half in 0..2 {
-            let k = half * 32; // first value of this half within the group
-            // low plane: 8 bytes = 32 two-bit fields, identical to int2
-            let by = _mm_loadl_epi64(w3.as_ptr().add(base + (k >> 2)) as *const __m128i);
-            let f0 = _mm_and_si128(by, m2);
-            let f1 = _mm_and_si128(_mm_srli_epi16::<2>(by), m2);
-            let f2 = _mm_and_si128(_mm_srli_epi16::<4>(by), m2);
-            let f3 = _mm_and_si128(_mm_srli_epi16::<6>(by), m2);
-            let lo01 = _mm_unpacklo_epi8(f0, f1);
-            let lo23 = _mm_unpacklo_epi8(f2, f3);
-            let r_lo = _mm_unpacklo_epi16(lo01, lo23);
-            let r_hi = _mm_unpackhi_epi16(lo01, lo23);
-            let low = _mm256_set_m128i(r_hi, r_lo);
 
-            // high plane: 4 bytes = 32 single bits
-            let hp = w3.as_ptr().add(base + LOW_BYTES + (k >> 3)) as *const i32;
-            let bcast = _mm256_shuffle_epi8(_mm256_set1_epi32(hp.read_unaligned()), spread);
-            let isset = _mm256_cmpeq_epi8(_mm256_and_si256(bcast, bitmask), bitmask);
-            let high = _mm256_and_si256(isset, b4);
-
-            let wv = _mm256_sub_epi8(_mm256_or_si256(low, high), b4); // → [-4,3]
-            let xv = _mm256_loadu_si256(x.as_ptr().add(xoff + k) as *const __m256i);
-            let p = _mm256_maddubs_epi16(_mm256_sign_epi8(wv, wv), _mm256_sign_epi8(xv, wv));
-            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+        // Odd gs must preserve nibble parity across group boundaries.
+        for gs in [1usize, 3, 7, 15, 33] {
+            let ng = 75usize.div_ceil(gs);
+            let sc: Vec<f32> = (0..ng).map(|g| 0.03 + 0.07 * g as f32).collect();
+            let mut hand = 0f32;
+            for (g, &scale) in sc.iter().enumerate() {
+                let (s, e) = (g * gs, ((g + 1) * gs).min(75));
+                let d: i32 = (s..e).map(|i| vals[i] * x[i] as i32).sum();
+                hand += scale * d as f32;
+            }
+            assert_eq!(dot_i4i8_grouped_scalar(&w4, &x, &sc, 75, gs).to_bits(), hand.to_bits());
+            assert_eq!(dot_i4i8_grouped(&w4, &x, &sc, 75, gs).to_bits(), hand.to_bits());
+            assert_eq!(
+                dot_i4i8_grouped_with_sx(&w4, &x, &[], &sc, 75, gs).to_bits(),
+                hand.to_bits()
+            );
         }
-        hsum256(acc)
     }
 
-    /// # Safety
-    /// Caller has verified AVX2.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn dot_i3i8_g64_avx2(w3: &[u8], x: &[i8], scales: &[f32], n: usize) -> f32 {
-        let mut acc = 0f32;
-        let mut start = 0usize;
-        let mut g = 0usize;
-        while start < n {
-            let len = GROUP.min(n - start);
-            let base = g * GROUP_BYTES;
-            // Only whole groups vectorize; a ragged final group falls back to the
-            // reference, which is the same arithmetic.
-            let d = if len == GROUP {
-                group_dot(w3, base, x, start)
-            } else {
-                let tail = dot_i3i8_g64_scalar(&w3[base..], &x[start..], &scales[g..g + 1], len);
-                // `dot_i3i8_g64_scalar` already applied the scale; undo the double-apply
-                // by accumulating it directly and skipping the multiply below.
-                acc += tail;
-                start += GROUP;
-                g += 1;
-                continue;
-            };
-            acc += scales[g] * d as f32;
-            start += GROUP;
-            g += 1;
+    #[test]
+    fn i4_grouped_simd_and_with_sx_match_scalar() {
+        let mut rng = Lcg(0xdead_beef);
+        for &(n, gs) in &[
+            (0usize, 32usize),
+            (32, 16),
+            (96, 32),
+            (128, 128),
+            (70, 16),
+            (10, 16),
+            (256, 64),
+            (260, 128),
+            (192, 64),
+        ] {
+            let vals: Vec<i32> = (0..n).map(|_| rng.nib()).collect();
+            let w4 = pack_i4(&vals);
+            let x: Vec<i8> = (0..n).map(|_| rng.i8_full()).collect();
+            let ng = if n == 0 { 0 } else { n.div_ceil(gs) };
+            let scales: Vec<f32> = (0..ng).map(|g| 0.01 + 0.05 * g as f32).collect();
+            let mut gsx = vec![0i32; ng];
+            sum_i8_groups(&x, gs, &mut gsx);
+            let want = dot_i4i8_grouped_scalar(&w4, &x, &scales, n, gs);
+            assert_eq!(dot_i4i8_grouped(&w4, &x, &scales, n, gs).to_bits(), want.to_bits());
+            assert_eq!(
+                dot_i4i8_grouped_with_sx(&w4, &x, &gsx, &scales, n, gs).to_bits(),
+                want.to_bits()
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { x86::dot_i4i8_grouped_avx2(&w4, &x, &scales, n, gs) }.to_bits(),
+                        want.to_bits()
+                    );
+                    assert_eq!(
+                        unsafe { x86::dot_i4i8_grouped_with_sx_avx2(&w4, &x, &gsx, &scales, n, gs) }
+                            .to_bits(),
+                        want.to_bits()
+                    );
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(
+                        unsafe { x86::dot_i4i8_grouped_vnni(&w4, &x, &scales, n, gs) }.to_bits(),
+                        want.to_bits()
+                    );
+                    assert_eq!(
+                        unsafe { x86::dot_i4i8_grouped_with_sx_vnni(&w4, &x, &gsx, &scales, n, gs) }
+                            .to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
         }
-        acc
+    }
+
+    #[test]
+    fn i2_simd_matches_scalar_full_range() {
+        let mut rng = Lcg(0x1357_2468);
+        for &n in &LENS {
+            let vals: Vec<i32> = (0..n).map(|_| (rng.next() >> 40) as i32 % 4 - 2).collect();
+            let mut w2 = vec![0u8; n.div_ceil(4)];
+            for (i, &v) in vals.iter().enumerate() {
+                w2[i >> 2] |= (((v + 2) as u8) & 0x03) << (2 * (i & 3));
+            }
+            let x: Vec<i8> = (0..n).map(|_| rng.i8_full()).collect();
+            let reference = dot_i2i8_scalar(&w2, &x, n);
+            let hand: i32 = vals.iter().zip(&x).map(|(&v, &xi)| v * xi as i32).sum();
+            assert_eq!(reference, hand);
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(unsafe { x86::dot_i2i8_avx2(&w2, &x, n) }, reference, "avx2 i2 n={n}");
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(unsafe { x86::dot_i2i8_vnni(&w2, &x, n) }, reference, "vnni i2 n={n}");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    assert_eq!(
+                        unsafe { aarch64::dot_i2i8_dotprod(&w2, &x, n) },
+                        reference,
+                        "sdot i2 n={n}"
+                    );
+                }
+            }
+            assert_eq!(dot_i2i8(&w2, &x, n), reference, "dispatch i2 n={n}");
+        }
+    }
+
+    #[test]
+    fn int2_g64_simd_and_with_sx_match_scalar() {
+        fn pack(codes: &[u8]) -> Vec<u8> {
+            let ng = codes.len().div_ceil(64);
+            let mut q = vec![0u8; ng * 16];
+            for (k, &u) in codes.iter().enumerate() {
+                let (g, j) = (k / 64, k % 64);
+                q[g * 16 + (j >> 2)] |= (u & 0x03) << (2 * (j & 3));
+            }
+            q
+        }
+        for n in [0usize, 1, 31, 32, 63, 64, 65, 128, 192, 200] {
+            let codes: Vec<u8> = (0..n).map(|k| (k * 7 % 4) as u8).collect();
+            let q = pack(&codes);
+            let ng = n.div_ceil(64);
+            let sc: Vec<f32> = (0..ng)
+                .flat_map(|g| [0.125 + g as f32 * 0.5, -0.75 + g as f32 * 0.25])
+                .collect();
+            let x: Vec<i8> = (0..n).map(|k| (((k * 37) % 256) as i32 - 128) as i8).collect();
+            let mut gsx = vec![0i32; ng];
+            sum_i8_groups(&x, 64, &mut gsx);
+            let want = dot_i2i8_g64_scalar(&q, &x, &sc, n);
+            assert_eq!(dot_i2i8_g64(&q, &x, &sc, n).to_bits(), want.to_bits(), "n={n}");
+            assert_eq!(
+                dot_i2i8_g64_with_sx(&q, &x, &gsx, &sc, n).to_bits(),
+                want.to_bits(),
+                "with_sx n={n}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { x86_i2g::dot_i2i8_g64_avx2(&q, &x, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                    assert_eq!(
+                        unsafe { x86_i2g::dot_i2i8_g64_with_sx_avx2(&q, &x, &gsx, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(
+                        unsafe { x86_i2g::dot_i2i8_g64_vnni(&q, &x, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                    assert_eq!(
+                        unsafe { x86_i2g::dot_i2i8_g64_with_sx_vnni(&q, &x, &gsx, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int2_g64_dot_matches_dequantized_reference() {
+        let n = 128usize;
+        let codes: Vec<u8> = (0..n).map(|k| (k * 3 % 4) as u8).collect();
+        let ng = n.div_ceil(64);
+        let mut q = vec![0u8; ng * 16];
+        for (k, &u) in codes.iter().enumerate() {
+            q[(k / 64) * 16 + ((k % 64) >> 2)] |= (u & 0x03) << (2 * ((k % 64) & 3));
+        }
+        let sc: Vec<f32> = (0..ng)
+            .flat_map(|g| [0.5 + g as f32, -1.25 * (g + 1) as f32])
+            .collect();
+        let x: Vec<i8> = (0..n).map(|k| ((k % 17) as i32 - 8) as i8).collect();
+        let mut want = 0f64;
+        for k in 0..n {
+            let g = k / 64;
+            let w = codes[k] as f64 * sc[2 * g] as f64 + sc[2 * g + 1] as f64;
+            want += w * x[k] as f64;
+        }
+        let got = dot_i2i8_g64(&q, &x, &sc, n) as f64;
+        assert!((got - want).abs() < 1e-3, "kernel {got} vs dequantized reference {want}");
+    }
+
+    #[test]
+    fn int3_g64_simd_and_with_sx_match_scalar() {
+        fn pack(codes: &[u8]) -> Vec<u8> {
+            let ng = codes.len().div_ceil(64);
+            let mut q = vec![0u8; ng * 24];
+            for (k, &u) in codes.iter().enumerate() {
+                let (g, j) = (k / 64, k % 64);
+                let base = g * 24;
+                q[base + (j >> 2)] |= (u & 0x03) << (2 * (j & 3));
+                q[base + 16 + (j >> 3)] |= ((u >> 2) & 0x01) << (j & 7);
+            }
+            q
+        }
+        for n in [0usize, 1, 32, 63, 64, 65, 128, 200] {
+            let codes: Vec<u8> = (0..n).map(|k| (k * 5 % 8) as u8).collect();
+            let q = pack(&codes);
+            let ng = n.div_ceil(64);
+            let sc: Vec<f32> = (0..ng).map(|g| 0.125 + g as f32 * 0.5).collect();
+            let x: Vec<i8> = (0..n).map(|k| (((k * 53) % 256) as i32 - 128) as i8).collect();
+            let mut gsx = vec![0i32; ng];
+            sum_i8_groups(&x, 64, &mut gsx);
+            let want = dot_i3i8_g64_scalar(&q, &x, &sc, n);
+            assert_eq!(dot_i3i8_g64(&q, &x, &sc, n).to_bits(), want.to_bits(), "n={n}");
+            assert_eq!(
+                dot_i3i8_g64_with_sx(&q, &x, &gsx, &sc, n).to_bits(),
+                want.to_bits(),
+                "with_sx n={n}"
+            );
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") {
+                    assert_eq!(
+                        unsafe { x86_i3::dot_i3i8_g64_avx2(&q, &x, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                    assert_eq!(
+                        unsafe { x86_i3::dot_i3i8_g64_with_sx_avx2(&q, &x, &gsx, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                }
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avxvnni")
+                {
+                    assert_eq!(
+                        unsafe { x86_i3::dot_i3i8_g64_vnni(&q, &x, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                    assert_eq!(
+                        unsafe { x86_i3::dot_i3i8_g64_with_sx_vnni(&q, &x, &gsx, &sc, n) }.to_bits(),
+                        want.to_bits()
+                    );
+                }
+            }
+        }
     }
 }

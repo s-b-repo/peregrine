@@ -59,6 +59,14 @@ pub fn route(x: &[f32], router_w: &[f32], router_bias: &[f32], cfg: RouterCfg) -
         routed_scale,
         min_share,
     } = cfg;
+    if router_bias.len() < e_n {
+        return Routed {
+            idx: vec![0i32; s_n * k],
+            w: vec![0f32; s_n * k],
+            keff: vec![0i32; s_n],
+            k,
+        };
+    }
     let mut logits = vec![0f32; s_n * e_n];
     // The router matmul runs once per MoE layer per token (`n_experts × hidden`
     // MACs — ~1M per layer at GLM-5.2 shapes, ~90M across the stack), and it was
@@ -918,6 +926,30 @@ mod tests {
         );
         // A prefix request is the same prefix, not a re-ranking.
         assert_eq!(route_ranks(&x, &w, &bias, d_n, e_n, 3), full.idx[..3]);
+    }
+
+    #[test]
+    fn route_refuses_short_router_bias_without_panicking() {
+        let (s_n, d_n, e_n, k) = (2usize, 4usize, 8usize, 2usize);
+        let x = vec![0.25f32; s_n * d_n];
+        let w = vec![0.1f32; e_n * d_n];
+        let r = route(
+            &x,
+            &w,
+            &[0.0; 2],
+            RouterCfg {
+                s_n,
+                d_n,
+                e_n,
+                k,
+                norm_topk: true,
+                routed_scale: 1.0,
+                min_share: 0.0,
+            },
+        );
+        assert_eq!(r.keff, vec![0, 0]);
+        assert_eq!(r.idx.len(), s_n * k);
+        assert_eq!(r.w, vec![0.0; s_n * k]);
     }
 
     #[test]

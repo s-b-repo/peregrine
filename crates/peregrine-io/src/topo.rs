@@ -119,10 +119,59 @@ pub struct PcieLink {
     pub width: u32,
 }
 
+/// Reject path separators, parent traversals, empty names, and NUL bytes in a
+/// PCI BDF segment before joining it onto `/sys/bus/pci/devices`.
+fn is_valid_bdf(bdf: &str) -> bool {
+    !bdf.is_empty()
+        && bdf != "."
+        && !bdf.contains('/')
+        && !bdf.contains('\\')
+        && !bdf.contains("..")
+        && !bdf.contains('\0')
+}
+
+/// Hybrid CPU core partition (Intel hybrid PMU sysfs: `cpu_core` vs `cpu_atom`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HybridCores {
+    /// Logical CPU ids backed by performance (P) cores, ascending.
+    pub p_cores: Vec<u32>,
+    /// Logical CPU ids backed by efficiency (E) cores, ascending.
+    pub e_cores: Vec<u32>,
+}
+
+fn parse_hybrid_cores(core_txt: Option<&str>, atom_txt: Option<&str>) -> Option<HybridCores> {
+    let p_cores = parse_cpu_list(core_txt?.trim());
+    let e_cores = parse_cpu_list(atom_txt?.trim());
+    if p_cores.is_empty() || e_cores.is_empty() {
+        return None;
+    }
+    Some(HybridCores { p_cores, e_cores })
+}
+
+/// Discover hybrid P-core / E-core logical CPU sets from
+/// `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`.
+/// Returns `None` on non-hybrid CPUs, non-Linux, or when either sysfs entry is
+/// absent/empty.
+pub fn hybrid_cores() -> Option<HybridCores> {
+    #[cfg(target_os = "linux")]
+    {
+        let core_txt = read_sysfs_opt(Path::new("/sys/devices/cpu_core/cpus"));
+        let atom_txt = read_sysfs_opt(Path::new("/sys/devices/cpu_atom/cpus"));
+        parse_hybrid_cores(core_txt.as_deref(), atom_txt.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Read the PCIe link info for `bdf` (`0000:01:00.0`). `None` on non-Linux,
-/// missing sysfs entries, or unparseable values.
+/// invalid `bdf`, missing sysfs entries, or unparseable values.
 #[cfg(target_os = "linux")]
 pub fn pcie_link_by_bdf(bdf: &str) -> Option<PcieLink> {
+    if !is_valid_bdf(bdf) {
+        return None;
+    }
     let base = Path::new("/sys/bus/pci/devices").join(bdf);
     // A missing entry means "this device exposes no link info", which is the
     // documented `None`; anything else is worth surfacing under COLI_DEBUG.
@@ -274,5 +323,32 @@ mod tests {
         let b = snapshot();
         assert_eq!(a.logical_cpus, b.logical_cpus);
         assert_eq!(a.numa.len(), b.numa.len());
+    }
+
+    #[test]
+    fn bdf_validation_rejects_traversal_and_separators() {
+        assert!(is_valid_bdf("0000:01:00.0"));
+        assert!(!is_valid_bdf(""));
+        assert!(!is_valid_bdf("."));
+        assert!(!is_valid_bdf(".."));
+        assert!(!is_valid_bdf("../0000:01:00.0"));
+        assert!(!is_valid_bdf("0000:01/00.0"));
+        assert!(!is_valid_bdf("0000:01\\00.0"));
+        assert!(!is_valid_bdf("0000:01:00.0\0"));
+        assert_eq!(pcie_link_by_bdf("../bus"), None);
+    }
+
+    #[test]
+    fn hybrid_core_parser_splits_p_and_e_cores() {
+        assert_eq!(
+            parse_hybrid_cores(Some("0-3\n"), Some("4-11\n")),
+            Some(HybridCores {
+                p_cores: vec![0, 1, 2, 3],
+                e_cores: vec![4, 5, 6, 7, 8, 9, 10, 11],
+            })
+        );
+        assert_eq!(parse_hybrid_cores(Some("0-3"), None), None);
+        assert_eq!(parse_hybrid_cores(Some(""), Some("4-7")), None);
+        assert!(hybrid_cores().is_none_or(|h| !h.p_cores.is_empty() && !h.e_cores.is_empty()));
     }
 }

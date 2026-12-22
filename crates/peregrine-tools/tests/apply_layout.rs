@@ -47,6 +47,24 @@ fn apply_layout_is_bit_identical() -> Result<(), peregrine_core::Error> {
         e3 < e0,
         "reversed schedule → expert 3 stored before expert 0 ({e3} vs {e0})"
     );
+    // Within each expert, regions form the two abutting runs in
+    // EXPERT_REGION_ORDER (weights then scales).
+    for e in 0..n_experts {
+        let prefix = format!("model.layers.1.mlp.experts.{e}.");
+        let mut prev_end: Option<u64> = None;
+        for suffix in peregrine_tools::stwrite::EXPERT_REGION_ORDER {
+            let t = st
+                .find(&format!("{prefix}{suffix}"))
+                .ok_or_else(|| peregrine_core::Error::Format(format!("{prefix}{suffix} missing")))?;
+            if let Some(end) = prev_end {
+                assert_eq!(
+                    t.off, end,
+                    "{prefix}{suffix}: must abut previous region in EXPERT_REGION_ORDER"
+                );
+            }
+            prev_end = Some(t.off + t.nbytes as u64);
+        }
+    }
 
     std::fs::remove_dir_all(&dir)?;
     Ok(())
@@ -156,6 +174,23 @@ fn kblock_rewrite_tiles_grouped_experts_and_reads_back_identical() -> Result<(),
     let mut back = vec![0u8; payload.len()];
     st.read_raw(name, &mut back)?;
     assert_eq!(back, payload, "loader must invert the kblock permutation exactly");
+
+    // Combined kblock + zstd streaming rewrite must also preserve bytes and tags.
+    peregrine_tools::apply_layout_with_opts(
+        &dir,
+        &ordered,
+        Some(peregrine_core::Compression::Zstd),
+        true,
+    )?;
+    let st_kz = peregrine_core::SafeTensors::open(&dir)?;
+    let t_kz = st_kz
+        .find(name)
+        .ok_or_else(|| peregrine_core::Error::Format(format!("{name} missing after kblock+zstd")))?;
+    assert_eq!(t_kz.layout, Some(("kblock".to_string(), gsb)));
+    assert_eq!(t_kz.compression, peregrine_core::Compression::Zstd);
+    let mut back_kz = vec![0u8; payload.len()];
+    st_kz.read_raw(name, &mut back_kz)?;
+    assert_eq!(back_kz, payload, "kblock+zstd must round-trip verbatim");
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

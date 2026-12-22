@@ -1073,7 +1073,7 @@ pub fn load_experts(
         cfg.moe_inter as usize,
         cfg.n_experts as usize,
     );
-    let have = |name: &str| st.tensors().iter().any(|t| t.name == name);
+    let have = |name: &str| st.has(name);
     let mut experts = Vec::new();
     for e in 0..e_n {
         let p = |s: &str| format!("model.layers.{layer}.mlp.experts.{e}.{s}");

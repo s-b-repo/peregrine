@@ -87,12 +87,7 @@ pub fn detect_group_size(o: i64, i: i64, ns: i64) -> i32 {
 impl QtInfo {
     /// Inspect a weight `[O, I]` in `st` and resolve its container format.
     pub fn detect(st: &SafeTensors, name: &str, o: i64, i: i64) -> QtInfo {
-        let scale_name = format!("{name}.qs");
-        // The *uncompressed* size is what describes the container: `nbytes` is
-        // the on-disk payload, which for a zstd tensor is the compressed length
-        // and matches no format's byte count — every compressed quantized weight
-        // was therefore misdetected (and then failed to load).
-        let Some(nb) = st.uncompressed_nbytes(name) else {
+        let Some(t) = st.find(name) else {
             // absent weight → treat as runtime-quantized full precision
             return QtInfo {
                 fmt: QtFmt::F32,
@@ -102,7 +97,25 @@ impl QtInfo {
                 scale_count: 0,
             };
         };
-        if !st.has(&scale_name) {
+        // Avoid heap-allocating `"{name}.qs"` on normal tensor names.
+        let mut stack = [0u8; 256];
+        let owned_scale: String;
+        let scale_name: &str = if name.len() + 3 <= stack.len() {
+            stack[..name.len()].copy_from_slice(name.as_bytes());
+            stack[name.len()..name.len() + 3].copy_from_slice(b".qs");
+            match std::str::from_utf8(&stack[..name.len() + 3]) {
+                Ok(s) => s,
+                Err(e) => {
+                    peregrine_io::note_advisory_err("qt scale name utf8 fallback", &e);
+                    owned_scale = format!("{name}.qs");
+                    &owned_scale
+                }
+            }
+        } else {
+            owned_scale = format!("{name}.qs");
+            &owned_scale
+        };
+        let Some(scale_t) = st.find(scale_name) else {
             return QtInfo {
                 fmt: QtFmt::F32,
                 o,
@@ -110,50 +123,53 @@ impl QtInfo {
                 gs: 0,
                 scale_count: 0,
             };
+        };
+        if o <= 0 || i <= 0 {
+            return QtInfo {
+                fmt: QtFmt::Unknown,
+                o,
+                i,
+                gs: 0,
+                scale_count: 0,
+            };
         }
-        // Scale count straight from the tensor's element count — independent of
-        // both compression and the scale dtype's byte width.
-        let ns = st.numel(&scale_name).unwrap_or(0);
+        // The *uncompressed* size describes the container; scale count comes
+        // straight from the sibling's element count (single lookup each).
+        let nb = t.uncompressed_nbytes;
+        let ns = scale_t.numel;
 
-        // Row-major formats are tested before int3-g64 so a narrow tensor whose
-        // int3 size coincides with an int8/int4/int2 row size still resolves to
-        // the row format — the precedence colibrì documents at `colibri.c:1059`.
-        let i3_groups = (i + 63) / 64;
-        let i2g_scales = o * i3_groups * 2;
-        // int2-g64 is tested **before** the row formats, which is the opposite of
-        // int3-g64's precedence below. Its payload `o·ng·16` collides with a row
-        // format at several widths — int8 at I=16, per-row int2 at every I that
-        // is a multiple of 64 — so byte count alone can never place it, and the
-        // `2·o·ng` scale cardinality is what separates it.
-        //
-        // **Requiring at least two groups is what makes the pair unique.** At
-        // `ng == 1` the format is degenerate (one scale+zero per row) and
-        // genuinely indistinguishable: O=2, I=32 grouped int4 with gs=16 is also
-        // 32 bytes with 4 scales. Above one group no other format produces this
-        // (bytes, scales) combination, so first place is safe. Real routed
-        // experts are 1536–5120 wide, so this excludes only fixtures — and
-        // `peregrine-requantize` refuses to *write* a single-group int2-g64
-        // tensor rather than emit a container that would land here as int8.
-        //
-        // int3-g64 cannot take the same precedence: its `o·ng` scales *equal*
-        // `o` when I ≤ 64, so it stays ambiguous with per-row and has to yield.
-        let mut fmt = if i3_groups >= 2 && nb == o * i3_groups * 16 && ns == i2g_scales {
+        // Checked dimension products so hostile shapes never wrap into a match.
+        let i3_groups = i.checked_add(63).map(|v| v / 64);
+        let i2g_scales = i3_groups
+            .and_then(|g| o.checked_mul(g))
+            .and_then(|v| v.checked_mul(2));
+        let i2g_bytes = i3_groups
+            .and_then(|g| o.checked_mul(g))
+            .and_then(|v| v.checked_mul(16));
+        let i3_bytes = i3_groups
+            .and_then(|g| o.checked_mul(g))
+            .and_then(|v| v.checked_mul(24));
+        let i3_scales = i3_groups.and_then(|g| o.checked_mul(g));
+        let i8_bytes = o.checked_mul(i);
+        let i4_bytes = i.checked_add(1).and_then(|v| o.checked_mul(v / 2));
+        let i2_bytes = i.checked_add(3).and_then(|v| o.checked_mul(v / 4));
+
+        // Precedence rules match the existing container contract: int2-g64
+        // (with ng >= 2) leads because its bytes collide with per-row int2/int8.
+        let mut fmt = if i3_groups.is_some_and(|g| g >= 2)
+            && i2g_bytes == Some(nb)
+            && i2g_scales == Some(ns)
+        {
             QtFmt::Int2G64
-        } else if nb == o * i {
+        } else if i8_bytes == Some(nb) {
             QtFmt::Int8
-        } else if nb == o * ((i + 1) / 2) {
+        } else if i4_bytes == Some(nb) {
             QtFmt::Int4
-        } else if nb == o * ((i + 3) / 4) {
+        } else if i2_bytes == Some(nb) {
             QtFmt::Int2
-        } else if nb == o * i3_groups * 24 && ns == o * i3_groups {
-            // The scale cardinality is part of the discriminator, not a
-            // consequence of it: colibrì records fmt 5 regressing precisely when
-            // a per-row scale bound was applied to a per-group format.
+        } else if i3_bytes == Some(nb) && i3_scales == Some(ns) {
             QtFmt::Int3G64
         } else {
-            // Deliberately not "assume int2": an unrecognized size means the
-            // caller's (o, i) disagrees with the file, or the tensor is
-            // truncated. Guessing produced 2-bit garbage that loaded cleanly.
             return QtInfo {
                 fmt: QtFmt::Unknown,
                 o,
@@ -170,10 +186,12 @@ impl QtInfo {
             }
         }
         let scale_count = match fmt {
-            QtFmt::Int4Grouped => o * ((i + gs as i64 - 1) / gs as i64),
-            QtFmt::Int3G64 => o * i3_groups,
-            // Two f32 per group: scale and zero-point, interleaved.
-            QtFmt::Int2G64 => i2g_scales,
+            QtFmt::Int4Grouped => {
+                let ng = (i.saturating_add(gs as i64 - 1)) / gs as i64;
+                o.saturating_mul(ng)
+            }
+            QtFmt::Int3G64 => i3_scales.unwrap_or(0),
+            QtFmt::Int2G64 => i2g_scales.unwrap_or(0),
             _ => o,
         };
         if matches!(fmt, QtFmt::Int3G64 | QtFmt::Int2G64) {

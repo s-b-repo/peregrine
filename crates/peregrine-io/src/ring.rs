@@ -209,14 +209,23 @@ pub fn fadvise_many(regions: &[(RawFd, u64, usize)], advice: i32) -> std::io::Re
 #[cfg(target_os = "linux")]
 mod uring {
     use super::{OwnedReadReq, ReadReq, RegionDone, WriteReq};
-    use crate::slab::{align_down, align_up, AlignedBuf, Bytes, SlabHandle, SlabPool, ALIGN};
+    use crate::slab::{align_down, AlignedBuf, Bytes, SlabHandle, SlabPool, ALIGN};
     use io_uring::{opcode, squeue, types, IoUring};
     use std::collections::{HashMap, VecDeque};
     use std::io;
     use std::os::unix::io::RawFd;
 
-    /// Landing storage for one owned read: a plain heap `Vec` for buffered
-    /// reads, an [`AlignedBuf`] over the 4096-aligned superset for O_DIRECT.
+    /// Raw read request targeting a possibly uninitialized DMA landing buffer.
+    struct RawReadReq {
+        fd: RawFd,
+        offset: u64,
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    /// Landing storage for one owned read: a plain heap `Vec` (allocated via
+    /// `try_reserve_exact`, filled in place before `set_len`) for buffered
+    /// reads, an [`AlignedBuf`] (allocated uninit) for O_DIRECT.
     enum LandingBuf {
         Plain(Vec<u8>),
         Aligned(AlignedBuf),
@@ -258,12 +267,25 @@ mod uring {
         /// O_DIRECT variant exposes `[head, head+want)` of the DMA target.
         fn finish(self) -> RegionDone {
             let bytes = match self.buf {
-                LandingBuf::Plain(v) => Bytes::Vec(v),
-                LandingBuf::Aligned(buf) => Bytes::Aligned {
-                    buf,
-                    head: self.head,
-                    len: self.want,
-                },
+                LandingBuf::Plain(mut v) => {
+                    debug_assert!(self.done >= self.want && self.want <= v.capacity());
+                    // SAFETY: `reap_some` calls `finish` only after `done >= need`
+                    // (== `want` for plain reads), so `[0..want]` was written by
+                    // completed kernel reads and `want <= v.capacity()`.
+                    unsafe { v.set_len(self.want) };
+                    Bytes::Vec(v)
+                }
+                LandingBuf::Aligned(mut buf) => {
+                    debug_assert!(self.done >= self.need && self.need <= buf.capacity());
+                    // SAFETY: completed kernel reads initialized `[0..done]`, and
+                    // `done >= need == head + want`.
+                    unsafe { buf.set_init_len(self.done.min(buf.capacity())) };
+                    Bytes::Aligned {
+                        buf,
+                        head: self.head,
+                        len: self.want,
+                    }
+                }
             };
             RegionDone {
                 idx: self.idx,
@@ -307,6 +329,8 @@ mod uring {
         /// fds registered with the kernel (index = fixed-file slot). A read whose
         /// fd is here uses `IOSQE_FIXED_FILE`, skipping per-op fd lookup/refcount.
         registered: Vec<RawFd>,
+        /// O(1) lookup table mirroring `registered` (`fd -> fixed-file slot`).
+        registered_map: HashMap<RawFd, u32>,
         /// pre-registered landing buffers for `ReadFixed` (index = fixed-buffer
         /// slot). Owned here so the pinned pages stay valid and never reallocate
         /// while registered. Empty until [`Reactor::register_read_buffers`].
@@ -469,6 +493,7 @@ mod uring {
                 latency: crate::latency::enabled()
                     .then(|| Box::new(crate::latency::FaultWindow::new())),
                 registered: Vec::new(),
+                registered_map: HashMap::new(),
                 registered_bufs: Vec::new(),
                 slab: SlabPool::new(ALIGN, 1),
                 pending: HashMap::new(),
@@ -569,6 +594,15 @@ mod uring {
         /// lane can ever mistake another lane's completion for its own.
         const OWNED_TAG: u64 = 1 << 62;
 
+        #[cfg(test)]
+        pub(super) const ADVISORY_TAG_FOR_TEST: u64 = Self::ADVISORY_TAG;
+
+        #[cfg(test)]
+        pub(super) unsafe fn push_stray_for_test(&mut self, e: &squeue::Entry) -> io::Result<()> {
+            // SAFETY: forwarded test-only caller contract.
+            unsafe { self.push_counted(e) }
+        }
+
         unsafe fn push_counted(&mut self, e: &squeue::Entry) -> io::Result<()> {
             // SAFETY: forwarded caller contract (see above).
             if unsafe { self.ring.submission().push(e) }.is_err() {
@@ -587,10 +621,26 @@ mod uring {
             if !self.registered.is_empty() {
                 self.ring.submitter().unregister_files()?;
                 self.registered.clear();
+                self.registered_map.clear();
             }
             self.ring.submitter().register_files(fds)?;
             self.registered = fds.to_vec();
+            self.registered_map.reserve(fds.len());
+            for (idx, &fd) in fds.iter().enumerate() {
+                match u32::try_from(idx) {
+                    Ok(slot) => {
+                        self.registered_map.entry(fd).or_insert(slot);
+                    }
+                    Err(e) => {
+                        crate::note_advisory_err("fixed-file index exceeds u32", &e);
+                    }
+                }
+            }
             Ok(())
+        }
+
+        fn fixed_file(&self, fd: RawFd) -> Option<u32> {
+            self.registered_map.get(&fd).copied()
         }
 
         /// Read exactly `buf.len()` bytes at `off` from `fd`, looping to complete
@@ -601,15 +651,19 @@ mod uring {
             let total = buf.len();
             let mut done = 0usize;
             while done < total {
-                let n = {
-                    let mut reqs = [ReadReq {
-                        fd,
-                        offset: off + done as u64,
-                        buf: &mut buf[done..],
-                        tag: 0,
-                    }];
-                    self.read_many(&mut reqs)?[0]
-                };
+                let offset = off.checked_add(done as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "read_exact offset overflows")
+                })?;
+                let remaining = total - done;
+                let req = [RawReadReq {
+                    fd,
+                    offset,
+                    // SAFETY: `done < total`, so `buf.as_mut_ptr().add(done)` is
+                    // live for `remaining` bytes during `read_many_raw`.
+                    ptr: unsafe { buf.as_mut_ptr().add(done) },
+                    len: remaining,
+                }];
+                let n = self.read_many_raw(&req)?[0];
                 if n < 0 {
                     return Err(Self::errno_from_result(n));
                 }
@@ -619,14 +673,22 @@ mod uring {
                         format!("io_uring read hit EOF after {done} of {total} bytes"),
                     ));
                 }
-                done += n as usize;
+                let got = usize::try_from(n)
+                    .ok()
+                    .filter(|&k| k <= remaining)
+                    .ok_or_else(|| {
+                        io::Error::other(format!(
+                            "io_uring read_exact returned invalid count {n} for {remaining} bytes"
+                        ))
+                    })?;
+                done += got;
             }
             Ok(())
         }
 
-        /// The fixed-file slot for `fd`, if it was registered.
+        /// Whether `fd` is registered as a fixed file.
         pub fn is_registered(&self, fd: RawFd) -> bool {
-            self.registered.contains(&fd)
+            self.registered_map.contains_key(&fd)
         }
 
         /// Bound the io-wq worker pool (like `IORING_REGISTER_IOWQ_MAX_WORKERS`).
@@ -741,29 +803,82 @@ mod uring {
             let total = out.len();
             let mut done = 0usize;
             while done < total {
+                let offset = off.checked_add(done as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "read_fixed offset overflows")
+                })?;
+                let remaining = total - done;
                 let base = self.registered_bufs[bi].as_mut_ptr();
                 // SAFETY: `base` is the registered buffer `bi`; `done < total <= cap`
-                // so `base+done` and length `total-done` stay within it. The op is
+                // so `base+done` and length `remaining` stay within it. The op is
                 // waited on below before the buffer is read, so it outlives the read.
-                let e = opcode::ReadFixed::new(
-                    types::Fd(fd),
-                    unsafe { base.add(done) },
-                    (total - done) as u32,
-                    buf_index,
-                )
-                .offset(off + done as u64)
+                let mut e = match self.fixed_file(fd) {
+                    Some(slot) => opcode::ReadFixed::new(
+                        types::Fixed(slot),
+                        unsafe { base.add(done) },
+                        remaining as u32,
+                        buf_index,
+                    ),
+                    None => opcode::ReadFixed::new(
+                        types::Fd(fd),
+                        unsafe { base.add(done) },
+                        remaining as u32,
+                        buf_index,
+                    ),
+                }
+                .offset(offset)
                 .build()
                 .user_data(0);
+                if self.force_async {
+                    e = e.flags(squeue::Flags::ASYNC);
+                }
                 // SAFETY: buffer outlives the op — completion reaped below.
                 unsafe { self.push_counted(&e) }?;
-                self.submit_and_wait(1)?;
-                let mut n: Option<i64> = None;
-                for cqe in self.ring.completion() {
-                    n = Some(cqe.result() as i64);
+                if let Err(err) = self.submit_and_wait(1) {
+                    if let Err(drain_err) = self.drain_in_flight(1) {
+                        crate::note_advisory_err(
+                            "io_uring drain after failed read_fixed wait; retiring registered buffers",
+                            &drain_err,
+                        );
+                        self.retire_fixed_bufs();
+                    }
+                    return Err(err);
                 }
-                // No completion at all is its own failure, not a negative result:
-                // the old `i64::MIN` sentinel negated to itself and reported
-                // "errno 0 = Success" in release builds.
+                let mut n: Option<i64> = None;
+                while n.is_none() {
+                    let mut progressed = false;
+                    for cqe in self.ring.completion() {
+                        let ud = cqe.user_data();
+                        if ud & Self::ADVISORY_TAG != 0 {
+                            self.advisory_inflight = self.advisory_inflight.saturating_sub(1);
+                            progressed = true;
+                            continue;
+                        }
+                        n = Some(cqe.result() as i64);
+                        progressed = true;
+                    }
+                    if n.is_none() {
+                        if !progressed {
+                            if let Err(drain_err) = self.drain_in_flight(1) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after missing read_fixed completion; retiring registered buffers",
+                                    &drain_err,
+                                );
+                                self.retire_fixed_bufs();
+                            }
+                            return Err(io::Error::other("io_uring read_fixed completion missing"));
+                        }
+                        if let Err(err) = self.submit_and_wait(1) {
+                            if let Err(drain_err) = self.drain_in_flight(1) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after failed read_fixed continue; retiring registered buffers",
+                                    &drain_err,
+                                );
+                                self.retire_fixed_bufs();
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 let Some(n) = n else {
                     return Err(io::Error::other("io_uring read_fixed completion missing"));
                 };
@@ -776,7 +891,15 @@ mod uring {
                         "read_fixed hit EOF",
                     ));
                 }
-                done += n as usize;
+                let got = usize::try_from(n)
+                    .ok()
+                    .filter(|&k| k <= remaining)
+                    .ok_or_else(|| {
+                        io::Error::other(format!(
+                            "io_uring read_fixed returned invalid count {n} for {remaining} bytes"
+                        ))
+                    })?;
+                done += got;
             }
             out.copy_from_slice(&self.registered_bufs[bi][..total]);
             Ok(())
@@ -852,10 +975,16 @@ mod uring {
                         }
                     };
                     let base = self.registered_bufs[bi].as_mut_ptr();
-                    let e = opcode::ReadFixed::new(types::Fd(req.fd), base, len32, bi as u16)
-                        .offset(req.offset)
-                        .build()
-                        .user_data(j as u64);
+                    let mut e = match self.fixed_file(req.fd) {
+                        Some(slot) => opcode::ReadFixed::new(types::Fixed(slot), base, len32, bi as u16),
+                        None => opcode::ReadFixed::new(types::Fd(req.fd), base, len32, bi as u16),
+                    }
+                    .offset(req.offset)
+                    .build()
+                    .user_data(j as u64);
+                    if self.force_async {
+                        e = e.flags(squeue::Flags::ASYNC);
+                    }
                     // SAFETY: `base` is registered buffer `bi`, owned by `self`
                     // and not reallocated while registered; the op is reaped
                     // below (including on the error paths) before it is reused.
@@ -870,28 +999,86 @@ mod uring {
                 if let Some(err) = push_err {
                     if let Err(drain_err) = self.drain_pushed(pushed) {
                         crate::note_advisory_err(
-                            "io_uring drain after failed fixed submit",
+                            "io_uring drain after failed fixed submit; retiring registered buffers",
                             &drain_err,
                         );
+                        self.retire_fixed_bufs();
                     }
                     return Err(err);
                 }
-                self.submit_and_wait(pushed)?;
-                let mut got = 0usize;
-                for cqe in self.ring.completion() {
-                    let ud = cqe.user_data();
-                    if ud & Self::ADVISORY_TAG != 0 {
-                        continue;
+                if let Err(err) = self.submit_and_wait(pushed) {
+                    if let Err(drain_err) = self.drain_in_flight(pushed) {
+                        crate::note_advisory_err(
+                            "io_uring drain after failed fixed wait; retiring registered buffers",
+                            &drain_err,
+                        );
+                        self.retire_fixed_bufs();
                     }
-                    if let Some(slot) = results.get_mut(ud as usize) {
-                        *slot = Some(cqe.result() as i64);
-                    }
-                    got += 1;
+                    return Err(err);
                 }
-                if got < pushed {
-                    return Err(io::Error::other(
-                        "io_uring read_fixed_many: missing completions",
-                    ));
+                let mut got = 0usize;
+                let mut reap_err: Option<io::Error> = None;
+                while got < pushed {
+                    let mut progressed = false;
+                    for cqe in self.ring.completion() {
+                        let ud = cqe.user_data();
+                        if ud & Self::ADVISORY_TAG != 0 {
+                            self.advisory_inflight = self.advisory_inflight.saturating_sub(1);
+                            progressed = true;
+                            continue;
+                        }
+                        match usize::try_from(ud)
+                            .ok()
+                            .filter(|&k| k >= i && k < end)
+                            .and_then(|k| results.get_mut(k))
+                        {
+                            Some(slot) if slot.is_none() => {
+                                *slot = Some(cqe.result() as i64);
+                                got += 1;
+                                progressed = true;
+                            }
+                            _ => {
+                                reap_err = Some(io::Error::other(format!(
+                                    "io_uring completion for unknown or duplicate fixed request {ud}"
+                                )));
+                                progressed = true;
+                            }
+                        }
+                    }
+                    if let Some(err) = reap_err {
+                        if let Err(drain_err) = self.drain_in_flight(pushed.saturating_sub(got)) {
+                            crate::note_advisory_err(
+                                "io_uring drain after bad fixed completion; retiring registered buffers",
+                                &drain_err,
+                            );
+                            self.retire_fixed_bufs();
+                        }
+                        return Err(err);
+                    }
+                    if got < pushed {
+                        if !progressed {
+                            if let Err(drain_err) = self.drain_in_flight(pushed - got) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after short fixed reap; retiring registered buffers",
+                                    &drain_err,
+                                );
+                                self.retire_fixed_bufs();
+                            }
+                            return Err(io::Error::other(format!(
+                                "io_uring read_fixed_many: returned {got} completions for {pushed} submitted reads"
+                            )));
+                        }
+                        if let Err(err) = self.submit_and_wait(pushed - got) {
+                            if let Err(drain_err) = self.drain_in_flight(pushed - got) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after failed fixed continue wait; retiring registered buffers",
+                                    &drain_err,
+                                );
+                                self.retire_fixed_bufs();
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
                 // Copy out only after every op in the wave has completed — a
                 // buffer read while its op is still in flight is a torn read.
@@ -929,22 +1116,39 @@ mod uring {
             if !self.owned_idle() {
                 return Err(Self::err_owned_busy("fadvise"));
             }
-            let e = opcode::Fadvise::new(types::Fd(fd), len as libc::off_t, advice)
-                .offset(off)
-                .build()
-                .user_data(0);
-            // SAFETY: Fadvise carries no buffer — the op only hints the page cache.
+            let e = match self.fixed_file(fd) {
+                Some(slot) => opcode::Fadvise::new(types::Fixed(slot), len as libc::off_t, advice),
+                None => opcode::Fadvise::new(types::Fd(fd), len as libc::off_t, advice),
+            }
+            .offset(off)
+            .build()
+            .user_data(0);
             // SAFETY: Fadvise carries no buffer.
             unsafe { self.push_counted(&e) }?;
             self.submit_and_wait(1)?;
-            let mut n = 0i64;
-            for cqe in self.ring.completion() {
-                n = cqe.result() as i64;
+            let mut res: Option<i64> = None;
+            while res.is_none() {
+                let mut progressed = false;
+                for cqe in self.ring.completion() {
+                    if cqe.user_data() & Self::ADVISORY_TAG != 0 {
+                        self.advisory_inflight = self.advisory_inflight.saturating_sub(1);
+                        progressed = true;
+                        continue;
+                    }
+                    res = Some(cqe.result() as i64);
+                    progressed = true;
+                }
+                if res.is_none() {
+                    if !progressed {
+                        return Err(io::Error::other("io_uring returned no completion for fadvise"));
+                    }
+                    self.submit_and_wait(1)?;
+                }
             }
-            if n < 0 {
-                return Err(Self::errno_from_result(n));
+            match res {
+                Some(n) if n < 0 => Err(Self::errno_from_result(n)),
+                _ => Ok(()),
             }
-            Ok(())
         }
 
         /// Retry `read_exact` up to `max_retries` times on transient failures
@@ -997,11 +1201,18 @@ mod uring {
                 let mut pushed = 0usize;
                 let mut push_err = None;
                 for (j, &(fd, off, len)) in regions.iter().enumerate().take(end).skip(i) {
-                    let e = opcode::Fadvise::new(
-                        types::Fd(fd),
-                        len as libc::off_t,
-                        POSIX_FADV_WILLNEED,
-                    )
+                    let e = match self.fixed_file(fd) {
+                        Some(slot) => opcode::Fadvise::new(
+                            types::Fixed(slot),
+                            len as libc::off_t,
+                            POSIX_FADV_WILLNEED,
+                        ),
+                        None => opcode::Fadvise::new(
+                            types::Fd(fd),
+                            len as libc::off_t,
+                            POSIX_FADV_WILLNEED,
+                        ),
+                    }
                     .offset(off)
                     .build()
                     // Advisory ops live in their own user_data namespace so a
@@ -1045,35 +1256,83 @@ mod uring {
         /// one queued means the kernel may still write into a buffer the caller
         /// is about to free, and its completion would corrupt the next batch's
         /// results.
+        /// Retain registered buffers whose in-flight DMA could not be confirmed
+        /// completed so neither userspace reuse nor `Drop` frees live pages.
+        fn retire_fixed_bufs(&mut self) {
+            if self.registered_bufs.is_empty() {
+                return;
+            }
+            static RETAINED_FIXED_BUFS: std::sync::Mutex<Vec<Vec<u8>>> =
+                std::sync::Mutex::new(Vec::new());
+            let mut retained = RETAINED_FIXED_BUFS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            retained.append(&mut self.registered_bufs);
+        }
+
         fn drain_pushed(&mut self, pushed: usize) -> io::Result<()> {
             if pushed == 0 {
                 return Ok(());
             }
             let r = self.submit_and_wait(pushed);
             let mut seen = 0usize;
-            for _ in self.ring.completion() {
-                seen += 1;
+            for cqe in self.ring.completion() {
+                if cqe.user_data() & Self::ADVISORY_TAG != 0 {
+                    self.advisory_inflight = self.advisory_inflight.saturating_sub(1);
+                } else {
+                    seen = seen.saturating_add(1);
+                }
             }
-            // A short reap means completions are still in flight; wait them out so
-            // the ring is genuinely empty before the caller reuses it.
-            while r.is_ok() && seen < pushed {
-                self.submit_and_wait(pushed - seen)?;
+            if seen < pushed {
+                let tail = self.drain_in_flight(pushed - seen);
+                r?;
+                return tail;
+            }
+            r.map(|_| ())
+        }
+
+        fn drain_in_flight(&mut self, mut remaining: usize) -> io::Result<()> {
+            while remaining > 0 {
+                self.submit_and_wait(remaining)?;
                 let mut progressed = false;
-                for _ in self.ring.completion() {
-                    seen += 1;
+                for cqe in self.ring.completion() {
+                    if cqe.user_data() & Self::ADVISORY_TAG != 0 {
+                        self.advisory_inflight = self.advisory_inflight.saturating_sub(1);
+                    } else {
+                        remaining = remaining.saturating_sub(1);
+                    }
                     progressed = true;
                 }
                 if !progressed {
                     break;
                 }
             }
-            r.map(|_| ())
+            if remaining == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "io_uring drain incomplete: {remaining} completions unconfirmed"
+                )))
+            }
         }
 
         /// Submit all `reqs` (chunked to the ring depth) and wait for every
         /// completion. Returns per-request result codes in `reqs` order. The
         /// buffers are filled directly by the kernel.
         pub fn read_many(&mut self, reqs: &mut [ReadReq]) -> io::Result<Vec<i64>> {
+            let raw: Vec<RawReadReq> = reqs
+                .iter_mut()
+                .map(|r| RawReadReq {
+                    fd: r.fd,
+                    offset: r.offset,
+                    ptr: r.buf.as_mut_ptr(),
+                    len: r.buf.len(),
+                })
+                .collect();
+            self.read_many_raw(&raw)
+        }
+
+        fn read_many_raw(&mut self, reqs: &[RawReadReq]) -> io::Result<Vec<i64>> {
             // The wave's `submit_and_wait(pushed)` counts *any* completion, so
             // owned-lane traffic in flight would satisfy its wait in place of a
             // wave read. The two lanes never interleave on one ring.
@@ -1087,28 +1346,30 @@ mod uring {
             let mut i = 0;
             while i < reqs.len() {
                 let end = (i + self.cap).min(reqs.len());
+                // Timestamp BEFORE push & submit_and_wait so COLI_IO_LATENCY
+                // measures full submit->complete latency rather than only CQ drain.
+                let wave_start = self.latency.is_some().then(std::time::Instant::now);
                 let mut pushed = 0usize;
                 let mut push_err = None;
-                for (j, req) in reqs.iter_mut().enumerate().take(end).skip(i) {
+                for (j, req) in reqs.iter().enumerate().take(end).skip(i) {
                     // A single op cannot carry more than u32 bytes; truncating
                     // would silently issue a short (or zero-length) read.
-                    let len32 = match u32::try_from(req.buf.len()) {
+                    let len32 = match u32::try_from(req.len) {
                         Ok(len32) => len32,
                         Err(err) => {
                             push_err = Some(io::Error::other(format!(
                                 "read request {j} is {} bytes; io_uring reads are limited to {} per op: {err}",
-                                req.buf.len(),
+                                req.len,
                                 u32::MAX
                             )));
                             break;
                         }
                     };
-                    let ptr = req.buf.as_mut_ptr();
+                    let ptr = req.ptr;
                     let off = req.offset;
-                    // registered fd → fixed-file read (skips per-op fd lookup)
-                    let fixed = self.registered.iter().position(|&f| f == req.fd);
-                    let mut e = match fixed {
-                        Some(idx) => opcode::Read::new(types::Fixed(idx as u32), ptr, len32)
+                    // registered fd → fixed-file read (O(1) lookup)
+                    let mut e = match self.fixed_file(req.fd) {
+                        Some(idx) => opcode::Read::new(types::Fixed(idx), ptr, len32)
                             .offset(off)
                             .build(),
                         None => opcode::Read::new(types::Fd(req.fd), ptr, len32)
@@ -1119,9 +1380,9 @@ mod uring {
                     if self.force_async {
                         e = e.flags(squeue::Flags::ASYNC);
                     }
-                    // SAFETY: buf outlives the op — read_many blocks until every
-                    // completion for this chunk is reaped (including on the error
-                    // paths below, which drain before returning).
+                    // SAFETY: caller keeps `[ptr, ptr+len)` live until every
+                    // completion for this chunk is reaped (including on the
+                    // error paths below, which drain before returning).
                     match unsafe { self.push_counted(&e) } {
                         Ok(()) => pushed += 1,
                         Err(e) => {
@@ -1140,15 +1401,15 @@ mod uring {
                     }
                     return Err(err);
                 }
-                self.submit_and_wait(pushed)?;
-                // One timestamp per wave, read at each completion. Every entry
-                // in a wave is pushed within microseconds of the others, so
-                // this is submit->complete per request to within the push loop
-                // — and crucially it is per REQUEST, not per wave: a wave mean
-                // would smooth away exactly the single slow read being hunted.
-                let wave_start = self.latency.is_some().then(std::time::Instant::now);
+                if let Err(err) = self.submit_and_wait(pushed) {
+                    if let Err(drain_err) = self.drain_in_flight(pushed) {
+                        crate::note_advisory_err("io_uring drain after failed read wait", &drain_err);
+                    }
+                    return Err(err);
+                }
                 let mut completed_us: Vec<u64> = Vec::new();
                 let mut got = 0;
+                let mut reap_err: Option<io::Error> = None;
                 while got < pushed {
                     let mut progressed = false;
                     for cqe in self.ring.completion() {
@@ -1159,8 +1420,12 @@ mod uring {
                             progressed = true;
                             continue;
                         }
-                        match usize::try_from(ud).ok().and_then(|k| results.get_mut(k)) {
-                            Some(slot) => {
+                        match usize::try_from(ud)
+                            .ok()
+                            .filter(|&k| k >= i && k < end)
+                            .and_then(|k| results.get_mut(k))
+                        {
+                            Some(slot) if slot.is_none() => {
                                 *slot = Some(cqe.result() as i64);
                                 if let Some(t) = wave_start {
                                     completed_us
@@ -1170,23 +1435,47 @@ mod uring {
                                 got += 1;
                                 progressed = true;
                             }
-                            None => {
-                                return Err(io::Error::other(format!(
-                                    "io_uring completion for unknown request {ud}"
-                                )))
+                            _ => {
+                                reap_err = Some(io::Error::other(format!(
+                                    "io_uring completion for unknown or duplicate request {ud}"
+                                )));
+                                progressed = true;
                             }
                         }
+                    }
+                    if let Some(err) = reap_err {
+                        if let Err(drain_err) = self.drain_in_flight(pushed.saturating_sub(got)) {
+                            crate::note_advisory_err(
+                                "io_uring drain after bad read completion",
+                                &drain_err,
+                            );
+                        }
+                        return Err(err);
                     }
                     if got < pushed {
                         // An advisory completion can satisfy part of the wait
                         // count; wait for the remainder rather than reporting a
                         // lost read. No progress at all is a real loss.
                         if !progressed {
+                            if let Err(drain_err) = self.drain_in_flight(pushed - got) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after short read reap",
+                                    &drain_err,
+                                );
+                            }
                             return Err(io::Error::other(format!(
                                 "io_uring returned {got} completions for {pushed} submitted reads"
                             )));
                         }
-                        self.submit_and_wait(pushed - got)?;
+                        if let Err(err) = self.submit_and_wait(pushed - got) {
+                            if let Err(drain_err) = self.drain_in_flight(pushed - got) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after failed read continue wait",
+                                    &drain_err,
+                                );
+                            }
+                            return Err(err);
+                        }
                     }
                 }
                 // Fold the wave's samples in after the borrow of `results` ends.
@@ -1252,9 +1541,8 @@ mod uring {
                     };
                     let ptr = req.buf.as_ptr();
                     let off = req.offset;
-                    let fixed = self.registered.iter().position(|&f| f == req.fd);
-                    let mut e = match fixed {
-                        Some(idx) => opcode::Write::new(types::Fixed(idx as u32), ptr, len32)
+                    let mut e = match self.fixed_file(req.fd) {
+                        Some(idx) => opcode::Write::new(types::Fixed(idx), ptr, len32)
                             .offset(off)
                             .build(),
                         None => opcode::Write::new(types::Fd(req.fd), ptr, len32)
@@ -1288,8 +1576,17 @@ mod uring {
                     }
                     return Err(err);
                 }
-                self.submit_and_wait(pushed)?;
+                if let Err(err) = self.submit_and_wait(pushed) {
+                    if let Err(drain_err) = self.drain_in_flight(pushed) {
+                        crate::note_advisory_err(
+                            "io_uring drain after failed write wait",
+                            &drain_err,
+                        );
+                    }
+                    return Err(err);
+                }
                 let mut got = 0;
+                let mut reap_err: Option<io::Error> = None;
                 while got < pushed {
                     let mut progressed = false;
                     for cqe in self.ring.completion() {
@@ -1300,26 +1597,54 @@ mod uring {
                             progressed = true;
                             continue;
                         }
-                        match usize::try_from(ud).ok().and_then(|k| results.get_mut(k)) {
-                            Some(slot) => {
+                        match usize::try_from(ud)
+                            .ok()
+                            .filter(|&k| k >= i && k < end)
+                            .and_then(|k| results.get_mut(k))
+                        {
+                            Some(slot) if slot.is_none() => {
                                 *slot = Some(cqe.result() as i64);
                                 got += 1;
                                 progressed = true;
                             }
-                            None => {
-                                return Err(io::Error::other(format!(
-                                    "io_uring completion for unknown write request {ud}"
-                                )))
+                            _ => {
+                                reap_err = Some(io::Error::other(format!(
+                                    "io_uring completion for unknown or duplicate write request {ud}"
+                                )));
+                                progressed = true;
                             }
                         }
                     }
+                    if let Some(err) = reap_err {
+                        if let Err(drain_err) = self.drain_in_flight(pushed.saturating_sub(got)) {
+                            crate::note_advisory_err(
+                                "io_uring drain after bad write completion",
+                                &drain_err,
+                            );
+                        }
+                        return Err(err);
+                    }
                     if got < pushed {
                         if !progressed {
+                            if let Err(drain_err) = self.drain_in_flight(pushed - got) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after short write reap",
+                                    &drain_err,
+                                );
+                            }
                             return Err(io::Error::other(format!(
                                 "io_uring returned {got} completions for {pushed} submitted writes"
                             )));
                         }
-                        self.submit_and_wait(pushed - got)?;
+                        if let Err(err) = self.submit_and_wait(pushed - got) {
+                            if let Err(drain_err) = self.drain_in_flight(pushed - got) {
+                                crate::note_advisory_err(
+                                    "io_uring drain after failed write continue wait",
+                                    &drain_err,
+                                );
+                            }
+                            return Err(err);
+                        }
                     }
                 }
                 i = end;
@@ -1347,10 +1672,14 @@ mod uring {
             let total = buf.len();
             let mut done = 0usize;
             while done < total {
+                let offset = off.checked_add(done as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "write_all offset overflows")
+                })?;
+                let remaining = total - done;
                 let n = {
                     let reqs = [WriteReq {
                         fd,
-                        offset: off + done as u64,
+                        offset,
                         buf: &buf[done..],
                         tag: 0,
                     }];
@@ -1365,7 +1694,15 @@ mod uring {
                         format!("io_uring write made no progress after {done} of {total} bytes"),
                     ));
                 }
-                done += n as usize;
+                let wrote = usize::try_from(n)
+                    .ok()
+                    .filter(|&k| k <= remaining)
+                    .ok_or_else(|| {
+                        io::Error::other(format!(
+                            "io_uring write_all returned invalid count {n} for {remaining} bytes"
+                        ))
+                    })?;
+                done += wrote;
             }
             Ok(())
         }
@@ -1398,9 +1735,8 @@ mod uring {
             if !self.owned_idle() {
                 return Err(Self::err_owned_busy(what));
             }
-            let fixed = self.registered.iter().position(|&f| f == fd);
-            let e = match fixed {
-                Some(idx) => opcode::Fsync::new(types::Fixed(idx as u32)),
+            let e = match self.fixed_file(fd) {
+                Some(idx) => opcode::Fsync::new(types::Fixed(idx)),
                 None => opcode::Fsync::new(types::Fd(fd)),
             }
             .flags(flags)
@@ -1515,27 +1851,29 @@ mod uring {
                     results[j] = 0;
                     continue;
                 }
+                let end = r.offset.checked_add(want as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "O_DIRECT read range overflows")
+                })?;
                 let a = ALIGN as u64;
                 let a_off = align_down(r.offset, a);
                 let head = (r.offset - a_off) as usize;
-                let a_len = (align_up(r.offset + want as u64, a) - a_off) as usize;
+                let a_end = end.checked_add((a - end % a) % a).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "aligned O_DIRECT read range overflows",
+                    )
+                })?;
+                let a_len = usize::try_from(a_end - a_off).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("O_DIRECT len: {e}"))
+                })?;
                 let need = head + want; // bytes we must have read before we can copy out
 
-                // an aligned landing buffer: pooled (normal) or a one-off if the pool
-                // buffer is too small (misconfigured) / momentarily exhausted.
-                //
-                // Generation-tagged: the pool records this checkout as outstanding
-                // and rejects a second return of the same tag, which is the
-                // protection `docs/io-and-storage.md` described as active while
-                // the untagged pair was the only thing on this path. The handle is
-                // split into `(buf, gen)` rather than held whole only because the
-                // read body below borrows the buffer directly; that is sound here
-                // because the buffer cannot escape this loop iteration — it is
-                // returned unconditionally before `outcome?` can propagate.
-                let (mut ab, gen) = match self.slab.checkout_tagged(a_len) {
+                // Uninitialized aligned landing buffer: pooled (normal) or a
+                // one-off if the pool buffer is too small / momentarily busy.
+                let (mut ab, gen) = match self.slab.checkout_tagged_uninit(a_len) {
                     Some(h) => (h.buf, Some(h.gen)),
                     None => (
-                        AlignedBuf::with_capacity(a_len)
+                        AlignedBuf::with_capacity_uninit(a_len)
                             .ok_or_else(|| io::Error::other("aligned alloc failed"))?,
                         None,
                     ),
@@ -1546,15 +1884,14 @@ mod uring {
                 let outcome: io::Result<()> = (|| {
                     let mut done = 0usize;
                     while done < need {
-                        let n = {
-                            let mut sub = [ReadReq {
-                                fd: r.fd,
-                                offset: a_off + done as u64,
-                                buf: &mut ab.as_mut_slice()[done..a_len],
-                                tag: 0,
-                            }];
-                            self.read_many(&mut sub)?[0]
-                        };
+                        let sub = [RawReadReq {
+                            fd: r.fd,
+                            offset: a_off + done as u64,
+                            // SAFETY: `done < need <= a_len <= ab.capacity()`.
+                            ptr: unsafe { ab.as_mut_ptr().add(done) },
+                            len: a_len - done,
+                        }];
+                        let n = self.read_many_raw(&sub)?[0];
                         if n < 0 {
                             return Err(Self::errno_from_result(n));
                         }
@@ -1564,7 +1901,18 @@ mod uring {
                                 "O_DIRECT read hit EOF before covering the region",
                             ));
                         }
-                        done += n as usize;
+                        let got = usize::try_from(n)
+                            .ok()
+                            .filter(|&k| k <= a_len - done)
+                            .ok_or_else(|| {
+                                io::Error::other(format!(
+                                    "O_DIRECT read returned invalid count {n} for {} remaining bytes",
+                                    a_len - done
+                                ))
+                            })?;
+                        done += got;
+                        // SAFETY: completed kernel reads initialized `[0..done]`.
+                        unsafe { ab.set_init_len(done) };
                         // O_DIRECT requires block-aligned offsets and buffers. The
                         // kernel only returns an unaligned count at EOF, so a short
                         // read that leaves `done` unaligned cannot be continued —
@@ -1574,7 +1922,7 @@ mod uring {
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 format!(
-                                    "O_DIRECT short read at unaligned boundary ({done} of {need} bytes) —                                      the region extends past the end of the file"
+                                    "O_DIRECT short read at unaligned boundary ({done} of {need} bytes) — the region extends past the end of the file"
                                 ),
                             ));
                         }
@@ -1633,12 +1981,23 @@ mod uring {
                     slots[orig] = Some(Bytes::Vec(Vec::new()));
                     continue;
                 }
+                let end = off.checked_add(want as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "O_DIRECT read range overflows")
+                })?;
                 let a = ALIGN as u64;
                 let a_off = align_down(off, a);
                 let head = (off - a_off) as usize;
-                let a_len = (align_up(off + want as u64, a) - a_off) as usize;
+                let a_end = end.checked_add((a - end % a) % a).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "aligned O_DIRECT read range overflows",
+                    )
+                })?;
+                let a_len = usize::try_from(a_end - a_off).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidInput, format!("O_DIRECT len: {e}"))
+                })?;
                 bufs.push(
-                    AlignedBuf::with_capacity(a_len)
+                    AlignedBuf::with_capacity_uninit(a_len)
                         .ok_or_else(|| io::Error::other("aligned alloc failed"))?,
                 );
                 // `need` is what must land before the region is complete; the tail
@@ -1658,23 +2017,22 @@ mod uring {
             // short, so this converges rather than assuming one pass suffices.
             while spans.iter().any(|s| s.done < s.need) {
                 let mut idx: Vec<usize> = Vec::new();
-                let results = {
-                    let mut batch: Vec<ReadReq> = Vec::new();
-                    for (i, buf) in bufs.iter_mut().enumerate() {
-                        let s = &spans[i];
-                        if s.done >= s.need {
-                            continue;
-                        }
-                        idx.push(i);
-                        batch.push(ReadReq {
-                            fd: s.fd,
-                            offset: s.a_off + s.done as u64,
-                            buf: &mut buf.as_mut_slice()[s.done..s.a_len],
-                            tag: 0,
-                        });
+                let mut batch: Vec<RawReadReq> = Vec::new();
+                for (i, buf) in bufs.iter_mut().enumerate() {
+                    let s = &spans[i];
+                    if s.done >= s.need {
+                        continue;
                     }
-                    self.read_many(&mut batch)?
-                };
+                    idx.push(i);
+                    batch.push(RawReadReq {
+                        fd: s.fd,
+                        offset: s.a_off + s.done as u64,
+                        // SAFETY: `s.done < s.need <= s.a_len <= buf.capacity()`.
+                        ptr: unsafe { buf.as_mut_ptr().add(s.done) },
+                        len: s.a_len - s.done,
+                    });
+                }
+                let results = self.read_many_raw(&batch)?;
                 for (k, &i) in idx.iter().enumerate() {
                     let n = results.get(k).copied().ok_or_else(|| {
                         io::Error::other(
@@ -1690,7 +2048,28 @@ mod uring {
                             "O_DIRECT read hit EOF before covering the region",
                         ));
                     }
-                    spans[i].done += n as usize;
+                    let rem = spans[i].a_len - spans[i].done;
+                    let got = usize::try_from(n)
+                        .ok()
+                        .filter(|&k| k <= rem)
+                        .ok_or_else(|| {
+                            io::Error::other(format!(
+                                "O_DIRECT read returned invalid count {n} for {rem} remaining bytes"
+                            ))
+                        })?;
+                    spans[i].done += got;
+                    // SAFETY: completed kernel reads initialized `[0..done]`.
+                    unsafe { bufs[i].set_init_len(spans[i].done) };
+                    if spans[i].done < spans[i].need && !spans[i].done.is_multiple_of(ALIGN) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "O_DIRECT short read at unaligned boundary ({} of {} bytes) — \
+                                 the region extends past the end of the file",
+                                spans[i].done, spans[i].need
+                            ),
+                        ));
+                    }
                 }
             }
             for (s, buf) in spans.into_iter().zip(bufs) {
@@ -1778,7 +2157,7 @@ mod uring {
                         .checked_add((a - end % a) % a)
                         .ok_or_else(|| io::Error::other("aligned owned read range overflows"))?;
                     let a_len = usize::try_from(a_end - a_off).map_err(io::Error::other)?;
-                    let buf = AlignedBuf::with_capacity(a_len)
+                    let buf = AlignedBuf::with_capacity_uninit(a_len)
                         .ok_or_else(|| io::Error::other("aligned alloc failed"))?;
                     InFlight {
                         fd: r.fd,
@@ -1796,7 +2175,16 @@ mod uring {
                 } else {
                     let mut buf = Vec::new();
                     buf.try_reserve_exact(r.len).map_err(io::Error::other)?;
-                    buf.resize(r.len, 0u8);
+                    // Advise hugepages and bind NUMA node BEFORE first touch;
+                    // `len` stays 0 until completed reads cover `[0..want]`.
+                    if r.len >= 2 * 1024 * 1024 {
+                        // SAFETY: `buf` exclusively owns `>= r.len` allocated bytes;
+                        // neither call reads or writes payload contents.
+                        unsafe {
+                            crate::mem::advise_hugepages(buf.as_mut_ptr(), r.len);
+                            crate::mem::bind_local_if_enabled(buf.as_mut_ptr(), r.len);
+                        }
+                    }
                     InFlight {
                         fd: r.fd,
                         a_off: r.offset,
@@ -1827,16 +2215,15 @@ mod uring {
             let len32 = remaining.min(1 << 30) as u32;
             let base = match &mut inf.buf {
                 LandingBuf::Plain(v) => v.as_mut_ptr(),
-                LandingBuf::Aligned(b) => b.as_mut_slice().as_mut_ptr(),
+                LandingBuf::Aligned(b) => b.as_mut_ptr(),
             };
             // SAFETY: `done < a_len` (remaining is the non-empty tail of the
             // same buffer), so `base + done` stays inside the allocation.
             let ptr = unsafe { base.add(inf.done) };
             let off = inf.a_off + inf.done as u64;
-            // registered fd → fixed-file read (skips per-op fd lookup)
-            let fixed = self.registered.iter().position(|&f| f == inf.fd);
-            let mut e = match fixed {
-                Some(i) => opcode::Read::new(types::Fixed(i as u32), ptr, len32)
+            // registered fd → fixed-file read (O(1) lookup)
+            let mut e = match self.fixed_file(inf.fd) {
+                Some(i) => opcode::Read::new(types::Fixed(i), ptr, len32)
                     .offset(off)
                     .build(),
                 None => opcode::Read::new(types::Fd(inf.fd), ptr, len32)
@@ -1973,7 +2360,16 @@ mod uring {
                     }
                     continue;
                 }
-                inf.done += n as usize;
+                let rem = inf.a_len.saturating_sub(inf.done);
+                let Some(got) = usize::try_from(n).ok().filter(|&k| k <= rem) else {
+                    if first_err.is_none() {
+                        first_err = Some(io::Error::other(format!(
+                            "owned read returned invalid count {n} for {rem} remaining bytes"
+                        )));
+                    }
+                    continue;
+                };
+                inf.done += got;
                 if inf.done >= inf.need {
                     // Sample before `finish()` consumes it. Recorded per
                     // completed region, which is what the streaming lane calls
@@ -2112,6 +2508,9 @@ mod uring {
                     }
                 }
                 if let Err(e) = waited {
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
                     crate::note_advisory_err("owned-lane drain: submit_and_wait", &e);
                 }
                 if !progressed {
@@ -2128,21 +2527,32 @@ pub use uring::Reactor;
 /// Probe whether O_DIRECT reads actually work on `fd` (some filesystems accept the
 /// `O_DIRECT` open but reject aligned reads with `EINVAL` — overlayfs, tmpfs, some
 /// network FS). Does a single 4096-aligned positioned read at offset 0 into an
-/// aligned buffer; `true` iff it succeeds. The caller falls back to buffered I/O
-/// on `false`.
+/// aligned buffer; `true` iff it reads at least one byte (empty files return
+/// `false` because a 0-byte read does not exercise aligned DMA).
 #[cfg(unix)]
 pub fn probe_direct(fd: RawFd) -> bool {
     use crate::slab::{AlignedBuf, ALIGN};
-    use std::mem::ManuallyDrop;
-    use std::os::unix::fs::FileExt;
-    use std::os::unix::io::FromRawFd;
-    let Some(mut buf) = AlignedBuf::with_capacity(ALIGN) else {
-        return false;
-    };
-    // SAFETY: `fd` is a live descriptor the caller keeps open; `ManuallyDrop` stops
-    // `File`'s Drop from closing a descriptor we don't own. We only read.
-    let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
-    file.read_at(buf.as_mut_slice(), 0).is_ok()
+    #[cfg(target_os = "linux")]
+    {
+        let Some(mut buf) = AlignedBuf::with_capacity_uninit(ALIGN) else {
+            return false;
+        };
+        // SAFETY: `fd` is a live descriptor borrowed for this call; `buf` owns
+        // `ALIGN` writable bytes aligned to `ALIGN`.
+        let n = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), ALIGN, 0) };
+        n > 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::mem::ManuallyDrop;
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::FromRawFd;
+        let Some(mut zeroed) = AlignedBuf::with_capacity(ALIGN) else {
+            return false;
+        };
+        let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        matches!(file.read_at(zeroed.as_mut_slice(), 0), Ok(n) if n > 0)
+    }
 }
 
 #[cfg(not(unix))]
@@ -2444,40 +2854,23 @@ pub fn mmap_many(reqs: &mut [ReadReq]) -> Vec<i64> {
 pub fn mmap_many(reqs: &mut [ReadReq]) -> Vec<i64> {
     pread_many(reqs)
 }
-/// Read a whole file through io_uring (open → size → one ring-backed exact read).
-/// For the small metadata files (`config.json`) and any full-file load; bulk
-/// tensor reads use a persistent [`Reactor`] instead of a per-call ring.
+/// Read a whole file via positioned `pread` (open → size → exact read).
+/// For small metadata files (`config.json`, `model_paths.json`, etc.) so callers
+/// never pay per-call `io_uring` creation/teardown overhead; bulk tensor reads
+/// use a persistent [`Reactor`].
 pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::io::AsRawFd;
     let f = std::fs::File::open(path)?;
     let len = f.metadata()?.len() as usize;
     let mut buf = vec![0u8; len];
     if len > 0 {
-        match Reactor::new(1) {
-            Ok(mut reactor) => reactor.read_exact(f.as_raw_fd(), 0, &mut buf)?,
-            // No io_uring on this host. These are the small metadata files
-            // (`config.json` and friends) and a whole-file read has an exact
-            // portable equivalent, so there is no reason for the absence of a
-            // ring to stop a model loading. Reported rather than swallowed:
-            // this runs a handful of times at load, and "why is this host on
-            // pread?" should be answerable from the log.
-            Err(e) => {
-                crate::note_advisory_err(
-                    "io_uring unavailable for whole-file read (using pread)",
-                    &e,
-                );
-                std::os::unix::fs::FileExt::read_exact_at(&f, &mut buf, 0)?
-            }
-        }
+        std::os::unix::fs::FileExt::read_exact_at(&f, &mut buf, 0)?;
     }
     Ok(buf)
 }
 
-/// Write a whole file through io_uring (create -> one ring-backed exact write ->
-/// ring-backed `fsync`). The write twin of [`read_file`], and the same fallback
-/// rule for the same reason: these are small metadata artifacts, a whole-file
-/// write has an exact portable equivalent, and the absence of a ring should not
-/// stop one being saved. Reported rather than swallowed.
+/// Write a whole file via positioned `pwrite` + `fsync`. The write twin of
+/// [`read_file`], avoiding per-call `io_uring` creation/teardown for small
+/// metadata artifacts.
 pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let f = std::fs::File::create(path)?;
     write_open_file(&f, bytes)
@@ -2485,98 +2878,32 @@ pub fn write_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Write and synchronize a new or truncated file already opened by the caller.
 pub fn write_open_file(f: &std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    match Reactor::new(1) {
-        Ok(mut reactor) => {
-            if !bytes.is_empty() {
-                reactor.write_all(f.as_raw_fd(), 0, bytes)?;
-            }
-            // Ordering is safe here only because `write_all` has already reaped
-            // every write completion — see the note on [`Reactor::fsync`].
-            reactor.fsync(f.as_raw_fd())?;
-        }
-        Err(e) => {
-            crate::note_advisory_err(
-                "io_uring unavailable for whole-file write (using pwrite)",
-                &e,
-            );
-            if !bytes.is_empty() {
-                std::os::unix::fs::FileExt::write_all_at(f, bytes, 0)?;
-            }
-            f.sync_all()?;
-        }
+    if !bytes.is_empty() {
+        std::os::unix::fs::FileExt::write_all_at(f, bytes, 0)?;
     }
-    Ok(())
+    f.sync_all()
 }
 
-/// Read at most `max` bytes at `offset` through the ring, returning however many
-/// the file actually had there (so a short file yields a short `Vec`).
-///
-/// [`read_file`] and [`read_file_seq`] cover whole files; this is the shape a
-/// header or index probe needs, where the file itself is far too large to read
-/// and the wanted region is a few dozen bytes at a known place. Callers that
-/// require the full `max` should check the returned length — this deliberately
-/// does not error on a short read, because "the file ends here" is the answer a
-/// probe is asking for.
+/// Read at most `max` bytes at `offset` via positioned `pread`, returning
+/// however many the file actually had there (so a short file yields a short
+/// `Vec`).
 pub fn read_region(path: &std::path::Path, offset: u64, max: usize) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::io::AsRawFd;
     let f = std::fs::File::open(path)?;
     let mut buf = vec![0u8; max];
-    let got = match Reactor::new(1) {
-        Ok(mut reactor) => {
-            let n = {
-                let mut reqs = [ReadReq {
-                    fd: f.as_raw_fd(),
-                    offset,
-                    buf: &mut buf,
-                    tag: 0,
-                }];
-                reactor.read_many(&mut reqs)?[0]
-            };
-            if n < 0 {
-                return Err(match n.checked_neg().and_then(|e| i32::try_from(e).ok()) {
-                    Some(e) => std::io::Error::from_raw_os_error(e),
-                    None => std::io::Error::other(format!(
-                        "io_uring returned an unrepresentable result code {n}"
-                    )),
-                });
-            }
-            n as usize
-        }
-        // Same rule as `read_file`: a probe is a handful of bytes with an exact
-        // portable equivalent, so a missing ring must not stop it.
-        Err(e) => {
-            crate::note_advisory_err("io_uring unavailable for region read (using pread)", &e);
-            std::os::unix::fs::FileExt::read_at(&f, &mut buf, offset)?
-        }
-    };
+    let got = std::os::unix::fs::FileExt::read_at(&f, &mut buf, offset)?;
     buf.truncate(got);
     Ok(buf)
 }
 
-/// Read a whole file whose `stat` size cannot be trusted. `/proc` and `/sys`
-/// report 0 bytes, so [`read_file`]'s size-then-read shape returns empty for
-/// them; this reads through the ring until EOF instead.
-///
-/// Note what it costs. procfs and sysfs are synthetic: the kernel cannot take
-/// io_uring's non-blocking fast path on them, so every read here is punted to an
-/// io-wq worker, which is strictly more work than the `read(2)` it replaces. It
-/// exists so "all I/O is io_uring" holds without exception. Callers on a warm
-/// path should go through [`crate::read_proc_string`], which honours
-/// `COLI_IO_PROCFS=direct`.
+/// Read a whole file whose `stat` size cannot be trusted (`/proc` and `/sys`
+/// report 0 bytes) using a plain sequential `read(2)` loop until EOF — avoiding
+/// per-call `io_uring` creation and io-wq bounces on synthetic files.
 pub fn read_file_seq(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    use std::os::unix::io::AsRawFd;
     let mut f = std::fs::File::open(path)?;
-    match Reactor::new(1) {
-        Ok(mut reactor) => reactor.read_to_end(f.as_raw_fd()),
-        Err(e) => {
-            crate::note_advisory_err("io_uring unavailable for sequential read (using read)", &e);
-            let mut out = Vec::new();
-            f.read_to_end(&mut out)?;
-            Ok(out)
-        }
-    }
+    let mut out = Vec::new();
+    f.read_to_end(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -4067,6 +4394,127 @@ mod tests {
             vec![-(libc::EINVAL as i64); 2],
             "checked range must refuse overflow"
         );
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_fixed_many_reaps_past_stray_advisory_completion() -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let (f, path, data) = temp_file_with(b"fixed-partial-reap", 4099)?;
+        let fd = f.as_raw_fd();
+        let mut reactor = match Reactor::new(8) {
+            Ok(r) => r,
+            Err(e) => {
+                skip_or_fail("read_fixed_many_reaps_past_stray_advisory_completion", &e);
+                std::fs::remove_file(&path)?;
+                return Ok(());
+            }
+        };
+        if reactor.register_read_buffers(vec![vec![0u8; 256]; 2]).is_err() {
+            std::fs::remove_file(&path)?;
+            return Ok(());
+        }
+        // Push a stray advisory NOP directly so its CQE arrives inside
+        // read_fixed_many's wait; previously read_fixed_many returned Err on
+        // the short reap while ReadFixed DMA was still writing registered_bufs.
+        let nop = io_uring::opcode::Nop::new()
+            .build()
+            .user_data(Reactor::ADVISORY_TAG_FOR_TEST);
+        // SAFETY: Nop carries no buffer and is reaped by read_fixed_many below.
+        unsafe { reactor.push_stray_for_test(&nop)? };
+        let mut b0 = vec![0u8; 100];
+        let mut b1 = vec![0u8; 120];
+        let mut reqs = [
+            ReadReq {
+                fd,
+                offset: 0,
+                buf: &mut b0,
+                tag: 0,
+            },
+            ReadReq {
+                fd,
+                offset: 500,
+                buf: &mut b1,
+                tag: 1,
+            },
+        ];
+        let got = reactor.read_fixed_many(&mut reqs)?;
+        assert_eq!(got, vec![100, 120]);
+        assert_eq!(&b0[..], &data[0..100]);
+        assert_eq!(&b1[..], &data[500..620]);
+        std::fs::remove_file(&path)?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_aligned_unaligned_eof_returns_unexpected_eof() -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        // File length 5000 is not 4096-aligned; requesting [4096, 6096) triggers
+        // an unaligned short read of 904 bytes that must surface UnexpectedEof
+        // instead of retrying unaligned and failing with EINVAL.
+        let (f, path, _) = temp_file_with(b"direct-unaligned-eof!", 5000)?;
+        drop(f);
+        let df = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
+            Ok(df) => df,
+            Err(e) => {
+                eprintln!("skipping: filesystem rejects O_DIRECT open: {e}");
+                std::fs::remove_file(&path)?;
+                return Ok(());
+            }
+        };
+        let dfd = df.as_raw_fd();
+        if !super::probe_direct(dfd) {
+            std::fs::remove_file(&path)?;
+            return Ok(());
+        }
+        let mut reactor = match Reactor::new(8) {
+            Ok(r) => r,
+            Err(e) => {
+                skip_or_fail("direct_aligned_unaligned_eof_returns_unexpected_eof", &e);
+                std::fs::remove_file(&path)?;
+                return Ok(());
+            }
+        };
+        let err = reactor.read_direct_aligned(&[(dfd, 4096, 2000)]);
+        std::fs::remove_file(&path)?;
+        match err {
+            Err(e) => assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "expected UnexpectedEof, got {e}"
+            ),
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "read_direct_aligned past EOF unexpectedly succeeded",
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_direct_rejects_empty_file() -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let path = std::env::temp_dir().join(format!("peregrine_empty_{}", std::process::id()));
+        std::fs::write(&path, b"")?;
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+        {
+            Ok(df) => assert!(!super::probe_direct(df.as_raw_fd())),
+            Err(e) => eprintln!("skipping: filesystem rejects O_DIRECT open: {e}"),
+        }
         std::fs::remove_file(&path)?;
         Ok(())
     }

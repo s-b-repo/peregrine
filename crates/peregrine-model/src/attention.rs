@@ -13,7 +13,7 @@
 //! reproducing dense attention.
 
 use crate::dsa::IndexerWeights;
-use crate::math::{rmsnorm_inplace, rope_interleave, softmax};
+use crate::math::{rmsnorm_inplace, rope_interleave_cs, rope_neox_cs, softmax, RopeTable};
 use crate::weight::QtWeight;
 use peregrine_core::{f16_to_f32, f32_to_f16, Cfg, Error};
 use std::sync::Arc;
@@ -23,17 +23,20 @@ use std::sync::Arc;
 /// **`F32` is the default and reproduces what shipped, bit for bit.** `F16`
 /// halves resident KV — `(512 + 64) × 78` latents per token is 175.5 KiB at f32
 /// and 87.8 KiB at f16 — which under `COLI_KV_BUDGET_MB` converts directly into
-/// batch slots. Worth doing before any cleverer scheme, because every published
-/// KV-quantization result is measured against an fp16 baseline: at f32 the
-/// engine starts a full 2× behind the number it would be compared to.
+/// batch slots. `Q8` stores per-row symmetric `i8` plus one `f32` scale per row
+/// (`width + 4` bytes/row: ~4× smaller than `F32` and ~2× smaller than `F16` at
+/// typical `64..512` head/latent widths) using
+/// `peregrine_kernels::{qrow_i8, dot_q8_i8_f32, axpy_q8_i8_f32, dot_q8_i8_i8}`.
 ///
-/// **It changes token values.** The latents are stored rounded, so this is not
-/// an output-neutral knob; size it with `Model::prediction_flip_rate`.
+/// **Narrower dtypes change token values.** The latents are stored rounded or
+/// quantized, so this is not an output-neutral knob; size it with
+/// `Model::prediction_flip_rate`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum KvDtype {
     #[default]
     F32,
     F16,
+    Q8,
 }
 
 impl KvDtype {
@@ -44,14 +47,21 @@ impl KvDtype {
         match s.trim().to_ascii_lowercase().as_str() {
             "f32" | "fp32" | "" => Some(KvDtype::F32),
             "f16" | "fp16" | "half" => Some(KvDtype::F16),
+            "q8" | "q8_0" | "i8" | "int8" => Some(KvDtype::Q8),
             _ => None,
         }
     }
 
-    fn elem_size(self) -> usize {
+    /// Bytes stored per row of `width` elements (includes the 4-byte scale for `Q8`).
+    #[inline]
+    fn row_bytes(self, width: usize) -> usize {
+        if width == 0 {
+            return 0;
+        }
         match self {
-            KvDtype::F32 => 4,
-            KvDtype::F16 => 2,
+            KvDtype::F32 => width * 4,
+            KvDtype::F16 => width * 2,
+            KvDtype::Q8 => width + 4,
         }
     }
 }
@@ -93,6 +103,7 @@ const KV_GROW_ROWS: usize = 256;
 struct KvPool {
     f32s: Vec<Vec<f32>>,
     f16s: Vec<Vec<u16>>,
+    q8s: Vec<(Vec<i8>, Vec<f32>)>,
     bytes: usize,
     cap_bytes: usize,
 }
@@ -102,6 +113,7 @@ impl KvPool {
         KvPool {
             f32s: Vec::new(),
             f16s: Vec::new(),
+            q8s: Vec::new(),
             bytes: 0,
             cap_bytes,
         }
@@ -131,6 +143,16 @@ impl KvPool {
                 v.clear();
                 Some(KvBuf::F16(v))
             }
+            KvDtype::Q8 => {
+                let i = Self::pick(self.q8s.iter().map(|(q, _)| q.capacity()), min_elems)?;
+                let (mut q, mut sc) = self.q8s.swap_remove(i);
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(q.capacity() + sc.capacity() * 4);
+                q.clear();
+                sc.clear();
+                Some(KvBuf::Q8 { q, sc, width: 0 })
+            }
         }
     }
 
@@ -149,6 +171,7 @@ impl KvPool {
         let b = match &buf {
             KvBuf::F32(v) => v.capacity() * 4,
             KvBuf::F16(v) => v.capacity() * 2,
+            KvBuf::Q8 { q, sc, .. } => q.capacity() + sc.capacity() * 4,
         };
         if b == 0 || self.bytes.saturating_add(b) > self.cap_bytes {
             return;
@@ -162,6 +185,11 @@ impl KvPool {
             KvBuf::F16(mut v) => {
                 v.clear();
                 self.f16s.push(v);
+            }
+            KvBuf::Q8 { mut q, mut sc, .. } => {
+                q.clear();
+                sc.clear();
+                self.q8s.push((q, sc));
             }
         }
     }
@@ -191,6 +219,11 @@ fn kv_pool() -> Option<&'static parking_lot::Mutex<KvPool>> {
 enum KvBuf {
     F32(Vec<f32>),
     F16(Vec<u16>),
+    Q8 {
+        q: Vec<i8>,
+        sc: Vec<f32>,
+        width: usize,
+    },
 }
 
 /// Move rows `keep` (ascending, relative to the buffer's own row 0) down so they
@@ -212,6 +245,11 @@ impl KvBuf {
         match dt {
             KvDtype::F32 => KvBuf::F32(Vec::new()),
             KvDtype::F16 => KvBuf::F16(Vec::new()),
+            KvDtype::Q8 => KvBuf::Q8 {
+                q: Vec::new(),
+                sc: Vec::new(),
+                width: 0,
+            },
         }
     }
 
@@ -219,18 +257,25 @@ impl KvBuf {
         match self {
             KvBuf::F32(_) => KvDtype::F32,
             KvBuf::F16(_) => KvDtype::F16,
+            KvBuf::Q8 { .. } => KvDtype::Q8,
         }
     }
 
+    #[cfg(test)]
     fn elems(&self) -> usize {
         match self {
             KvBuf::F32(v) => v.len(),
             KvBuf::F16(v) => v.len(),
+            KvBuf::Q8 { q, .. } => q.len(),
         }
     }
 
     fn bytes(&self) -> usize {
-        self.elems() * self.dtype().elem_size()
+        match self {
+            KvBuf::F32(v) => v.len() * 4,
+            KvBuf::F16(v) => v.len() * 2,
+            KvBuf::Q8 { q, sc, .. } => q.len() + sc.len() * 4,
+        }
     }
 
     /// Keep only rows `keep` (ascending, each `< len/width`) of the trailing
@@ -243,14 +288,61 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => gather_rows(v, from, keep, width),
             KvBuf::F16(v) => gather_rows(v, from, keep, width),
+            KvBuf::Q8 { q, sc, .. } => {
+                gather_rows(q, from, keep, width);
+                gather_rows(sc, from, keep, 1);
+            }
         }
     }
 
     fn push(&mut self, row: &[f32]) {
+        if row.is_empty() {
+            return;
+        }
         self.reserve_for(row.len());
         match self {
             KvBuf::F32(v) => v.extend_from_slice(row),
             KvBuf::F16(v) => v.extend(row.iter().map(|&x| f32_to_f16(x))),
+            KvBuf::Q8 { q, sc, width } => {
+                if *width == 0 {
+                    *width = row.len();
+                }
+                let start = q.len();
+                q.resize(start + row.len(), 0);
+                let s = peregrine_kernels::qrow_i8(row, &mut q[start..start + row.len()]);
+                sc.push(s);
+            }
+        }
+    }
+
+    /// Make room for `add_rows` consecutive rows of `width` in one reservation
+    /// (used by [`LayerKv::append_rows`] to avoid climbing [`KV_GROW_ROWS`]).
+    fn reserve_rows(&mut self, add_rows: usize, width: usize) {
+        if add_rows == 0 || width == 0 {
+            return;
+        }
+        let Some(add_elems) = add_rows.checked_mul(width) else {
+            return;
+        };
+        let is_virgin = match self {
+            KvBuf::F32(v) => v.capacity() == 0,
+            KvBuf::F16(v) => v.capacity() == 0,
+            KvBuf::Q8 { q, sc, .. } => q.capacity() == 0 && sc.capacity() == 0,
+        };
+        if is_virgin {
+            if let Some(pool) = kv_pool() {
+                if let Some(recycled) = pool.lock().take(self.dtype(), add_elems) {
+                    *self = recycled;
+                }
+            }
+        }
+        match self {
+            KvBuf::F32(v) => v.reserve(add_elems),
+            KvBuf::F16(v) => v.reserve(add_elems),
+            KvBuf::Q8 { q, sc, .. } => {
+                q.reserve(add_elems);
+                sc.reserve(add_rows);
+            }
         }
     }
 
@@ -273,8 +365,16 @@ impl KvBuf {
         let (len, cap) = match self {
             KvBuf::F32(v) => (v.len(), v.capacity()),
             KvBuf::F16(v) => (v.len(), v.capacity()),
+            KvBuf::Q8 { q, sc, .. } => {
+                let q_ok = q.capacity() - q.len() >= width;
+                let s_ok = sc.capacity() > sc.len();
+                if q_ok && s_ok {
+                    return;
+                }
+                (q.len(), q.capacity())
+            }
         };
-        if cap - len >= width {
+        if !matches!(self, KvBuf::Q8 { .. }) && cap - len >= width {
             return;
         }
         // A virgin buffer (`cap == 0`) is a fresh admission about to climb the
@@ -287,14 +387,29 @@ impl KvBuf {
             if let Some(pool) = kv_pool() {
                 if let Some(recycled) = pool.lock().take(self.dtype(), width) {
                     *self = recycled;
-                    return;
+                    if let KvBuf::Q8 { q, sc, .. } = self {
+                        if q.capacity() >= width && sc.capacity() >= 1 {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
                 }
             }
         }
-        let grow = width * (len / width).clamp(1, KV_GROW_ROWS);
+        let rows_grow = (len / width).clamp(1, KV_GROW_ROWS);
+        let grow = width * rows_grow;
         match self {
             KvBuf::F32(v) => v.reserve_exact(grow),
             KvBuf::F16(v) => v.reserve_exact(grow),
+            KvBuf::Q8 { q, sc, .. } => {
+                if q.capacity() - q.len() < width {
+                    q.reserve_exact(grow);
+                }
+                if sc.capacity() <= sc.len() {
+                    sc.reserve_exact(rows_grow);
+                }
+            }
         }
     }
 
@@ -312,6 +427,7 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
+            KvBuf::Q8 { q, .. } => q.capacity(),
         }
     }
 
@@ -319,6 +435,14 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => v.truncate(elems),
             KvBuf::F16(v) => v.truncate(elems),
+            KvBuf::Q8 { q, sc, width } => {
+                q.truncate(elems);
+                if elems == 0 {
+                    sc.clear();
+                } else if *width > 0 {
+                    sc.truncate(elems / *width);
+                }
+            }
         }
     }
 
@@ -330,18 +454,71 @@ impl KvBuf {
         match self {
             KvBuf::F32(v) => KvRun::F32(v),
             KvBuf::F16(v) => KvRun::F16(v),
+            KvBuf::Q8 { q, sc, width } => KvRun::Q8 {
+                q,
+                sc,
+                width: *width,
+            },
         }
     }
 
     /// Append a run verbatim. The mixed arms cannot arise — a run always comes
     /// from a buffer of the same cache — but converting beats dropping data if
     /// a future caller ever mixes them.
-    fn extend_run(&mut self, r: KvRun) {
+    fn extend_run(&mut self, r: KvRun, row_width: usize) {
         match (self, r) {
             (KvBuf::F32(v), KvRun::F32(s)) => v.extend_from_slice(s),
             (KvBuf::F16(v), KvRun::F16(s)) => v.extend_from_slice(s),
+            (
+                KvBuf::Q8 { q, sc, width },
+                KvRun::Q8 {
+                    q: sq,
+                    sc: ssc,
+                    width: sw,
+                },
+            ) => {
+                if *width == 0 {
+                    *width = if sw > 0 { sw } else { row_width };
+                }
+                q.extend_from_slice(sq);
+                sc.extend_from_slice(ssc);
+            }
             (KvBuf::F32(v), KvRun::F16(s)) => v.extend(s.iter().map(|&x| f16_to_f32(x))),
             (KvBuf::F16(v), KvRun::F32(s)) => v.extend(s.iter().map(|&x| f32_to_f16(x))),
+            (KvBuf::F32(v), KvRun::Q8 { q, sc, width }) => {
+                let w = if width > 0 { width } else { row_width };
+                if w > 0 {
+                    for (row, &s) in q.chunks_exact(w).zip(sc.iter()) {
+                        v.extend(row.iter().map(|&x| x as f32 * s));
+                    }
+                }
+            }
+            (KvBuf::F16(v), KvRun::Q8 { q, sc, width }) => {
+                let w = if width > 0 { width } else { row_width };
+                if w > 0 {
+                    for (row, &s) in q.chunks_exact(w).zip(sc.iter()) {
+                        v.extend(row.iter().map(|&x| f32_to_f16(x as f32 * s)));
+                    }
+                }
+            }
+            (dst @ KvBuf::Q8 { .. }, KvRun::F32(s)) => {
+                if row_width > 0 {
+                    for row in s.chunks_exact(row_width) {
+                        dst.push(row);
+                    }
+                }
+            }
+            (dst @ KvBuf::Q8 { .. }, KvRun::F16(s)) => {
+                if row_width > 0 {
+                    let mut tmp = vec![0.0f32; row_width];
+                    for row in s.chunks_exact(row_width) {
+                        for (d, &h) in tmp.iter_mut().zip(row) {
+                            *d = f16_to_f32(h);
+                        }
+                        dst.push(&tmp);
+                    }
+                }
+            }
         }
     }
 }
@@ -351,6 +528,11 @@ impl KvBuf {
 enum KvRun<'a> {
     F32(&'a [f32]),
     F16(&'a [u16]),
+    Q8 {
+        q: &'a [i8],
+        sc: &'a [f32],
+        width: usize,
+    },
 }
 
 impl<'a> KvRun<'a> {
@@ -358,6 +540,11 @@ impl<'a> KvRun<'a> {
         match b {
             KvBuf::F32(_) => KvRun::F32(&[]),
             KvBuf::F16(_) => KvRun::F16(&[]),
+            KvBuf::Q8 { width, .. } => KvRun::Q8 {
+                q: &[],
+                sc: &[],
+                width: *width,
+            },
         }
     }
 
@@ -366,6 +553,7 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(v) => v.len(),
             KvRun::F16(v) => v.len(),
+            KvRun::Q8 { q, .. } => q.len(),
         }
     }
 
@@ -380,41 +568,164 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(v) => KvRun::F32(&v[..n]),
             KvRun::F16(v) => KvRun::F16(&v[..n]),
-        }
-    }
-
-    /// `Σ v[i] · self[off + i]`. The `F32` arm is the historical `dot`, term for
-    /// term and in the same order — this must stay bit-identical, since it is
-    /// the default path.
-    #[inline]
-    fn dot(&self, off: usize, width: usize, v: &[f32]) -> f32 {
-        match self {
-            KvRun::F32(s) => s[off..off + width]
-                .iter()
-                .zip(v)
-                .map(|(&x, &y)| x * y)
-                .sum(),
-            KvRun::F16(s) => s[off..off + width]
-                .iter()
-                .zip(v)
-                .map(|(&x, &y)| f16_to_f32(x) * y)
-                .sum(),
-        }
-    }
-
-    /// `acc[i] += a · self[off + i]`.
-    #[inline]
-    fn axpy(&self, off: usize, width: usize, a: f32, acc: &mut [f32]) {
-        match self {
-            KvRun::F32(s) => {
-                for (o, &x) in acc.iter_mut().zip(&s[off..off + width]) {
-                    *o += a * x;
+            KvRun::Q8 { q, sc, width } => {
+                let rows = if *width > 0 { n / *width } else { 0 };
+                KvRun::Q8 {
+                    q: &q[..n],
+                    sc: &sc[..rows.min(sc.len())],
+                    width: *width,
                 }
             }
-            KvRun::F16(s) => {
-                for (o, &x) in acc.iter_mut().zip(&s[off..off + width]) {
-                    *o += a * f16_to_f32(x);
+        }
+    }
+
+    /// `Σ v[i] · self[off + i]`, dispatched through `peregrine_kernels`
+    /// (`dot_f32_f32`, F16C `dot_f16_f32`, or Q8_0 `dot_q8_i8_f32`).
+    #[inline]
+    fn dot(&self, off: usize, width: usize, v: &[f32]) -> f32 {
+        if width == 0 || v.len() < width {
+            return 0.0;
+        }
+        let q = &v[..width];
+        match self {
+            KvRun::F32(s) => {
+                if off + width > s.len() {
+                    return 0.0;
                 }
+                peregrine_kernels::dot_f32_f32(&s[off..off + width], q)
+            }
+            KvRun::F16(s) => {
+                if off + width > s.len() {
+                    return 0.0;
+                }
+                peregrine_kernels::dot_f16_f32(&s[off..off + width], q)
+            }
+            KvRun::Q8 { q: kq, sc, width: rw } => {
+                if *rw == 0 || off + width > kq.len() {
+                    return 0.0;
+                }
+                let Some(&k_scale) = sc.get(off / *rw) else {
+                    return 0.0;
+                };
+                peregrine_kernels::dot_q8_i8_f32(&kq[off..off + width], k_scale, q)
+            }
+        }
+    }
+
+    /// `Σ q_q[i] · self[off + i] · q_scale · k_scale` using AVX-VNNI
+    /// [`peregrine_kernels::dot_q8_i8_i8`] when stored as `Q8`, falling back to
+    /// [`Self::dot`] on `q_f32` for `F32`/`F16`.
+    #[inline]
+    fn dot_i8(&self, off: usize, width: usize, q_q: &[i8], q_scale: f32, q_f32: &[f32]) -> f32 {
+        match self {
+            KvRun::Q8 { q: kq, sc, width: rw } => {
+                if width == 0 || *rw == 0 || q_q.len() < width || off + width > kq.len() {
+                    return 0.0;
+                }
+                let Some(&k_scale) = sc.get(off / *rw) else {
+                    return 0.0;
+                };
+                peregrine_kernels::dot_q8_i8_i8(&kq[off..off + width], k_scale, &q_q[..width], q_scale)
+            }
+            _ => self.dot(off, width, q_f32),
+        }
+    }
+
+    /// Sub-slice dot inside row starting at `row_off`, reusing the row's scale
+    /// for `Q8` so GQA heads never materialize the cache.
+    #[inline]
+    fn dot_sub(&self, row_off: usize, sub_off: usize, v: &[f32]) -> f32 {
+        let len = v.len();
+        let off = row_off + sub_off;
+        if len == 0 {
+            return 0.0;
+        }
+        match self {
+            KvRun::F32(s) => {
+                if off + len > s.len() {
+                    return 0.0;
+                }
+                peregrine_kernels::dot_f32_f32(&s[off..off + len], v)
+            }
+            KvRun::F16(s) => {
+                if off + len > s.len() {
+                    return 0.0;
+                }
+                peregrine_kernels::dot_f16_f32(&s[off..off + len], v)
+            }
+            KvRun::Q8 { q: kq, sc, width: rw } => {
+                if *rw == 0 || off + len > kq.len() {
+                    return 0.0;
+                }
+                let Some(&k_scale) = sc.get(row_off / *rw) else {
+                    return 0.0;
+                };
+                peregrine_kernels::dot_q8_i8_f32(&kq[off..off + len], k_scale, v)
+            }
+        }
+    }
+
+    /// `acc[i] += a · self[off + i]`, dispatched through `peregrine_kernels`.
+    #[inline]
+    fn axpy(&self, off: usize, width: usize, a: f32, acc: &mut [f32]) {
+        if width == 0 || acc.len() < width {
+            return;
+        }
+        let dst = &mut acc[..width];
+        match self {
+            KvRun::F32(s) => {
+                if off + width > s.len() {
+                    return;
+                }
+                peregrine_kernels::axpy_f32_f32(a, &s[off..off + width], dst);
+            }
+            KvRun::F16(s) => {
+                if off + width > s.len() {
+                    return;
+                }
+                peregrine_kernels::axpy_f16_f32(a, &s[off..off + width], dst);
+            }
+            KvRun::Q8 { q: vq, sc, width: rw } => {
+                if *rw == 0 || off + width > vq.len() {
+                    return;
+                }
+                let Some(&v_scale) = sc.get(off / *rw) else {
+                    return;
+                };
+                peregrine_kernels::axpy_q8_i8_f32(a, &vq[off..off + width], v_scale, dst);
+            }
+        }
+    }
+
+    /// Sub-slice axpy inside row starting at `row_off`.
+    #[inline]
+    fn axpy_sub(&self, row_off: usize, sub_off: usize, a: f32, acc: &mut [f32]) {
+        let len = acc.len();
+        let off = row_off + sub_off;
+        if len == 0 {
+            return;
+        }
+        match self {
+            KvRun::F32(s) => {
+                if off + len > s.len() {
+                    return;
+                }
+                peregrine_kernels::axpy_f32_f32(a, &s[off..off + len], acc);
+            }
+            KvRun::F16(s) => {
+                if off + len > s.len() {
+                    return;
+                }
+                peregrine_kernels::axpy_f16_f32(a, &s[off..off + len], acc);
+            }
+            KvRun::Q8 { q: vq, sc, width: rw } => {
+                if *rw == 0 || off + len > vq.len() {
+                    return;
+                }
+                let Some(&v_scale) = sc.get(row_off / *rw) else {
+                    return;
+                };
+                peregrine_kernels::axpy_q8_i8_f32(a, &vq[off..off + len], v_scale, acc);
             }
         }
     }
@@ -423,6 +734,15 @@ impl<'a> KvRun<'a> {
         match self {
             KvRun::F32(s) => out.extend_from_slice(s),
             KvRun::F16(s) => out.extend(s.iter().map(|&x| f16_to_f32(x))),
+            KvRun::Q8 { q, sc, width } => {
+                if *width == 0 {
+                    return;
+                }
+                out.reserve(q.len());
+                for (row, &s) in q.chunks_exact(*width).zip(sc.iter()) {
+                    out.extend(row.iter().map(|&x| x as f32 * s));
+                }
+            }
         }
     }
 }
@@ -655,12 +975,121 @@ impl LayerKv {
         Ok(())
     }
 
+    /// Bulk order-checked append of `n` consecutive rows starting at
+    /// `start_pos`, reserving capacity once up front instead of climbing
+    /// [`KV_GROW_ROWS`] row by row (useful for `SeqKv::import` / checkpoint load).
+    pub fn append_rows(
+        &mut self,
+        start_pos: usize,
+        lc_rows: &[f32],
+        rc_rows: &[f32],
+    ) -> Result<(), Error> {
+        if start_pos != self.len {
+            return Err(Error::Format(format!(
+                "KV cache bulk append out of order: position {start_pos} into a cache of length {}",
+                self.len
+            )));
+        }
+        let n = if self.kv_lora > 0 {
+            if !lc_rows.len().is_multiple_of(self.kv_lora) {
+                return Err(Error::Format(format!(
+                    "KV cache bulk append shape mismatch: lc len {} not divisible by kv_lora {}",
+                    lc_rows.len(),
+                    self.kv_lora
+                )));
+            }
+            lc_rows.len() / self.kv_lora
+        } else if self.qk_rope > 0 {
+            if !rc_rows.len().is_multiple_of(self.qk_rope) {
+                return Err(Error::Format(format!(
+                    "KV cache bulk append shape mismatch: rc len {} not divisible by qk_rope {}",
+                    rc_rows.len(),
+                    self.qk_rope
+                )));
+            }
+            rc_rows.len() / self.qk_rope
+        } else if lc_rows.is_empty() && rc_rows.is_empty() {
+            return Ok(());
+        } else {
+            return Err(Error::Format(
+                "KV cache bulk append: stream widths are zero".into(),
+            ));
+        };
+        let want_lc = n.checked_mul(self.kv_lora).ok_or_else(|| {
+            Error::Format("KV cache bulk append: latent element count overflows usize".into())
+        })?;
+        let want_rc = n.checked_mul(self.qk_rope).ok_or_else(|| {
+            Error::Format("KV cache bulk append: rope element count overflows usize".into())
+        })?;
+        if lc_rows.len() != want_lc || rc_rows.len() != want_rc {
+            return Err(Error::Format(format!(
+                "KV cache bulk append shape mismatch: got ({}, {}), expected ({}, {})",
+                lc_rows.len(),
+                rc_rows.len(),
+                n * self.kv_lora,
+                n * self.qk_rope
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        self.lc.reserve_rows(n, self.kv_lora);
+        self.rc.reserve_rows(n, self.qk_rope);
+        if let KvBuf::F32(v) = &mut self.lc {
+            v.extend_from_slice(lc_rows);
+        } else if self.kv_lora > 0 {
+            for row in lc_rows.chunks_exact(self.kv_lora) {
+                self.lc.push(row);
+            }
+        }
+        if let KvBuf::F32(v) = &mut self.rc {
+            v.extend_from_slice(rc_rows);
+        } else if self.qk_rope > 0 {
+            for row in rc_rows.chunks_exact(self.qk_rope) {
+                self.rc.push(row);
+            }
+        }
+        self.len += n;
+        Ok(())
+    }
+
+    /// Bulk export of the first `n` rows into caller-owned `f32` buffers,
+    /// returning the exported `ix_width` (`0` when no indexer or when `ix` is
+    /// not row-aligned from position 0). Reserves exact space up front.
+    pub fn export_rows_f32(
+        &self,
+        n: usize,
+        lc_out: &mut Vec<f32>,
+        rc_out: &mut Vec<f32>,
+        ix_out: &mut Vec<f32>,
+    ) -> usize {
+        let rows = n.min(self.len);
+        lc_out.reserve(rows * self.kv_lora);
+        rc_out.reserve(rows * self.qk_rope);
+        self.lc_span(rows).extend_f32(rows, self.kv_lora, lc_out);
+        self.rc_span(rows).extend_f32(rows, self.qk_rope, rc_out);
+        let ixw = if self.index_len() == self.len {
+            self.ix_width
+        } else {
+            0
+        };
+        if ixw > 0 {
+            ix_out.reserve(rows * ixw);
+            self.ix_span(rows).extend_f32(rows, ixw, ix_out);
+        }
+        ixw
+    }
+
     /// Logical bytes of the cached latents: what this sequence would cost if it
     /// held every position privately. Unchanged by sharing, so a budget built on
     /// it stays correct (conservatively) however prefixes are shared — see
     /// [`Self::owned_bytes`] and [`Self::shared_bytes`] for the exact split.
     pub fn bytes(&self) -> usize {
-        self.shared_rows * (self.kv_lora + self.qk_rope + self.ix_width) * self.dtype().elem_size()
+        let dt = self.dtype();
+        self.shared_rows
+            * (dt.row_bytes(self.kv_lora)
+                + dt.row_bytes(self.qk_rope)
+                + dt.row_bytes(self.ix_width))
             + self.owned_bytes()
     }
 
@@ -723,13 +1152,13 @@ impl LayerKv {
         let mut rc = KvBuf::new(dt);
         let mut ix = KvBuf::new(dt);
         for run in self.lc_span(n).runs() {
-            lc.extend_run(run);
+            lc.extend_run(run, self.kv_lora);
         }
         for run in self.rc_span(n).runs() {
-            rc.extend_run(run);
+            rc.extend_run(run, self.qk_rope);
         }
         for run in self.ix_span(n).runs() {
-            ix.extend_run(run);
+            ix.extend_run(run, self.ix_width);
         }
         LayerKv {
             shared: Some(Arc::new(KvPrefix { lc, rc, ix })),
@@ -778,23 +1207,6 @@ impl LayerKv {
     /// this rather than `len`.
     pub fn index_len(&self) -> usize {
         self.ix_span(self.len).rows(self.ix_width)
-    }
-
-    /// Width of one DSA indexer key row (`0` = no indexer keys yet). Needed by
-    /// `SeqKv::export_prefix` to slice the `ix` stream it reads via
-    /// [`Self::ix_span`].
-    pub(crate) fn ix_width(&self) -> usize {
-        self.ix_width
-    }
-
-    /// Row widths of the two latent streams — `SeqKv::export_prefix` slices its
-    /// flat `f32` output with these.
-    pub(crate) fn kv_lora_width(&self) -> usize {
-        self.kv_lora
-    }
-
-    pub(crate) fn qk_rope_width(&self) -> usize {
-        self.qk_rope
     }
 
     /// Cache one position's indexer key. Appended in the same order as the
@@ -931,6 +1343,53 @@ impl<'a> KvSpan<'a> {
         }
     }
 
+    /// [`Self::contiguous`] over Q8_0 storage.
+    #[cfg(test)]
+    fn contiguous_q8(q: &'a [i8], sc: &'a [f32], width: usize) -> KvSpan<'a> {
+        KvSpan {
+            head: KvRun::Q8 { q, sc, width },
+            tail: KvRun::Q8 {
+                q: &[],
+                sc: &[],
+                width,
+            },
+        }
+    }
+
+    /// [`Self::split`] over Q8_0 storage.
+    #[cfg(test)]
+    fn split_q8(
+        hq: &'a [i8],
+        hsc: &'a [f32],
+        tq: &'a [i8],
+        tsc: &'a [f32],
+        width: usize,
+    ) -> KvSpan<'a> {
+        KvSpan {
+            head: KvRun::Q8 {
+                q: hq,
+                sc: hsc,
+                width,
+            },
+            tail: KvRun::Q8 {
+                q: tq,
+                sc: tsc,
+                width,
+            },
+        }
+    }
+
+    /// True when this span stores Q8_0 rows (so callers can pre-quantize the
+    /// query once and score with AVX-VNNI `dot_q8_i8_i8`).
+    #[inline]
+    fn is_q8(&self) -> bool {
+        if !self.head.is_empty() {
+            matches!(self.head, KvRun::Q8 { .. })
+        } else {
+            matches!(self.tail, KvRun::Q8 { .. })
+        }
+    }
+
     /// Which run holds row `t`, and its element offset within that run.
     #[inline]
     fn locate(&self, t: usize, width: usize) -> (KvRun<'a>, usize) {
@@ -956,11 +1415,33 @@ impl<'a> KvSpan<'a> {
         run.dot(off, width, v)
     }
 
+    /// Score row `t` against a pre-quantized query when stored as `Q8`
+    /// (`dot_q8_i8_i8`), else fall back to [`Self::dot_row`] on `q_f32`.
+    #[inline]
+    fn dot_row_q8(&self, t: usize, width: usize, q_q: &[i8], q_scale: f32, q_f32: &[f32]) -> f32 {
+        let (run, off) = self.locate(t, width);
+        run.dot_i8(off, width, q_q, q_scale, q_f32)
+    }
+
+    /// Dot `v` against a contiguous slice `[sub_off .. sub_off + v.len()]` of row `t`.
+    #[inline]
+    fn dot_subrow(&self, t: usize, row_width: usize, sub_off: usize, v: &[f32]) -> f32 {
+        let (run, off) = self.locate(t, row_width);
+        run.dot_sub(off, sub_off, v)
+    }
+
     /// `acc[i] += a · row(t)[i]` — the attention-weighted latent accumulation.
     #[inline]
     pub fn axpy_row(&self, t: usize, width: usize, a: f32, acc: &mut [f32]) {
         let (run, off) = self.locate(t, width);
         run.axpy(off, width, a, acc);
+    }
+
+    /// Accumulate `a * row(t)[sub_off .. sub_off + acc.len()]` into `acc`.
+    #[inline]
+    fn axpy_subrow(&self, t: usize, row_width: usize, sub_off: usize, a: f32, acc: &mut [f32]) {
+        let (run, off) = self.locate(t, row_width);
+        run.axpy_sub(off, sub_off, a, acc);
     }
 
     /// Rows `[0, n)` appended to `out` as f32 — the bulk-matmul input, for the
@@ -972,6 +1453,33 @@ impl<'a> KvSpan<'a> {
         if n > h {
             let t = (n - h).min(self.tail.len().checked_div(width).unwrap_or(0));
             self.tail.head(t * width).extend_f32(out);
+        }
+    }
+
+    /// Append a single row `t` as f32 into `out` — lets multi-row GQA/Step5
+    /// prefill grow its materialized KV buffer in O(s_n) instead of rebuilding
+    /// `[0, pos]` on every row (`O(s_n^2)`).
+    pub(crate) fn extend_row_f32(&self, t: usize, width: usize, out: &mut Vec<f32>) {
+        if width == 0 {
+            return;
+        }
+        let (run, off) = self.locate(t, width);
+        let end = (off + width).min(run.len());
+        if off >= end {
+            return;
+        }
+        match run {
+            KvRun::F32(s) => out.extend_from_slice(&s[off..end]),
+            KvRun::F16(s) => out.extend(s[off..end].iter().map(|&x| f16_to_f32(x))),
+            KvRun::Q8 { q, sc, width: rw } => {
+                if rw == 0 {
+                    return;
+                }
+                let Some(&s) = sc.get(off / rw) else {
+                    return;
+                };
+                out.extend(q[off..end].iter().map(|&x| x as f32 * s));
+            }
         }
     }
 
@@ -1014,7 +1522,7 @@ pub struct AttnWeights<'a> {
 
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
+    peregrine_kernels::dot_f32_f32(a, b)
 }
 
 /// Batched q/kv projection front end for `s_n` independent rows (one new token
@@ -1057,13 +1565,28 @@ fn project_batched(
     let mut q = w.q_b.apply_vec(&qr, s_n);
     let comp = w.kv_a.apply_vec(x, s_n);
 
+    let table = RopeTable::from_cfg(c);
+    let half = table.pairs();
+    let mut cs_stack = [0.0f32; 128];
+    let mut sn_stack = [0.0f32; 128];
+    let (mut cs_heap, mut sn_heap);
+    let (cos, sin): (&mut [f32], &mut [f32]) = if half <= 128 {
+        (&mut cs_stack[..half], &mut sn_stack[..half])
+    } else {
+        cs_heap = vec![0.0f32; half];
+        sn_heap = vec![0.0f32; half];
+        (&mut cs_heap[..half], &mut sn_heap[..half])
+    };
     let mut lc_rows = vec![0f32; s_n * kvl];
     let mut rc_rows = vec![0f32; s_n * qk_rope];
     for s in 0..s_n {
         let pos = pos_of[s];
-        for h in 0..h_n {
-            let off = s * h_n * qh + h * qh + qk_nope;
-            rope_interleave(&mut q[off..off + qk_rope], pos, c);
+        if half > 0 {
+            table.fill_cos_sin(pos, cos, sin);
+            for h in 0..h_n {
+                let off = s * h_n * qh + h * qh + qk_nope;
+                rope_interleave_cs(&mut q[off..off + qk_rope], cos, sin);
+            }
         }
         let cs = &comp[s * cw..s * cw + cw];
         let dst_lc = &mut lc_rows[s * kvl..s * kvl + kvl];
@@ -1071,7 +1594,9 @@ fn project_batched(
         rmsnorm_inplace(dst_lc, w.kv_a_ln, c.eps);
         let dst_rc = &mut rc_rows[s * qk_rope..s * qk_rope + qk_rope];
         dst_rc.copy_from_slice(&cs[kvl..cw]);
-        rope_interleave(dst_rc, pos, c);
+        if half > 0 {
+            rope_interleave_cs(dst_rc, cos, sin);
+        }
     }
     (q, qr, lc_rows, rc_rows)
 }
@@ -1167,52 +1692,76 @@ fn attend_dense_rows(
         };
         let kvb_all = w.kv_b.apply_vec(lc_all, tk);
 
+        let mut sc: Vec<f32> = Vec::new();
+        let mut keys: Vec<usize> = Vec::new();
+        let attn_scale = c.attn_scale;
         for &r in &members {
             let nt = rows[r].len;
-            let pos = nt.saturating_sub(1);
-            // keys this query attends: an explicit selection (clamped causal),
-            // or all of them.
-            //
-            // `sel` covers every row because the cores index it positionally,
-            // but a row's entry may be `None`, meaning *dense*. That matters in
-            // a mixed batch: one sequence speculating on a tree must not drag
-            // every other row off this fast path, and materializing `0..nt` per
-            // ordinary row would be O(rows x context) of `usize` for nothing.
-            let mut keys: Vec<usize> = match sel.and_then(|sets| sets.get(r)) {
-                Some(Some(set)) => set.iter().copied().filter(|&t| t < nt).collect(),
-                Some(None) => (0..nt).collect(),
-                // A selection that does not cover this row — rejected by the
-                // public entry point before we get here.
-                None => match sel {
-                    Some(_) => Vec::new(),
-                    None => (0..nt).collect(),
-                },
-            };
-            // A query must always attend at least its own position. An empty
-            // selection (indexer configured with no keys, or every selected key
-            // beyond `pos`) would otherwise softmax an empty score row and leave
-            // the context vector identically zero — silently blanking attention.
-            if keys.is_empty() {
-                keys.push(pos);
+            if nt == 0 {
+                continue;
             }
+            let pos = nt.saturating_sub(1);
+            // `None` means full causal prefix `0..nt`, avoiding materializing
+            // a `(0..nt)` Vec per row on dense prefill.
+            let use_explicit = match sel.and_then(|sets| sets.get(r)) {
+                Some(Some(set)) => {
+                    keys.clear();
+                    keys.extend(set.iter().copied().filter(|&t| t < nt));
+                    if keys.is_empty() {
+                        keys.push(pos);
+                    }
+                    true
+                }
+                Some(None) => false,
+                None => {
+                    if sel.is_some() {
+                        keys.clear();
+                        keys.push(pos);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
             for h in 0..h_n {
                 let qp = &q[r * h_n * qh + h * qh..r * h_n * qh + h * qh + qh];
                 let (q_nope, q_rope) = qp.split_at(qk_nope);
-                let mut sc = vec![0f32; keys.len()];
-                for (i, &t) in keys.iter().enumerate() {
-                    let base = t * h_n * kvb_head + h * kvb_head;
-                    let kn = &kvb_all[base..base + qk_nope];
-                    sc[i] =
-                        (dot(q_nope, kn) + rows[r].rc.dot_row(t, qk_rope, q_rope)) * c.attn_scale;
-                }
-                softmax(&mut sc);
-                let cx = &mut ctx[(r * h_n + h) * vh..(r * h_n + h) * vh + vh];
-                for (i, &t) in keys.iter().enumerate() {
-                    let base = t * h_n * kvb_head + h * kvb_head + qk_nope;
-                    let vv = &kvb_all[base..base + vh];
-                    let a = sc[i];
-                    for d in 0..vh {
-                        cx[d] += a * vv[d];
+                sc.clear();
+                if use_explicit {
+                    sc.reserve(keys.len());
+                    for &t in &keys {
+                        let base = t * h_n * kvb_head + h * kvb_head;
+                        let kn = &kvb_all[base..base + qk_nope];
+                        sc.push(
+                            (dot(q_nope, kn) + rows[r].rc.dot_row(t, qk_rope, q_rope)) * attn_scale,
+                        );
+                    }
+                    softmax(&mut sc);
+                    let cx = &mut ctx[(r * h_n + h) * vh..(r * h_n + h) * vh + vh];
+                    for (&t, &a) in keys.iter().zip(&sc) {
+                        let base = t * h_n * kvb_head + h * kvb_head + qk_nope;
+                        let vv = &kvb_all[base..base + vh];
+                        for d in 0..vh {
+                            cx[d] += a * vv[d];
+                        }
+                    }
+                } else {
+                    sc.reserve(nt);
+                    for t in 0..nt {
+                        let base = t * h_n * kvb_head + h * kvb_head;
+                        let kn = &kvb_all[base..base + qk_nope];
+                        sc.push(
+                            (dot(q_nope, kn) + rows[r].rc.dot_row(t, qk_rope, q_rope)) * attn_scale,
+                        );
+                    }
+                    softmax(&mut sc);
+                    let cx = &mut ctx[(r * h_n + h) * vh..(r * h_n + h) * vh + vh];
+                    for (t, &a) in sc.iter().enumerate() {
+                        let base = t * h_n * kvb_head + h * kvb_head + qk_nope;
+                        let vv = &kvb_all[base..base + vh];
+                        for d in 0..vh {
+                            cx[d] += a * vv[d];
+                        }
                     }
                 }
             }
@@ -1262,92 +1811,139 @@ fn attend_absorb_batched(
     let vh = c.v_head as usize;
     let kvl = c.kv_lora as usize;
 
-    // Row `s` reads only its own KV view + `q[s]` and writes only its own head-block
-    // of `ctx` (stride `h_n*vh`), so rows run on the pool above `par_min` with a
-    // result bit-identical to the serial loop. `par_min` is a parameter only so the
-    // `attend_absorb_parallel_matches_serial` test can force each branch.
+    // Precompute per-row DSA selections once (not once per head).
+    let sel_per_row: Vec<Option<Vec<usize>>> = (0..s_n)
+        .map(|s| {
+            let nt = rows[s].len;
+            sel.and_then(|sets| sets.get(s))
+                .and_then(Option::as_ref)
+                .map(|set| {
+                    let mut k: Vec<usize> = set.iter().copied().filter(|&t| t < nt).collect();
+                    if k.is_empty() && nt > 0 {
+                        k.push(nt.saturating_sub(1));
+                    }
+                    k
+                })
+        })
+        .collect();
+    // Parallelize over `(s, h)` (stride `vh`) so decode (`s_n == 1`) spreads
+    // all `h_n` heads across the pool instead of running single-threaded, and
+    // read `kv_b` rows directly via `axpy_row_f32` / `dot_row_f32` with zero
+    // scratch-row round-trip (preserving exact f32 `to_bits()` parity).
     let mut ctx = vec![0f32; s_n * h_n * vh];
-    peregrine_par::par_rows_mut(&mut ctx, h_n * vh, s_n, par_min, |s, ctx_row| {
+    let attn_scale = c.attn_scale;
+    peregrine_par::par_rows_mut(&mut ctx, vh, s_n * h_n, par_min, |sh, cx| {
+        let s = sh / h_n;
+        let h = sh % h_n;
+        let nt = rows[s].len;
+        if nt == 0 {
+            return;
+        }
         let cache_lc = rows[s].lc;
         let cache_rc = rows[s].rc;
-        let nt = rows[s].len;
-        // Keys this row attends: the DSA selection clamped to its causal prefix
-        // (own position forced in, as the dense core does), or all of them.
-        // `None` keeps the historical `0..nt` loops term for term below — the
-        // default dense path must not move a bit.
-        // A row entry of `None` means *dense* — see the dense core for why a
-        // mixed batch needs that — and takes the untouched `0..nt` loops below.
-        let sel_keys: Option<Vec<usize>> = sel
-            .and_then(|sets| sets.get(s))
-            .and_then(Option::as_ref)
-            .map(|set| {
-                let mut k: Vec<usize> = set.iter().copied().filter(|&t| t < nt).collect();
-                if k.is_empty() {
-                    k.push(nt - 1);
-                }
-                k
-            });
-        // Scratch reused across every head and every kv_b row of this token.
-        // These dequantizations re-derive an immutable weight, so allocating per
-        // call cost ~h_n*(qk_nope+v_head) heap allocations per token per layer.
-        let mut kvb_row = vec![0f32; kvl];
-        let mut qabs = vec![0f32; kvl];
-        let mut clat = vec![0f32; kvl];
-        let mut sc = vec![0f32; nt];
-        for h in 0..h_n {
-            let qp = &q[s * h_n * qh + h * qh..s * h_n * qh + h * qh + qh];
-            let (q_nope, q_rope) = qp.split_at(qk_nope);
-            let rbase = h * (qk_nope + vh);
+        let sel_keys = sel_per_row[s].as_deref();
+        let qp = &q[s * h_n * qh + h * qh..s * h_n * qh + h * qh + qh];
+        let (q_nope, q_rope) = qp.split_at(qk_nope);
+        let rbase = h * (qk_nope + vh);
 
-            // qabs = Σ_d q_nope[d] · kv_b_row(rbase+d)   (absorb k_nope into q)
-            qabs.fill(0.0);
-            for (d, &qd) in q_nope.iter().enumerate().take(qk_nope) {
-                w.kv_b.dequant_row_into(rbase + d, &mut kvb_row);
-                for (acc, &kv) in qabs.iter_mut().zip(kvb_row.iter()).take(kvl) {
-                    *acc += qd * kv;
-                }
-            }
+        let mut qabs_stack = [0.0f32; 512];
+        let mut qabs_heap;
+        let qabs: &mut [f32] = if kvl <= qabs_stack.len() {
+            &mut qabs_stack[..kvl]
+        } else {
+            qabs_heap = vec![0.0f32; kvl];
+            &mut qabs_heap[..kvl]
+        };
+        qabs.fill(0.0);
+        // qabs = Σ_d q_nope[d] · kv_b_row(rbase+d) (exact f32, no temp row)
+        for (d, &qd) in q_nope.iter().enumerate().take(qk_nope) {
+            w.kv_b.axpy_row_f32(rbase + d, qd, qabs);
+        }
 
-            sc.clear();
-            match &sel_keys {
+        let sc_len = sel_keys.map_or(nt, |k| k.len());
+        let mut sc = vec![0f32; sc_len];
+        if cache_lc.is_q8() || cache_rc.is_q8() {
+            // Pre-quantize `qabs` and `q_rope` once per head so Q8_0 rows score
+            // via AVX-VNNI `dot_q8_i8_i8` instead of widening every cached key.
+            let mut qabs_i8_stack = [0i8; 512];
+            let mut qabs_i8_heap;
+            let qabs_q: &mut [i8] = if kvl <= qabs_i8_stack.len() {
+                &mut qabs_i8_stack[..kvl]
+            } else {
+                qabs_i8_heap = vec![0i8; kvl];
+                &mut qabs_i8_heap[..kvl]
+            };
+            let qabs_sc = if cache_lc.is_q8() && kvl > 0 {
+                peregrine_kernels::qrow_i8(qabs, qabs_q)
+            } else {
+                0.0
+            };
+            let mut qr_i8_stack = [0i8; 128];
+            let mut qr_i8_heap;
+            let qr_q: &mut [i8] = if qk_rope <= qr_i8_stack.len() {
+                &mut qr_i8_stack[..qk_rope]
+            } else {
+                qr_i8_heap = vec![0i8; qk_rope];
+                &mut qr_i8_heap[..qk_rope]
+            };
+            let qr_sc = if cache_rc.is_q8() && qk_rope > 0 {
+                peregrine_kernels::qrow_i8(q_rope, qr_q)
+            } else {
+                0.0
+            };
+            match sel_keys {
                 Some(keys) => {
-                    sc.resize(keys.len(), 0.0);
                     for (i, &t) in keys.iter().enumerate() {
-                        let raw =
-                            cache_lc.dot_row(t, kvl, &qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
-                        sc[i] = raw * c.attn_scale;
+                        let raw = cache_lc.dot_row_q8(t, kvl, qabs_q, qabs_sc, qabs)
+                            + cache_rc.dot_row_q8(t, qk_rope, qr_q, qr_sc, q_rope);
+                        sc[i] = raw * attn_scale;
                     }
                 }
                 None => {
-                    sc.resize(nt, 0.0);
+                    for (t, sct) in sc.iter_mut().enumerate().take(nt) {
+                        let raw = cache_lc.dot_row_q8(t, kvl, qabs_q, qabs_sc, qabs)
+                            + cache_rc.dot_row_q8(t, qk_rope, qr_q, qr_sc, q_rope);
+                        *sct = raw * attn_scale;
+                    }
+                }
+            }
+        } else {
+            match sel_keys {
+                Some(keys) => {
+                    for (i, &t) in keys.iter().enumerate() {
+                        let raw =
+                            cache_lc.dot_row(t, kvl, qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
+                        sc[i] = raw * attn_scale;
+                    }
+                }
+                None => {
                     for (t, sct) in sc.iter_mut().enumerate().take(nt) {
                         let raw =
-                            cache_lc.dot_row(t, kvl, &qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
-                        *sct = raw * c.attn_scale;
+                            cache_lc.dot_row(t, kvl, qabs) + cache_rc.dot_row(t, qk_rope, q_rope);
+                        *sct = raw * attn_scale;
                     }
                 }
             }
-            softmax(&mut sc);
+        }
+        softmax(&mut sc);
 
-            // clat = Σ_t sc[t] · Lc[t]; ctx = kv_b value rows · clat
-            clat.fill(0.0);
-            match &sel_keys {
-                Some(keys) => {
-                    for (i, &t) in keys.iter().enumerate() {
-                        cache_lc.axpy_row(t, kvl, sc[i], &mut clat);
-                    }
-                }
-                None => {
-                    for (t, &a) in sc.iter().enumerate().take(nt) {
-                        cache_lc.axpy_row(t, kvl, a, &mut clat);
-                    }
+        // clat = Σ_t sc[t] · Lc[t]; ctx = kv_b value rows · clat
+        qabs.fill(0.0);
+        let clat = qabs;
+        match sel_keys {
+            Some(keys) => {
+                for (i, &t) in keys.iter().enumerate() {
+                    cache_lc.axpy_row(t, kvl, sc[i], clat);
                 }
             }
-            let cx = &mut ctx_row[h * vh..h * vh + vh];
-            for (j, out) in cx.iter_mut().enumerate() {
-                w.kv_b.dequant_row_into(rbase + qk_nope + j, &mut kvb_row);
-                *out = dot(&kvb_row, &clat);
+            None => {
+                for (t, &a) in sc.iter().enumerate().take(nt) {
+                    cache_lc.axpy_row(t, kvl, a, clat);
+                }
             }
+        }
+        for (j, out) in cx.iter_mut().enumerate() {
+            *out = w.kv_b.dot_row_f32(rbase + qk_nope + j, clat);
         }
     });
     ctx
@@ -1809,11 +2405,29 @@ pub fn gqa_attention(
     c: &Cfg,
 ) -> Result<Vec<f32>, Error> {
     let nh = c.n_heads as usize;
-    let nkv = (c.n_kv_heads as usize).max(1);
+    let nkv = c.n_kv_heads as usize;
     let hd = c.head_dim as usize;
+    let d = c.hidden as usize;
+    if nh == 0 || nkv == 0 || hd == 0 || !nh.is_multiple_of(nkv) || x.len() != s_n * d {
+        return Err(Error::Format("gqa: invalid attention geometry".into()));
+    }
+    if s_n == 0 {
+        return Ok(Vec::new());
+    }
     let group = nh / nkv;
     let kdim = nkv * hd;
-    let table = crate::math::RopeTable::from_cfg(c); // span = qk_rope (partial under HybridGdn)
+    let table = RopeTable::from_cfg(c); // span = qk_rope (partial under HybridGdn)
+    let half = table.pairs();
+    let mut cs_stack = [0.0f32; 128];
+    let mut sn_stack = [0.0f32; 128];
+    let (mut cs_heap, mut sn_heap);
+    let (cos, sin): (&mut [f32], &mut [f32]) = if half <= 128 {
+        (&mut cs_stack[..half], &mut sn_stack[..half])
+    } else {
+        cs_heap = vec![0.0f32; half];
+        sn_heap = vec![0.0f32; half];
+        (&mut cs_heap[..half], &mut sn_heap[..half])
+    };
 
     let qg = w.wq.apply_vec(x, s_n); // [s_n, nh*hd] or [s_n, 2*nh*hd] gated
                                      // De-interleave the gated projection up front: head h's block is
@@ -1838,70 +2452,67 @@ pub fn gqa_attention(
     let v_all = w.wv.apply_vec(x, s_n);
 
     let mut ctx_out = vec![0.0f32; s_n * nh * hd];
-    let mut kbuf: Vec<f32> = Vec::new();
-    let mut vbuf: Vec<f32> = Vec::new();
-    let mut scores: Vec<f32> = Vec::new();
+    let attn_scale = c.attn_scale;
     for s in 0..s_n {
         let pos = pos_base + s;
+        if half > 0 {
+            table.fill_cos_sin(pos, cos, sin);
+        }
         // Queries and keys: per-head RMS norm, then RoPE over the rotary span.
         let q_row = &mut qg[s * q_row_w..s * q_row_w + nh * hd];
         for h in 0..nh {
             let qh = &mut q_row[h * hd..(h + 1) * hd];
             crate::math::rmsnorm_inplace(qh, w.q_norm, c.eps);
-            crate::math::rope_neox_with(qh, pos, &table);
+            if half > 0 {
+                rope_neox_cs(qh, cos, sin);
+            }
         }
         let k_row = &mut k_all[s * kdim..(s + 1) * kdim];
         for h in 0..nkv {
             let kh = &mut k_row[h * hd..(h + 1) * hd];
             crate::math::rmsnorm_inplace(kh, w.k_norm, c.eps);
-            crate::math::rope_neox_with(kh, pos, &table);
+            if half > 0 {
+                rope_neox_cs(kh, cos, sin);
+            }
         }
         cache.append(pos, k_row, &v_all[s * kdim..(s + 1) * kdim])?;
-        // Attend this row over its causal prefix (0..=pos). Spans are
-        // materialized per row — O(n²) over a long prefill, which is the simple
-        // correct form; chunked prefill bounds it, and the resident regime this
-        // arch targets is decode-dominated (s_n = 1, one materialization).
         let tk = pos + 1;
         let ks = cache.lc_span(tk);
-        let k_mat: &[f32] = match ks.as_contiguous_f32(tk, kdim) {
-            Some(m) => m,
-            None => {
-                kbuf.clear();
-                ks.extend_f32(tk, kdim, &mut kbuf);
-                &kbuf
-            }
-        };
         let vs = cache.rc_span(tk);
-        let v_mat: &[f32] = match vs.as_contiguous_f32(tk, kdim) {
-            Some(m) => m,
-            None => {
-                vbuf.clear();
-                vs.extend_f32(tk, kdim, &mut vbuf);
-                &vbuf
-            }
-        };
         let q_row = &qg[s * q_row_w..s * q_row_w + nh * hd];
-        for h in 0..nh {
-            let qh = &q_row[h * hd..(h + 1) * hd];
-            let kv_off = (h / group) * hd;
-            scores.clear();
-            scores.extend((0..tk).map(|t| {
-                let kt = &k_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
-                qh.iter().zip(kt).map(|(a, b)| a * b).sum::<f32>() * c.attn_scale
-            }));
-            crate::math::softmax(&mut scores);
-            let out = &mut ctx_out[s * nh * hd + h * hd..s * nh * hd + (h + 1) * hd];
-            for (t, &a) in scores.iter().enumerate() {
-                let vt = &v_mat[t * kdim + kv_off..t * kdim + kv_off + hd];
-                for (o, &vv) in out.iter_mut().zip(vt) {
-                    *o += a * vv;
+        let ctx_row = &mut ctx_out[s * nh * hd..(s + 1) * nh * hd];
+        // Group-head GQA tiling reading directly from `KvSpan` (dispatched to
+        // `dot_{f32,f16,q8}` and `axpy_{f32,f16,q8}` with zero cache copy even
+        // on split/F16/Q8 caches), parallelized across KV heads above threshold.
+        let kv_par_gate = if nkv >= 2 && tk.saturating_mul(nh).saturating_mul(hd) >= 1 << 16 {
+            peregrine_par::PAR_ATTN_MIN
+        } else {
+            usize::MAX
+        };
+        peregrine_par::par_rows_mut(ctx_row, group * hd, nkv, kv_par_gate, |kvh, g_out| {
+            let kv_off = kvh * hd;
+            let h0 = kvh * group;
+            let mut scores_g = vec![0.0f32; group * tk];
+            for t in 0..tk {
+                for g in 0..group {
+                    let qh = &q_row[(h0 + g) * hd..(h0 + g + 1) * hd];
+                    scores_g[g * tk + t] = ks.dot_subrow(t, kdim, kv_off, qh) * attn_scale;
                 }
             }
-        }
+            for g in 0..group {
+                crate::math::softmax(&mut scores_g[g * tk..(g + 1) * tk]);
+            }
+            for t in 0..tk {
+                for g in 0..group {
+                    let a = scores_g[g * tk + t];
+                    let out = &mut g_out[g * hd..(g + 1) * hd];
+                    vs.axpy_subrow(t, kdim, kv_off, a, out);
+                }
+            }
+        });
         if let Some(gate_all) = &gate_all {
             let gate = &gate_all[s * nh * hd..(s + 1) * nh * hd];
-            let out = &mut ctx_out[s * nh * hd..(s + 1) * nh * hd];
-            for (o, &g) in out.iter_mut().zip(gate) {
+            for (o, &g) in ctx_row.iter_mut().zip(gate) {
                 *o *= crate::math::sigmoidf(g);
             }
         }
@@ -2563,7 +3174,7 @@ mod tests {
                     "reads back exactly what was written"
                 )
             }
-            KvBuf::F16(_) => return Err("dtype must round-trip"),
+            KvBuf::F16(_) | KvBuf::Q8 { .. } => return Err("dtype must round-trip"),
         }
         Ok(())
     }
@@ -2623,6 +3234,7 @@ mod tests {
         let large_cap = match &large {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
+            KvBuf::Q8 { q, .. } => q.capacity(),
         };
         pool.give(small);
         pool.give(large);
@@ -2632,6 +3244,7 @@ mod tests {
         let got_cap = match &got {
             KvBuf::F32(v) => v.capacity(),
             KvBuf::F16(v) => v.capacity(),
+            KvBuf::Q8 { q, .. } => q.capacity(),
         };
         assert_eq!(
             got_cap, large_cap,
@@ -3185,6 +3798,407 @@ mod tests {
             .zip(&part[d..])
             .any(|(a, b)| a.to_bits() != b.to_bits());
         assert!(row1_differs, "position 1 must feel the span difference");
+        Ok(())
+    }
+
+    #[test]
+    fn attend_absorb_nt_zero_and_gqa_divisibility_guards() -> Result<(), peregrine_core::Error> {
+        let c = cfg()?;
+        let w = make_weights(&c, 61);
+        let (h_n, qh, vh) = (c.n_heads as usize, c.qk_head as usize, c.v_head as usize);
+        let q = vec![0.25f32; h_n * qh];
+        let empty_rows = [RowAttn {
+            len: 0,
+            lc: KvSpan::contiguous(&[]),
+            rc: KvSpan::contiguous(&[]),
+        }];
+        let sel = [Some(Vec::new())];
+        let out = attend_absorb_batched(&w.view(), &q, &empty_rows, &c, usize::MAX, Some(&sel));
+        assert_eq!(out, vec![0.0f32; h_n * vh]);
+
+        let gc = gqa_cfg()?;
+        let gw = make_gqa_weights(&gc, 63, false, false);
+        let x = vec![0.0f32; gc.hidden as usize];
+        let mut cache = LayerKv::new(gc.kv_row_a() as usize, gc.kv_row_b() as usize);
+
+        let mut bad_div = gc.clone();
+        bad_div.n_kv_heads = 3; // n_heads=4 not divisible by 3
+        assert!(gqa_attention(&gw.view(), &x, 1, 0, &mut cache, &bad_div).is_err());
+
+        let mut zero_kv = gc.clone();
+        zero_kv.n_kv_heads = 0;
+        assert!(gqa_attention(&gw.view(), &x, 1, 0, &mut cache, &zero_kv).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gqa_f16_incremental_prefill_matches_stepwise() -> Result<(), peregrine_core::Error> {
+        let c = gqa_cfg()?;
+        let w = make_gqa_weights(&c, 83, true, false);
+        let d = c.hidden as usize;
+        let mut r = Lcg(89);
+        let x: Vec<f32> = (0..6 * d).map(|_| r.f()).collect();
+        let mut ca = LayerKv::with_dtype(c.kv_row_a() as usize, c.kv_row_b() as usize, KvDtype::F16);
+        let all = gqa_attention(&w.view(), &x, 6, 0, &mut ca, &c)?;
+        let mut cb = LayerKv::with_dtype(c.kv_row_a() as usize, c.kv_row_b() as usize, KvDtype::F16);
+        let mut step = Vec::new();
+        for s in 0..6 {
+            step.extend(gqa_attention(
+                &w.view(),
+                &x[s * d..(s + 1) * d],
+                1,
+                s,
+                &mut cb,
+                &c,
+            )?);
+        }
+        assert!(
+            all.iter().zip(&step).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "incremental f16 GQA prefill must match stepwise bit-identically"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn q8_kv_parse_ram_size_and_round_trip() -> Result<(), peregrine_core::Error> {
+        for s in ["q8", "Q8", "q8_0", "i8", "int8"] {
+            assert_eq!(KvDtype::parse(s), Some(KvDtype::Q8), "parse({s})");
+        }
+        // Realistic MLA (512, 64) and GQA (256, 256) widths must be <= 1/3 of f32.
+        for (kvl, qkr) in [(512usize, 64usize), (128, 64), (256, 256)] {
+            let mut r = Lcg(0x0800_512E + kvl as u64);
+            let n = 12usize;
+            let lc: Vec<f32> = (0..n * kvl).map(|_| r.f()).collect();
+            let rc: Vec<f32> = (0..n * qkr).map(|_| r.f()).collect();
+            let mut f32_kv = LayerKv::with_dtype(kvl, qkr, KvDtype::F32);
+            let mut q8_kv = LayerKv::with_dtype(kvl, qkr, KvDtype::Q8);
+            f32_kv.append_rows(0, &lc, &rc)?;
+            q8_kv.append_rows(0, &lc, &rc)?;
+            assert_eq!(q8_kv.dtype(), KvDtype::Q8);
+            assert!(
+                q8_kv.bytes() * 3 <= f32_kv.bytes(),
+                "({kvl},{qkr}): Q8 {} B must be <= 1/3 of F32 {} B",
+                q8_kv.bytes(),
+                f32_kv.bytes()
+            );
+            // Export -> import round-trip stays within Q8 quantization step (~amax/127).
+            let (mut ex_lc, mut ex_rc, mut ex_ix) = (Vec::new(), Vec::new(), Vec::new());
+            let ixw = q8_kv.export_rows_f32(n, &mut ex_lc, &mut ex_rc, &mut ex_ix);
+            assert_eq!(ixw, 0);
+            let mut re_kv = LayerKv::with_dtype(kvl, qkr, KvDtype::Q8);
+            re_kv.append_rows(0, &ex_lc, &ex_rc)?;
+            let (mut re_lc, mut re_rc, mut re_ix) = (Vec::new(), Vec::new(), Vec::new());
+            re_kv.export_rows_f32(n, &mut re_lc, &mut re_rc, &mut re_ix);
+            for (orig, dec) in lc.iter().zip(&ex_lc) {
+                assert!((orig - dec).abs() <= 0.015, "lc orig={orig} dec={dec}");
+            }
+            for (orig, dec) in rc.iter().zip(&ex_rc) {
+                assert!((orig - dec).abs() <= 0.015, "rc orig={orig} dec={dec}");
+            }
+            for (a, b) in ex_lc.iter().zip(&re_lc) {
+                assert!((a - b).abs() <= 0.01, "round-trip lc {a} vs {b}");
+            }
+            for (a, b) in ex_rc.iter().zip(&re_rc) {
+                assert!((a - b).abs() <= 0.01, "round-trip rc {a} vs {b}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn q8_span_kernels_split_retain_and_pool() -> Result<(), &'static str> {
+        let width = 32usize;
+        let rows = 5usize;
+        let mut r = Lcg(0x98_59_A17);
+        let vals: Vec<f32> = (0..rows * width).map(|_| r.f() * 2.0).collect();
+        let mut q = vec![0i8; rows * width];
+        let mut sc = vec![0.0f32; rows];
+        for t in 0..rows {
+            sc[t] = peregrine_kernels::qrow_i8(
+                &vals[t * width..(t + 1) * width],
+                &mut q[t * width..(t + 1) * width],
+            );
+        }
+        let probe: Vec<f32> = (0..width).map(|_| r.f()).collect();
+        let mut probe_q = vec![0i8; width];
+        let probe_sc = peregrine_kernels::qrow_i8(&probe, &mut probe_q);
+
+        let full = KvSpan::contiguous_q8(&q, &sc, width);
+        assert!(full.is_q8());
+        assert_eq!(full.rows(width), rows);
+        assert!(full.as_contiguous_f32(rows, width).is_none());
+
+        for cut in 0..=rows {
+            let split = KvSpan::split_q8(
+                &q[..cut * width],
+                &sc[..cut],
+                &q[cut * width..],
+                &sc[cut..],
+                width,
+            );
+            assert_eq!(span_rows(split, rows, width), span_rows(full, rows, width));
+            for t in 0..rows {
+                let d_f = split.dot_row(t, width, &probe);
+                let d_f_ref = peregrine_kernels::dot_q8_i8_f32_scalar(
+                    &q[t * width..(t + 1) * width],
+                    sc[t],
+                    &probe,
+                );
+                assert!((d_f - d_f_ref).abs() <= 1e-4 * (1.0 + d_f_ref.abs()));
+
+                let d_i = split.dot_row_q8(t, width, &probe_q, probe_sc, &probe);
+                let d_i_ref = peregrine_kernels::dot_q8_i8_i8_scalar(
+                    &q[t * width..(t + 1) * width],
+                    sc[t],
+                    &probe_q,
+                    probe_sc,
+                );
+                assert_eq!(d_i.to_bits(), d_i_ref.to_bits(), "dot_q8_i8_i8 bit-exact");
+
+                let (mut a, mut b) = (vec![0.5f32; width], vec![0.5f32; width]);
+                split.axpy_row(t, width, 0.75, &mut a);
+                peregrine_kernels::axpy_q8_i8_f32_scalar(
+                    0.75,
+                    &q[t * width..(t + 1) * width],
+                    sc[t],
+                    &mut b,
+                );
+                for (x, y) in a.iter().zip(&b) {
+                    assert!((x - y).abs() <= 1e-5 * (1.0 + y.abs()));
+                }
+            }
+        }
+
+        // Pool round-trip keeps Q8 isolated from F32/F16.
+        let mut pool = KvPool::new(4096);
+        let mut buf = KvBuf::new(KvDtype::Q8);
+        buf.push(&vals[..width]);
+        pool.give(buf);
+        assert!(pool.take(KvDtype::F32, 1).is_none());
+        assert!(pool.take(KvDtype::F16, 1).is_none());
+        let taken = pool.take(KvDtype::Q8, width).ok_or("q8 buffer pooled")?;
+        assert_eq!(taken.dtype(), KvDtype::Q8);
+        assert_eq!(taken.elems(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn q8_kv_attention_tracks_f32_and_shares_verbatim() -> Result<(), peregrine_core::Error> {
+        let c = Cfg::from_json(&serde_json::json!({
+            "hidden_size": 32, "num_hidden_layers": 2, "num_attention_heads": 2,
+            "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 8,
+            "intermediate_size": 8, "first_k_dense_replace": 1, "q_lora_rank": 16,
+            "kv_lora_rank": 64, "qk_nope_head_dim": 8, "qk_rope_head_dim": 16,
+            "v_head_dim": 8, "n_shared_experts": 1, "vocab_size": 32, "n_group": 1,
+            "topk_group": 1, "rope_parameters": {"rope_theta": 10000.0}, "rms_norm_eps": 1e-5
+        }))?;
+        let w = make_weights(&c, 0x98A7);
+        let (hidden, kvl, qkr) = (c.hidden as usize, c.kv_lora as usize, c.qk_rope as usize);
+        let n = 6usize;
+        let mut r = Lcg(0x98_A77E);
+        let x: Vec<f32> = (0..n * hidden).map(|_| r.f()).collect();
+
+        for dense in [true, false] {
+            let mut wide = LayerKv::with_dtype(kvl, qkr, KvDtype::F32);
+            let want = attend_either(dense, &w.view(), &x, n, 0, &mut wide, &c)?;
+            let mut q8 = LayerKv::with_dtype(kvl, qkr, KvDtype::Q8);
+            let got = attend_either(dense, &w.view(), &x, n, 0, &mut q8, &c)?;
+            assert!(
+                q8.bytes() * 3 <= wide.bytes(),
+                "dense={dense}: Q8 {} B must be <= 1/3 of F32 {} B",
+                q8.bytes(),
+                wide.bytes()
+            );
+            let max_rel = want
+                .iter()
+                .zip(&got)
+                .map(|(p, q)| (p - q).abs() / p.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            let differs = want
+                .iter()
+                .zip(&got)
+                .any(|(p, q)| p.to_bits() != q.to_bits());
+            // Random unscaled [-1,1] weights amplify softmax logit error and
+            // `w.o`'s int8 activation grid (measured: dense=0.066, absorb
+            // post-w.o=0.154 with `dot_q8_i8_i8` vs 0.108 with f32 query).
+            // Check pre-`w.o` context directly for tighter Q8 bounds.
+            if !dense {
+                let (mut ex_lc, mut ex_rc, mut ex_ix) = (Vec::new(), Vec::new(), Vec::new());
+                q8.export_rows_f32(n, &mut ex_lc, &mut ex_rc, &mut ex_ix);
+                let mut q8_as_f32 = LayerKv::with_dtype(kvl, qkr, KvDtype::F32);
+                q8_as_f32.append_rows(0, &ex_lc, &ex_rc)?;
+                let pos_of: Vec<usize> = (0..n).collect();
+                let (q_mat, _, _, _) = project_batched(&w.view(), &x, n, &pos_of, &c);
+                let ctx_f32 = attend_absorb(&w.view(), &q_mat, n, 0, &wide, &c);
+                let ctx_qf = attend_absorb(&w.view(), &q_mat, n, 0, &q8_as_f32, &c);
+                let ctx_q8 = attend_absorb(&w.view(), &q_mat, n, 0, &q8, &c);
+                let ctx_rel_qf = ctx_f32
+                    .iter()
+                    .zip(&ctx_qf)
+                    .map(|(p, q)| (p - q).abs() / p.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                let ctx_rel_q8 = ctx_f32
+                    .iter()
+                    .zip(&ctx_q8)
+                    .map(|(p, q)| (p - q).abs() / p.abs().max(1.0))
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    ctx_rel_qf < 0.05,
+                    "absorb pre-w.o ctx (q8 KV + f32 Q) max_rel={ctx_rel_qf:.4}"
+                );
+                assert!(
+                    ctx_rel_q8 < 0.08,
+                    "absorb pre-w.o ctx (q8 KV + i8 Q) max_rel={ctx_rel_q8:.4}"
+                );
+            }
+            let tol = if dense { 0.10 } else { 0.20 };
+            assert!(
+                max_rel < tol,
+                "MLA dense={dense} max_rel={max_rel:.4} exceeds tol {tol}"
+            );
+            assert!(differs, "Q8 MLA must actually quantize");
+        }
+
+        // Prefix sharing keeps Q8 verbatim and continues bit-identically.
+        let mut src = LayerKv::with_dtype(kvl, qkr, KvDtype::Q8);
+        mla_attention_absorb(&w.view(), &x[..4 * hidden], 4, 0, &mut src, &c)?;
+        let frozen = src.clone_prefix(4);
+        assert_eq!(frozen.dtype(), KvDtype::Q8);
+        assert_eq!(
+            span_rows(frozen.lc_span(4), 4, kvl),
+            span_rows(src.lc_span(4), 4, kvl)
+        );
+        let mut shared = frozen.clone_prefix(4);
+        let via_shared =
+            mla_attention_absorb(&w.view(), &x[4 * hidden..], 2, 4, &mut shared, &c)?;
+        let via_src = mla_attention_absorb(&w.view(), &x[4 * hidden..], 2, 4, &mut src, &c)?;
+        assert!(via_shared
+            .iter()
+            .zip(&via_src)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        // GQA Q8 vs F32.
+        let gc = Cfg::from_json(&serde_json::json!({
+            "model_type": "qwen3", "vocab_size": 32, "hidden_size": 32,
+            "intermediate_size": 8, "num_hidden_layers": 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+            "rope_theta": 10000.0, "rms_norm_eps": 1e-6, "eos_token_id": 0
+        }))?;
+        let gw = make_gqa_weights(&gc, 0x9864, true, false);
+        let gx: Vec<f32> = (0..5 * 32).map(|_| r.f()).collect();
+        let mut g_f32 = LayerKv::with_dtype(gc.kv_row_a() as usize, gc.kv_row_b() as usize, KvDtype::F32);
+        let mut g_q8 = LayerKv::with_dtype(gc.kv_row_a() as usize, gc.kv_row_b() as usize, KvDtype::Q8);
+        let g_want = gqa_attention(&gw.view(), &gx, 5, 0, &mut g_f32, &gc)?;
+        let g_got = gqa_attention(&gw.view(), &gx, 5, 0, &mut g_q8, &gc)?;
+        assert!(
+            g_q8.bytes() * 3 <= g_f32.bytes(),
+            "GQA Q8 {} B must be <= 1/3 of F32 {} B",
+            g_q8.bytes(),
+            g_f32.bytes()
+        );
+        // GQA uses `dot_q8_i8_f32`/`axpy_q8_i8_f32` directly (no query quant).
+        // On random unscaled [-1,1] weights, Q8 (step ~amax/127) plus `w.o`'s
+        // int8 activation rescaling measures ~0.083 max_rel.
+        let mut g_differs = false;
+        for (k, (p, q)) in g_want.iter().zip(&g_got).enumerate() {
+            let scale = p.abs().max(1.0);
+            assert!(
+                (p - q).abs() < 0.12 * scale,
+                "GQA idx={k}: {p} vs {q}"
+            );
+            g_differs |= p.to_bits() != q.to_bits();
+        }
+        assert!(g_differs, "Q8 GQA must actually quantize");
+        Ok(())
+    }
+
+    #[test]
+    fn f16_and_f32_kernel_wiring_matches_scalar_reference() {
+        let mut r = Lcg(0xF16F32);
+        let width = 37usize; // odd tail exercises SIMD + scalar tail
+        let vals: Vec<f32> = (0..2 * width).map(|_| r.f()).collect();
+        let f16_vals: Vec<u16> = vals.iter().map(|&v| f32_to_f16(v)).collect();
+        let f16_dec: Vec<f32> = f16_vals.iter().map(|&h| f16_to_f32(h)).collect();
+        let q: Vec<f32> = (0..width).map(|_| r.f()).collect();
+
+        let sp_f32 = KvSpan::contiguous(&f16_dec);
+        let sp_f16 = KvSpan::contiguous_f16(&f16_vals);
+        for t in 0..2 {
+            let d32 = sp_f32.dot_row(t, width, &q);
+            let d16 = sp_f16.dot_row(t, width, &q);
+            let d_ref = peregrine_kernels::dot_f16_f32_scalar(
+                &f16_vals[t * width..(t + 1) * width],
+                &q,
+            );
+            assert_eq!(d32.to_bits(), d16.to_bits(), "F16C and AVX2 dot match bit-for-bit");
+            assert!((d16 - d_ref).abs() <= 1e-4 * (1.0 + d_ref.abs()));
+
+            let (mut a32, mut a16, mut aref) = (
+                vec![0.25f32; width],
+                vec![0.25f32; width],
+                vec![0.25f32; width],
+            );
+            sp_f32.axpy_row(t, width, -0.5, &mut a32);
+            sp_f16.axpy_row(t, width, -0.5, &mut a16);
+            peregrine_kernels::axpy_f16_f32_scalar(
+                -0.5,
+                &f16_vals[t * width..(t + 1) * width],
+                &mut aref,
+            );
+            assert!(a32.iter().zip(&a16).all(|(x, y)| x.to_bits() == y.to_bits()));
+            assert!(a16
+                .iter()
+                .zip(&aref)
+                .all(|(x, y)| (x - y).abs() <= 1e-5 * (1.0 + y.abs())));
+
+            // Subrow APIs agree with full-row scalar reference.
+            let sub = sp_f16.dot_subrow(t, width, 5, &q[5..21]);
+            let sub_ref = peregrine_kernels::dot_f32_f32_scalar(
+                &f16_dec[t * width + 5..t * width + 21],
+                &q[5..21],
+            );
+            assert!((sub - sub_ref).abs() <= 1e-4 * (1.0 + sub_ref.abs()));
+        }
+    }
+
+    #[test]
+    fn layer_kv_bulk_append_and_export_match_stepwise() -> Result<(), peregrine_core::Error> {
+        let (kvl, qkr) = (16usize, 8usize);
+        let n = 7usize;
+        let mut r = Lcg(0xB01C);
+        let lc: Vec<f32> = (0..n * kvl).map(|_| r.f()).collect();
+        let rc: Vec<f32> = (0..n * qkr).map(|_| r.f()).collect();
+        for dt in [KvDtype::F32, KvDtype::F16, KvDtype::Q8] {
+            let mut step = LayerKv::with_dtype(kvl, qkr, dt);
+            let mut bulk = LayerKv::with_dtype(kvl, qkr, dt);
+            for t in 0..n {
+                step.append(t, &lc[t * kvl..(t + 1) * kvl], &rc[t * qkr..(t + 1) * qkr])?;
+            }
+            bulk.append_rows(0, &lc, &rc)?;
+            assert_eq!(step.len(), bulk.len());
+            assert_eq!(step.bytes(), bulk.bytes());
+            assert_eq!(
+                span_rows(step.lc_span(n), n, kvl),
+                span_rows(bulk.lc_span(n), n, kvl)
+            );
+            assert_eq!(
+                span_rows(step.rc_span(n), n, qkr),
+                span_rows(bulk.rc_span(n), n, qkr)
+            );
+            let (mut el, mut er, mut ei) = (Vec::new(), Vec::new(), Vec::new());
+            assert_eq!(bulk.export_rows_f32(n, &mut el, &mut er, &mut ei), 0);
+            assert_eq!(
+                el.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                span_rows(step.lc_span(n), n, kvl)
+            );
+            assert_eq!(
+                er.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                span_rows(step.rc_span(n), n, qkr)
+            );
+            // Out-of-order bulk append must error without mutating cache.
+            assert!(bulk.append_rows(0, &lc, &rc).is_err());
+            assert_eq!(bulk.len(), n);
+        }
         Ok(())
     }
 }

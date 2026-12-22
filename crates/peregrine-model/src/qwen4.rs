@@ -206,9 +206,7 @@ impl Matrix {
             .filter(|&n| n > 0)
             .ok_or_else(|| invalid("invalid critical matrix geometry"))?;
         let tensor = st
-            .tensors()
-            .iter()
-            .find(|t| t.name == name)
+            .find(name)
             .ok_or_else(|| invalid(&format!("missing {name}")))?;
         let fmt = QtInfo::detect(st, name, rows as i64, cols as i64).fmt;
         let values = match fmt {
@@ -575,9 +573,7 @@ pub(crate) fn load_vector(
     shape: &[i64],
 ) -> Result<Vec<f32>, Error> {
     let t = st
-        .tensors()
-        .iter()
-        .find(|t| t.name == name)
+        .find(name)
         .ok_or_else(|| invalid(&format!("missing {name}")))?;
     if t.dtype != peregrine_core::Dtype::F32 || t.shape != shape {
         return Err(invalid(&format!("{name}: expected F32 {shape:?}")));
@@ -641,9 +637,7 @@ impl PleTable {
         width: usize,
     ) -> Result<Self, Error> {
         let t = st
-            .tensors()
-            .iter()
-            .find(|t| t.name == name)
+            .find(&name)
             .ok_or_else(|| invalid(&format!("missing {name}")))?;
         let int8 = st.has(&format!("{name}.qs"));
         if t.shape != [rows as i64, width as i64]
@@ -657,9 +651,7 @@ impl PleTable {
         }
         if int8 {
             let sc = st
-                .tensors()
-                .iter()
-                .find(|t| t.name == format!("{name}.qs"))
+                .find(&format!("{name}.qs"))
                 .ok_or_else(|| invalid("missing PLE scales"))?;
             if sc.dtype != peregrine_core::Dtype::F32
                 || sc.shape != [rows as i64]
@@ -758,7 +750,7 @@ impl Ple {
             ("ngram_heads_offsets", &hash.offsets),
         ] {
             let name = format!("{ep}.{suffix}");
-            if let Some(t) = st.tensors().iter().find(|t| t.name == name) {
+            if let Some(t) = st.find(&name) {
                 if t.dtype != peregrine_core::Dtype::I64 || t.shape != [expected.len() as i64] {
                     return Err(invalid("invalid persistent ngram buffer"));
                 }

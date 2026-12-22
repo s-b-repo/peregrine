@@ -44,7 +44,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,9 +81,11 @@ fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<(), Error> {
     }
     stream
         .write_all(&(payload.len() as u32).to_le_bytes())
-        .ctx(|| "write remote MoE frame length")?;
-    stream.write_all(payload).ctx(|| "write remote MoE frame")?;
-    stream.flush().ctx(|| "flush remote MoE frame")?;
+        .ctx(|| "write remote MoE frame length".to_string())?;
+    stream
+        .write_all(payload)
+        .ctx(|| "write remote MoE frame".to_string())?;
+    stream.flush().ctx(|| "flush remote MoE frame".to_string())?;
     Ok(())
 }
 
@@ -91,7 +93,7 @@ fn read_exact_frame(stream: &mut TcpStream) -> Result<Vec<u8>, Error> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
-        .ctx(|| "read remote MoE frame length")?;
+        .ctx(|| "read remote MoE frame length".to_string())?;
     let len = u32::from_le_bytes(len_buf);
     if len > MAX_FRAME {
         return Err(Error::Format(format!(
@@ -101,7 +103,7 @@ fn read_exact_frame(stream: &mut TcpStream) -> Result<Vec<u8>, Error> {
     let mut payload = vec![0u8; len as usize];
     stream
         .read_exact(&mut payload)
-        .ctx(|| "read remote MoE frame payload")?;
+        .ctx(|| "read remote MoE frame payload".to_string())?;
     Ok(payload)
 }
 
@@ -124,9 +126,15 @@ impl RemoteMoeEngine {
     fn connect(&self) -> Result<TcpStream, Error> {
         let stream = TcpStream::connect(&self.addr)
             .ctx(|| format!("connect to remote MoE engine at {}", self.addr))?;
-        stream.set_read_timeout(Some(IO_TIMEOUT)).ok();
-        stream.set_write_timeout(Some(IO_TIMEOUT)).ok();
-        stream.set_nodelay(true).ok();
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .ctx(|| "set remote MoE read timeout".to_string())?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .ctx(|| "set remote MoE write timeout".to_string())?;
+        if let Err(e) = stream.set_nodelay(true) {
+            peregrine_io::note_advisory_err("remote MoE client set_nodelay", &e);
+        }
         Ok(stream)
     }
 }
@@ -138,7 +146,13 @@ impl MoeEngine for RemoteMoeEngine {
         call: MoeCall,
     ) -> Result<Vec<f32>, Error> {
         let (n_layers, hidden, n_experts) = fingerprint(ctx.cfg);
-        let mut payload = Vec::with_capacity(4 + 1 + 24 + call.x.len() * 4);
+        let payload_bytes = call
+            .x
+            .len()
+            .checked_mul(4)
+            .and_then(|b| b.checked_add(4 + 1 + 24))
+            .ok_or_else(|| Error::Format("remote MoE request payload overflows usize".into()))?;
+        let mut payload = Vec::with_capacity(payload_bytes);
         payload.extend_from_slice(&MAGIC.to_le_bytes());
         payload.push(VERSION);
         payload.extend_from_slice(&(call.layer as u32).to_le_bytes());
@@ -151,7 +165,12 @@ impl MoeEngine for RemoteMoeEngine {
             payload.extend_from_slice(&v.to_le_bytes());
         }
 
-        let mut slot = self.stream.lock();
+        let mut slot = self.stream.lock().unwrap_or_else(|e| {
+            let mut s = e.into_inner();
+            // A panic mid-frame can leave a partially written TCP stream.
+            *s = None;
+            s
+        });
         let mut guard_ok = false;
         let result = (|| -> Result<Vec<f32>, Error> {
             let stream = match slot.as_mut() {
@@ -208,7 +227,10 @@ fn parse_response(payload: &[u8], expected_floats: usize) -> Result<Vec<f32>, Er
     match payload[5] {
         STATUS_OK => {
             let body = &payload[6..];
-            if body.len() != expected_floats * 4 {
+            let expected_bytes = expected_floats.checked_mul(4).ok_or_else(|| {
+                Error::Format("remote MoE expected byte count overflows usize".into())
+            })?;
+            if body.len() != expected_bytes {
                 return Err(Error::Format(format!(
                     "remote MoE response carries {} payload bytes for {expected_floats} floats",
                     body.len()
@@ -226,7 +248,7 @@ fn parse_response(payload: &[u8], expected_floats: usize) -> Result<Vec<f32>, Er
                 ));
             }
             let mlen = u16::from_le_bytes([payload[6], payload[7]]) as usize;
-            let msg = String::from_utf8_lossy(&payload[8..8usize.min(mlen).min(payload.len() - 8)]);
+            let msg = String::from_utf8_lossy(&payload[8..8 + mlen.min(payload.len() - 8)]);
             Err(Error::Format(format!("remote MoE engine refused the call: {msg}")))
         }
         other => Err(Error::Format(format!(
@@ -242,6 +264,16 @@ pub struct RemoteServer {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+const MAX_CONNS: usize = 16;
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl RemoteServer {
     /// The bound address (useful with an ephemeral `:0` port).
     pub fn addr(&self) -> SocketAddr {
@@ -254,14 +286,21 @@ impl RemoteServer {
     pub fn shutdown(mut self) {
         self.stop_only();
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            if h.join().is_err() {
+                peregrine_io::note_advisory_err(
+                    "remote MoE accept thread join",
+                    &"accept thread panicked",
+                );
+            }
         }
     }
 
     fn stop_only(&self) {
         self.stop.store(true, Ordering::Relaxed);
         // Wake a blocking accept, if the platform parked in one.
-        let _ = TcpStream::connect(self.addr);
+        if let Err(e) = TcpStream::connect(self.addr) {
+            peregrine_io::note_advisory_err("remote MoE shutdown wake connect", &e);
+        }
     }
 }
 
@@ -282,16 +321,35 @@ pub fn serve_remote_moe(model: Arc<Model>, bind: &str) -> Result<RemoteServer, E
         .ctx(|| format!("local address of remote MoE server on {bind}"))?;
     listener
         .set_nonblocking(true)
-        .ctx(|| "set remote MoE listener nonblocking")?;
+        .ctx(|| "set remote MoE listener nonblocking".to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let accept_stop = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         while !accept_stop.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
+                Ok((mut stream, _)) => {
+                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONNS {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        let frame = error_frame("remote MoE server connection limit reached");
+                        if let Err(e) = write_frame(&mut stream, &frame) {
+                            peregrine_io::note_advisory_err(
+                                "remote MoE refuse over-limit conn",
+                                &e,
+                            );
+                        }
+                        continue;
+                    }
                     let model = Arc::clone(&model);
                     let conn_stop = Arc::clone(&accept_stop);
-                    std::thread::spawn(move || serve_conn(stream, model, conn_stop));
+                    let guard = ConnGuard(Arc::clone(&active_conns));
+                    if let Err(e) = std::thread::Builder::new()
+                        .name("peregrine-remote-conn".into())
+                        .spawn(move || serve_conn(stream, model, conn_stop, guard))
+                    {
+                        peregrine_io::note_advisory_err("spawn remote MoE conn handler", &e);
+                    }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -310,18 +368,38 @@ pub fn serve_remote_moe(model: Arc<Model>, bind: &str) -> Result<RemoteServer, E
     })
 }
 
-fn serve_conn(mut stream: TcpStream, model: Arc<Model>, stop: Arc<AtomicBool>) {
-    stream.set_nodelay(true).ok();
+fn serve_conn(
+    mut stream: TcpStream,
+    model: Arc<Model>,
+    stop: Arc<AtomicBool>,
+    conn_guard: ConnGuard,
+) {
+    if let Err(e) = stream.set_read_timeout(Some(IO_TIMEOUT)) {
+        peregrine_io::note_advisory_err("remote MoE server set_read_timeout", &e);
+        return;
+    }
+    if let Err(e) = stream.set_write_timeout(Some(IO_TIMEOUT)) {
+        peregrine_io::note_advisory_err("remote MoE server set_write_timeout", &e);
+        return;
+    }
+    if let Err(e) = stream.set_nodelay(true) {
+        peregrine_io::note_advisory_err("remote MoE server set_nodelay", &e);
+    }
     while !stop.load(Ordering::Relaxed) {
         let payload = match read_exact_frame(&mut stream) {
             Ok(p) => p,
-            Err(_) => return, // client went away (or shutdown): nothing to report to
+            Err(e) => {
+                // Client went away or shutdown closed the socket.
+                peregrine_io::note_advisory_err("remote MoE read frame", &e);
+                return;
+            }
         };
         let resp = handle_request(&model, &payload);
         if write_frame(&mut stream, &resp).is_err() {
             return;
         }
     }
+    drop(conn_guard);
 }
 
 fn error_frame(msg: &str) -> Vec<u8> {
@@ -337,7 +415,10 @@ fn error_frame(msg: &str) -> Vec<u8> {
 }
 
 fn ok_frame(y: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(6 + y.len() * 4);
+    let Some(cap) = y.len().checked_mul(4).and_then(|b| b.checked_add(6)) else {
+        return error_frame("remote MoE response frame overflows usize");
+    };
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&MAGIC.to_le_bytes());
     out.push(VERSION);
     out.push(STATUS_OK);
@@ -388,13 +469,18 @@ fn handle_request_inner(model: &Model, payload: &[u8]) -> Result<Vec<f32>, Error
              the remote host must serve the same checkpoint revision"
         )));
     }
-    let want_floats = s_n * hidden as usize;
+    let want_floats = s_n
+        .checked_mul(hidden as usize)
+        .ok_or_else(|| Error::Format("remote MoE request dimensions overflow usize".into()))?;
+    let want_bytes = want_floats
+        .checked_mul(4)
+        .ok_or_else(|| Error::Format("remote MoE request byte count overflows usize".into()))?;
     let body = &payload[29..];
-    if body.len() != want_floats * 4 {
+    if body.len() != want_bytes {
         return Err(Error::Format(format!(
             "remote MoE request carries {} activation bytes for s_n={s_n} hidden={hidden}; expected {}",
             body.len(),
-            want_floats * 4
+            want_bytes
         )));
     }
     let x: Vec<f32> = body
@@ -415,61 +501,78 @@ fn handle_request_inner(model: &Model, payload: &[u8]) -> Result<Vec<f32>, Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::concurrent::ForwardCtx;
 
-    fn tiny_pair() -> Result<(std::path::PathBuf, Model, Model), Error> {
-        let dir = std::env::temp_dir().join(format!("peregrine_remote_{}", std::process::id()));
+    fn tiny_pair(tag: &str) -> Result<(std::path::PathBuf, Model, Model), Error> {
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_remote_{}_{tag}", std::process::id()));
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "stale fixture: {e}");
         }
         crate::testkit::build_tiny_model(&dir)?;
-        let client = Model::load(&dir)?;
-        let server = Model::load(&dir)?;
+        let client = Model::load_streaming(&dir, true)?;
+        let server = Model::load_streaming(&dir, true)?;
         Ok((dir, client, server))
     }
 
-    fn call_args(
-        m: &Model,
-    ) -> Result<(ForwardCtx<'_>, MoeCall<'_>, Vec<f32>), Error> {
-        // Rebuild owned80s below via leak-free lifetimes: the caller keeps
-        // `m` alive for the whole test, so borrowing from it is sound; the
-        // x/router vecs are returned alongside for the call.
-        let layer = m.cfg.first_dense.max(0) as usize;
-        let (router_w, router_bias, shared) = m
-            .remote_layer(layer)
-            .ok_or_else(|| Error::Format("tiny model has no sparse layer".into()))?;
-        let hidden = m.cfg.hidden.max(0) as usize;
-        let s_n = 2usize;
-        let mut z = 0x9e37u64;
-        let mut next = || {
-            z ^= z << 13;
-            z ^= z >> 7;
-            z ^= z << 17;
-            (z % 1000) as f32 / 500.0 - 1.0
+    #[test]
+    fn parse_response_handles_short_and_long_error_messages_without_panicking() {
+        let build_err = |declared_len: u16, body: &[u8]| {
+            let mut p = Vec::with_capacity(8 + body.len());
+            p.extend_from_slice(&MAGIC.to_le_bytes());
+            p.push(VERSION);
+            p.push(STATUS_ERR);
+            p.extend_from_slice(&declared_len.to_le_bytes());
+            p.extend_from_slice(body);
+            p
         };
-        let x: Vec<f32> = (0..s_n * hidden).map(|_| next()).collect();
-        let tuples = (router_w.to_vec(), router_bias.to_vec());
-        // SAFETY of lifetimes: tuples/x outlive the call in every caller.
-        let call = MoeCall {
-            layer,
-            x: &x,
-            router_w: &tuples.0,
-            router_bias: &tuples.1,
-            shared,
-            s_n,
-        };
-        // Leak the small vecs into the test's lifetime is wrong; instead the
-        // caller uses `call` only while `tuples`/`x` are in scope — see the
-        // tests, which rebuild the call through `run_remote_vs_local`.
-        let _ = call;
-        Err(Error::Format(
-            "call_args is a drafting helper; use run_remote_vs_local".into(),
-        ))
+        // Short message (< 8 bytes, total payload < 16 bytes) used to panic with start > end.
+        let short = build_err(3, b"bad");
+        assert!(matches!(parse_response(&short, 4), Err(Error::Format(ref m)) if m.ends_with("bad")));
+        // Empty message (mlen = 0, payload.len() = 8) used to panic too.
+        let empty = build_err(0, b"");
+        assert!(parse_response(&empty, 4).is_err());
+        // Message longer than 8 bytes used to truncate to "".
+        let long = build_err(16, b"fingerprint miss");
+        assert!(matches!(
+            parse_response(&long, 4),
+            Err(Error::Format(ref m)) if m.contains("fingerprint miss")
+        ));
+        // Declared length exceeding payload clamps safely instead of panicking.
+        let clamped = build_err(100, b"trunc");
+        assert!(matches!(
+            parse_response(&clamped, 4),
+            Err(Error::Format(ref m)) if m.ends_with("trunc")
+        ));
+        // Overflowing expected_floats returns Err instead of wrapping.
+        let mut ok = Vec::new();
+        ok.extend_from_slice(&MAGIC.to_le_bytes());
+        ok.push(VERSION);
+        ok.push(STATUS_OK);
+        assert!(parse_response(&ok, usize::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn handle_request_inner_rejects_dimension_overflow() -> Result<(), Error> {
+        let (dir, _client, server) = tiny_pair("overflow")?;
+        let mut payload = Vec::with_capacity(29);
+        payload.extend_from_slice(&MAGIC.to_le_bytes());
+        payload.push(VERSION);
+        payload.extend_from_slice(&0u32.to_le_bytes()); // layer
+        payload.extend_from_slice(&u32::MAX.to_le_bytes()); // s_n
+        payload.extend_from_slice(&1u32.to_le_bytes()); // workers
+        let (nl, h, ne) = fingerprint(&server.cfg);
+        payload.extend_from_slice(&nl.to_le_bytes());
+        payload.extend_from_slice(&h.to_le_bytes());
+        payload.extend_from_slice(&ne.to_le_bytes());
+        let res = handle_request_inner(&server, &payload);
+        assert!(res.is_err(), "huge s_n must error cleanly: {res:?}");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
     fn loopback_remote_matches_local_bit_for_bit() -> Result<(), Error> {
-        let (dir, client, server) = tiny_pair()?;
+        let (dir, client, server) = tiny_pair("loopback")?;
         let srv = serve_remote_moe(Arc::new(server), "127.0.0.1:0")?;
         let addr = srv.addr().to_string();
         let result = (|| -> Result<(), Error> {
@@ -517,7 +620,7 @@ mod tests {
 
     #[test]
     fn fingerprint_mismatch_is_refused_by_name() -> Result<(), Error> {
-        let (dir, _client, server) = tiny_pair()?;
+        let (dir, _client, server) = tiny_pair("fingerprint")?;
         let srv = serve_remote_moe(Arc::new(server), "127.0.0.1:0")?;
         let addr = srv.addr();
         let result = (|| -> Result<(), Error> {
@@ -551,7 +654,7 @@ mod tests {
 
     #[test]
     fn unreachable_server_is_an_error_not_a_silent_fallback() -> Result<(), Error> {
-        let (dir, client, _server) = tiny_pair()?;
+        let (dir, client, _server) = tiny_pair("unreachable")?;
         // Reserve then release a port so the address is (almost surely) closed.
         let probe = TcpListener::bind("127.0.0.1:0")?;
         let addr = probe.local_addr()?.to_string();
@@ -585,7 +688,7 @@ mod tests {
 
     #[test]
     fn serve_then_shutdown_releases_the_port() -> Result<(), Error> {
-        let (dir, _client, server) = tiny_pair()?;
+        let (dir, _client, server) = tiny_pair("shutdown")?;
         let srv = serve_remote_moe(Arc::new(server), "127.0.0.1:0")?;
         let addr = srv.addr();
         srv.shutdown();

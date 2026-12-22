@@ -134,18 +134,7 @@ fn sync_parent_dir(path: &Path) {
     };
     match std::fs::File::open(dir) {
         Ok(f) => {
-            use std::os::unix::io::AsRawFd;
-            let synced = match peregrine_io::Reactor::new(1) {
-                Ok(mut r) => r.fsync(f.as_raw_fd()),
-                Err(e) => {
-                    crate::note_advisory_err(
-                        "io_uring unavailable for directory fsync (using fsync)",
-                        &e,
-                    );
-                    f.sync_all()
-                }
-            };
-            if let Err(e) = synced {
+            if let Err(e) = f.sync_all() {
                 crate::note_advisory_err("fsync parent directory after rename", &e);
             }
         }

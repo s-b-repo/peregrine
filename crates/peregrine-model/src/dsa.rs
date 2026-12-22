@@ -12,18 +12,29 @@
 use peregrine_core::safetensors::TensorReader;
 use peregrine_core::{Cfg, Error, SafeTensors};
 
-use crate::math::rope_interleave;
+use crate::math::{rope_interleave_cs, rope_interleave_with, RopeTable};
 use crate::weight::QtWeight;
 
 /// Score cached keys for one query: `s[t] = (1/√nh) · Σ_h w[h]·ReLU((q_h·k_t)/√hd)`.
 /// `qi` is the roped per-head query `[nh*hd]`, `w` the per-head weights `[nh]`,
 /// `keys` the cached indexer keys `[nkeys*hd]`. This is the exact colibrì scoring.
 pub fn score_keys(qi: &[f32], w: &[f32], keys: &[f32], nh: usize, hd: usize) -> Vec<f32> {
-    let nkeys = keys.len() / hd;
+    if hd == 0 || nh == 0 || w.len() < nh || qi.len() < nh.saturating_mul(hd) {
+        return Vec::new();
+    }
+    let nkeys = keys.len().checked_div(hd).unwrap_or(0);
+    if nkeys == 0 {
+        return Vec::new();
+    }
     let rs = 1.0 / (hd as f32).sqrt();
     let wsc = 1.0 / (nh as f32).sqrt();
     let mut out = vec![0f32; nkeys];
-    for (t, s) in out.iter_mut().enumerate() {
+    let gate = if nkeys.saturating_mul(nh).saturating_mul(hd) >= 1 << 16 {
+        peregrine_par::PAR_ROWS_MIN
+    } else {
+        usize::MAX
+    };
+    peregrine_par::par_rows_mut(&mut out, 1, nkeys, gate, |t, slot| {
         let kt = &keys[t * hd..t * hd + hd];
         let mut a = 0.0f32;
         for h in 0..nh {
@@ -33,8 +44,8 @@ pub fn score_keys(qi: &[f32], w: &[f32], keys: &[f32], nh: usize, hd: usize) -> 
                 a += w[h] * d0; // ReLU on the per-head score before weighting
             }
         }
-        *s = a * wsc;
-    }
+        slot[0] = a * wsc;
+    });
     out
 }
 
@@ -224,7 +235,10 @@ impl IndexerWeights {
     pub fn key_row(&self, x_row: &[f32], pos: usize, cfg: &Cfg) -> Vec<f32> {
         let mut k = self.wk.apply_vec(x_row, 1); // [hd]
         layernorm_affine(&mut k, &self.k_norm_w, &self.k_norm_b, 1e-6);
-        rope_interleave(&mut k, pos, cfg); // no-op under NoPE (qk_rope = 0)
+        if cfg.qk_rope > 0 {
+            let rope = RopeTable::from_cfg(cfg);
+            rope_interleave_with(&mut k, pos, &rope);
+        }
         if let Some(kp) = &self.kpool {
             k.extend(kp.gate.apply_vec(x_row, 1)); // [hd] gate logits
         }
@@ -244,9 +258,27 @@ impl IndexerWeights {
         keys: &[f32],
     ) -> Vec<usize> {
         let (nh, hd) = (self.nh, self.hd);
+        if nh == 0 || hd == 0 {
+            return Vec::new();
+        }
         let mut qi = self.wq.apply_vec(qr, 1); // [nh*hd]
-        for h in 0..nh {
-            rope_interleave(&mut qi[h * hd..h * hd + hd], pos, cfg);
+        if cfg.qk_rope > 0 {
+            let rope = RopeTable::from_cfg(cfg);
+            let half = rope.pairs();
+            let mut cs_stack = [0.0f32; 128];
+            let mut sn_stack = [0.0f32; 128];
+            let (mut cs_heap, mut sn_heap);
+            let (cos, sin): (&mut [f32], &mut [f32]) = if half <= 128 {
+                (&mut cs_stack[..half], &mut sn_stack[..half])
+            } else {
+                cs_heap = vec![0.0f32; half];
+                sn_heap = vec![0.0f32; half];
+                (&mut cs_heap[..half], &mut sn_heap[..half])
+            };
+            rope.fill_cos_sin(pos, cos, sin);
+            for h in 0..nh {
+                rope_interleave_cs(&mut qi[h * hd..h * hd + hd], cos, sin);
+            }
         }
         let w = self.wp.apply_vec(x_row, 1); // [nh]
         let rw = self.row_width();
@@ -261,11 +293,26 @@ impl IndexerWeights {
         //    key: per *channel*, softmax over the pool's (gate logit + slot
         //    embedding), then the weighted sum of the member keys.
         let k = kp.k;
+        if k == 0 {
+            return Vec::new();
+        }
         let n_full = nt / k;
         let mut pool_keys = vec![0f32; n_full * hd];
-        let mut probs = vec![0f32; k];
-        for p in 0..n_full {
-            for c in 0..hd {
+        let pool_gate = if n_full.saturating_mul(hd).saturating_mul(k) >= 1 << 15 {
+            peregrine_par::PAR_ROWS_MIN
+        } else {
+            usize::MAX
+        };
+        peregrine_par::par_rows_mut(&mut pool_keys, hd, n_full, pool_gate, |p, pk| {
+            let mut probs_stack = [0.0f32; 64];
+            let mut probs_heap;
+            let probs: &mut [f32] = if k <= 64 {
+                &mut probs_stack[..k]
+            } else {
+                probs_heap = vec![0.0f32; k];
+                &mut probs_heap[..k]
+            };
+            for (c, pk_c) in pk.iter_mut().enumerate().take(hd) {
                 let mut mx = f32::NEG_INFINITY;
                 for (slot, pr) in probs.iter_mut().enumerate() {
                     *pr = keys[(p * k + slot) * rw + hd + c] + kp.ape[slot * hd + c];
@@ -281,9 +328,9 @@ impl IndexerWeights {
                 for (slot, pr) in probs.iter().enumerate() {
                     acc += (pr * inv) * keys[(p * k + slot) * rw + c];
                 }
-                pool_keys[p * hd + c] = acc;
+                *pk_c = acc;
             }
-        }
+        });
         // 2. Score pools exactly as the per-token form scores keys, keep the
         //    top `topk/k` pools, expand each back to its member tokens.
         let budget = (self.topk / k).max(1);
@@ -307,15 +354,9 @@ impl IndexerWeights {
     }
 }
 
-/// In-place affine LayerNorm over a single vector (mean/var across all elements).
+/// In-place affine LayerNorm over a single vector (f64 accumulation + empty guard).
 fn layernorm_affine(v: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
-    let n = v.len() as f32;
-    let mean = v.iter().sum::<f32>() / n;
-    let var = v.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / n;
-    let inv = 1.0 / (var + eps).sqrt();
-    for i in 0..v.len() {
-        v[i] = (v[i] - mean) * inv * w[i] + b[i];
-    }
+    crate::math::layernorm(v, w, b, eps);
 }
 
 #[cfg(test)]
@@ -618,5 +659,20 @@ mod tests {
                 assert_matches_oracle(&scores, k);
             }
         }
+    }
+
+    #[test]
+    fn score_keys_and_layernorm_guard_degenerate_inputs() {
+        assert!(score_keys(&[], &[], &[], 0, 0).is_empty());
+        assert!(score_keys(&[1.0], &[1.0], &[1.0], 1, 0).is_empty());
+        assert!(score_keys(&[1.0], &[1.0], &[1.0], 2, 2).is_empty());
+        let mut empty: [f32; 0] = [];
+        layernorm_affine(&mut empty, &[], &[], 1e-6);
+        assert_eq!(empty.len(), 0);
+        // f64 variance preserves accuracy on large constant offset.
+        let mut v = [1_000_000.0f32, 1_000_001.0, 1_000_002.0];
+        layernorm_affine(&mut v, &[1.0; 3], &[0.0; 3], 1e-6);
+        assert!(v.iter().all(|x| x.is_finite()));
+        assert!((v[0] + v[2]).abs() < 1e-4 && v[1].abs() < 1e-4);
     }
 }

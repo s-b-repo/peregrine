@@ -1475,6 +1475,9 @@ struct SeqState {
     /// Whether this tick's `draft` came from prompt-lookup rather than the MTP
     /// head. Only for accounting — the accept rule is the same either way.
     draft_from_ngram: bool,
+    /// Number of DFS rows belonging to the n-gram branch when `tree` is `Some`.
+    /// Zero for plain chains so `draft_accept_credit` uses `draft_from_ngram`.
+    tree_ngram_len: usize,
     /// The candidate **tree** this tick's rows form, when `COLI_DRAFT_TREE` is
     /// on and both draft sources produced something.
     ///
@@ -1616,9 +1619,7 @@ fn run(
     // Owned by this thread — it never crosses `spawn` boundaries. Without it
     // the loop degrades to the spin-recv path below, so build failure is
     // advisory, not fatal.
-    let idle_rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    let idle_rt = match tokio::runtime::Builder::new_current_thread().build()
     {
         Ok(rt) => Some(rt),
         Err(e) => {
@@ -1743,11 +1744,16 @@ fn run(
                     if max_rows > 0 {
                         let dec_rows: usize = active.iter().map(|s| 1 + s.draft.len()).sum();
                         let room = max_rows.saturating_sub(dec_rows).max(1);
-                        end = end.min(p.pos + room);
+                        end = end.min(p.pos.saturating_add(room));
                     }
                     fused = Some((p, end));
                 }
                 None => {
+                    // When this is the sole sequence in flight (no active
+                    // decode batch and no other pending prompt), uncap its
+                    // prefill chunk so it finishes in one forward instead of
+                    // streaming disjoint expert unions across multiple chunks.
+                    let solo_prefill = active.is_empty() && pending.len() == 1;
                     // A promoted sequence emits its first token here, and it
                     // counts: the ratio this feeds is per *served* token.
                     tokens_emitted += prefill_step(
@@ -1757,6 +1763,8 @@ fn run(
                         vocab,
                         &stop_ids,
                         chunk_div,
+                        solo_prefill,
+                        max_rows,
                         &mut prefix,
                     ) as u64;
                 }
@@ -2066,12 +2074,11 @@ fn run(
             };
             if g > 0 {
                 // Same accept rule, separate ledgers — see `ngram_proposed`.
-                if s.draft_from_ngram {
-                    ngram_accepted += k.min(g) as u64;
-                } else {
-                    spec_proposed += g as u64;
-                    spec_accepted += k.min(g) as u64;
-                }
+                let (sp, sa, na) =
+                    draft_accept_credit(g, k, s.draft_from_ngram, s.tree_ngram_len, &path);
+                spec_proposed += sp;
+                spec_accepted += sa;
+                ngram_accepted += na;
             }
             // **`s.next_tok` was already emitted** — by the prefill that
             // promoted this sequence, or by the previous round. It is the token
@@ -2267,13 +2274,16 @@ fn run(
             // refinement sits at the decision row, which is `hrow` exactly
             // when `drafts_emitted == k` (a cut-short run retires below, so
             // nothing downstream reads a mismatched hidden either way).
-            s.hlast = match refined_hidden {
-                Some(h) if drafts_emitted == k.min(g) => h,
+            match refined_hidden {
+                Some(h) if drafts_emitted == k.min(g) => s.hlast = h,
                 _ => match hidden.get(hrow..hrow + d_hidden) {
-                    Some(h) => h.to_vec(),
-                    None => Vec::new(),
+                    Some(h) => {
+                        s.hlast.clear();
+                        s.hlast.extend_from_slice(h);
+                    }
+                    None => s.hlast.clear(),
                 },
-            };
+            }
             // A retiring sequence's KV is about to drop; freeze prompt+output
             // first. This is what turns a multi-turn conversation's next
             // request — the same ids plus a new user turn — into a refcount
@@ -2440,6 +2450,7 @@ fn run(
                 s.draft.clear();
                 s.draft_q.clear();
                 s.draft_from_ngram = false;
+                s.tree_ngram_len = 0;
                 s.tree = None;
                 if g == 0 {
                     continue;
@@ -2549,10 +2560,15 @@ fn run(
                                     // of the pending token, each a chain below
                                     // its own root child.
                                     (true, false, false) => {
+                                        let ngram_len = s.draft.len();
+                                        let head_len = d.len();
                                         let (tree, flat) = hedge_tree(s.next_tok, &s.draft, &d);
                                         s.draft = flat;
                                         if tree.is_some() {
                                             spec_trees += 1;
+                                            s.tree_ngram_len = ngram_len;
+                                        } else if head_len > ngram_len {
+                                            s.draft_from_ngram = false;
                                         }
                                         s.tree = tree;
                                     }
@@ -3000,9 +3016,43 @@ fn release_queue_slot(queued: &std::sync::atomic::AtomicUsize) {
     }
 }
 
-/// Advance the front prefilling sequence by up to `PREFILL_CHUNK` tokens. When its
-/// prompt is fully prefilled, sample the first token and move it to `active` (or
-/// retire it). Round-robins the queue so no one prefill monopolizes the engine.
+/// Credit one verified draft step's proposed/accepted counts to the ledger
+/// for the source that actually produced the accepted branch.
+///
+/// For a hedged tree (`tree_ngram_len > 0`), branch A occupies DFS indices
+/// `1..=tree_ngram_len` (n-gram, already counted in `ngram_proposed`) and
+/// branch B occupies `tree_ngram_len + 1..=draft_len` (MTP head).
+/// Returns `(spec_proposed_delta, spec_accepted_delta, ngram_accepted_delta)`.
+fn draft_accept_credit(
+    draft_len: usize,
+    accepted: usize,
+    draft_from_ngram: bool,
+    tree_ngram_len: usize,
+    accepted_path: &[usize],
+) -> (u64, u64, u64) {
+    if tree_ngram_len > 0 {
+        let head_len = draft_len.saturating_sub(tree_ngram_len);
+        let took_head = accepted_path
+            .first()
+            .copied()
+            .is_some_and(|idx| idx > tree_ngram_len);
+        if took_head {
+            (head_len as u64, accepted.min(head_len) as u64, 0)
+        } else {
+            (head_len as u64, 0, accepted.min(tree_ngram_len) as u64)
+        }
+    } else if draft_from_ngram {
+        (0, 0, accepted.min(draft_len) as u64)
+    } else {
+        (draft_len as u64, accepted.min(draft_len) as u64, 0)
+    }
+}
+
+/// Advance the front prefilling sequence by up to `PREFILL_CHUNK` tokens (or
+/// the whole remaining prompt when `solo_prefill` is true, honoring `max_rows`
+/// when set). When its prompt is fully prefilled, sample the first token and
+/// move it to `active` (or retire it). Round-robins the queue so no one
+/// prefill monopolizes the engine.
 fn prefill_step(
     model: &Model,
     pending: &mut VecDeque<Prefilling>,
@@ -3010,12 +3060,22 @@ fn prefill_step(
     vocab: usize,
     stop_ids: &[i32],
     chunk_div: usize,
+    solo_prefill: bool,
+    max_rows: usize,
     prefix: &mut PrefixStore,
 ) -> usize {
     let Some(mut p) = pending.pop_front() else {
         return 0;
     };
-    let end = chunk_end(p.pos, p.prompt.len(), chunk_div);
+    let end = if solo_prefill {
+        if max_rows > 0 {
+            p.pos.saturating_add(max_rows).min(p.prompt.len())
+        } else {
+            p.prompt.len()
+        }
+    } else {
+        chunk_end(p.pos, p.prompt.len(), chunk_div)
+    };
     // The chunk is a plain slice of the prompt; `seq` is a disjoint field, so no
     // per-step copy is needed to satisfy the borrow checker.
     let Prefilling {
@@ -3025,7 +3085,7 @@ fn prefill_step(
         out,
         ..
     } = &mut p;
-    let logits = match model.forward_prefill_seq(&prompt[*pos..end], seq, *pos) {
+    let logits = match model.forward_prefill_seq_last(&prompt[*pos..end], seq, *pos) {
         Ok(l) => l,
         Err(e) => {
             if out.send(EngineOut::Error(e.to_string())).is_err() {
@@ -3156,8 +3216,14 @@ fn finish_prefill_chunk(
     // the cache is disabled or the prompt is too short to be worth copying.
     prefix.insert(&prompt, &seq);
     // Sample the first token from the last prompt position. An empty chunk would
-    // mean an empty prompt, which `admit_pending` rejects.
-    let Some(last) = chunk_len.checked_sub(1).map(|c| c * vocab) else {
+    // mean an empty prompt, which `admit_pending` rejects. `prefill_step` passes
+    // `[vocab]` via `forward_prefill_seq_last`, while the fused tick passes
+    // `[chunk_len * vocab]`; either way, the final row is the last `vocab`
+    // floats.
+    if chunk_len == 0 {
+        return 0;
+    }
+    let Some(last) = logits.len().checked_sub(vocab) else {
         return 0;
     };
     let t0 = sampler.pick(&logits[last..last + vocab], -1) as i32;
@@ -3188,6 +3254,7 @@ fn finish_prefill_chunk(
         draft: Vec::new(),
         draft_q: Vec::new(),
         draft_from_ngram: false,
+        tree_ngram_len: 0,
         tree: None,
         hlast: Vec::new(),
         // The fed-token log starts as the prompt (row-aligned with `seq`,
@@ -3502,6 +3569,7 @@ mod tests {
                 draft: Vec::new(),
                 draft_q: Vec::new(),
                 draft_from_ngram: false,
+                tree_ngram_len: 0,
                 tree: None,
                 hlast: Vec::new(),
                 toks: p.prompt,
@@ -4069,8 +4137,29 @@ mod tests {
             t_on.spec_trees > 0,
             "the two sources must actually have disagreed; trees=0"
         );
+        // Hedged trees include an MTP branch, so `spec_proposed` must count
+        // those MTP rows even when prompt-lookup also proposed a branch.
+        assert!(
+            t_on.spec_proposed > 0,
+            "hedged tree runs must credit MTP proposals to spec_proposed"
+        );
         std::fs::remove_dir_all(&dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn draft_accept_credit_attributes_hedged_tree_branches_correctly() {
+        // Plain n-gram chain: credits ngram_accepted only.
+        assert_eq!(draft_accept_credit(3, 2, true, 0, &[]), (0, 0, 2));
+        // Plain MTP chain: credits spec_proposed and spec_accepted.
+        assert_eq!(draft_accept_credit(4, 3, false, 0, &[]), (4, 3, 0));
+        // Hedged tree (ngram=2 at DFS 1..=2, head=3 at DFS 3..=5):
+        // branch B (MTP head) accepted -> credits spec_proposed=3, spec_accepted=2.
+        assert_eq!(draft_accept_credit(5, 2, false, 2, &[3, 4]), (3, 2, 0));
+        // branch A (n-gram) accepted -> credits spec_proposed=3, ngram_accepted=2.
+        assert_eq!(draft_accept_credit(5, 2, false, 2, &[1, 2]), (3, 0, 2));
+        // neither branch accepted -> credits spec_proposed=3, 0 accepted for both.
+        assert_eq!(draft_accept_credit(5, 0, false, 2, &[]), (3, 0, 0));
     }
 
     #[test]
@@ -5301,6 +5390,149 @@ mod tests {
         if join.join().is_err() {
             return Err(Error::Format("engine thread panicked".into()));
         }
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_step_last_only_matches_full_prefill_and_greedy_token() -> Result<(), Error> {
+        let dir = tiny_dir("prefill_last")?;
+        let model = Model::load(&dir)?;
+        let vocab = model.cfg.vocab as usize;
+        let stop_ids = model.cfg.stop_ids.clone();
+        let prompt: Vec<i32> = (0..180).map(|k| (k * 7 + 3) % 32).collect();
+
+        // Full-prompt reference (`forward_prefill_seq`) and its final-row greedy pick.
+        let mut ref_seq = SeqKv::new(&model.cfg);
+        let ref_logits = model.forward_prefill_seq(&prompt, &mut ref_seq, 0)?;
+        let ref_last = (prompt.len() - 1) * vocab;
+        let want_t0 = argmax(&ref_logits[ref_last..ref_last + vocab]) as i32;
+
+        // 1. Solo prefill via `prefill_step` (`forward_prefill_seq_last`).
+        let mut pending = VecDeque::new();
+        let mut active = Vec::new();
+        let mut prefix = PrefixStore::new(0, None);
+        let (tx_solo, mut rx_solo) = mpsc::unbounded_channel();
+        pending.push_back(Prefilling {
+            class: peregrine_model::TokenClass::Prose,
+            seq: SeqKv::new(&model.cfg),
+            prompt: prompt.clone(),
+            pos: 0,
+            sampler: Sampler::new(0.0, 0.9, 1),
+            out: tx_solo,
+            max_new: 4,
+            hist: Mutex::new(model.new_route_history()),
+            seq_id: 1,
+        });
+        let emitted = prefill_step(
+            &model,
+            &mut pending,
+            &mut active,
+            vocab,
+            &stop_ids,
+            0,
+            true,
+            0,
+            &mut prefix,
+        );
+        assert_eq!(emitted, 1);
+        assert!(pending.is_empty());
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].pos, prompt.len());
+        assert_eq!(active[0].next_tok, want_t0);
+        assert_eq!(active[0].toks, prompt);
+        assert!(matches!(
+            rx_solo.blocking_recv(),
+            Some(EngineOut::Token(t)) if t == want_t0 as u32
+        ));
+
+        // 2. Multi-chunk prefill (`solo_prefill = false`): intermediate chunks
+        // discard logits and re-queue; final chunk matches `want_t0` and yields
+        // bit-identical follow-up decode logits vs full prefill.
+        let mut chunk_pending = VecDeque::new();
+        let mut chunk_active = Vec::new();
+        let (tx_chunk, mut rx_chunk) = mpsc::unbounded_channel();
+        chunk_pending.push_back(Prefilling {
+            class: peregrine_model::TokenClass::Prose,
+            seq: SeqKv::new(&model.cfg),
+            prompt: prompt.clone(),
+            pos: 0,
+            sampler: Sampler::new(0.0, 0.9, 1),
+            out: tx_chunk,
+            max_new: 4,
+            hist: Mutex::new(model.new_route_history()),
+            seq_id: 2,
+        });
+        let mut steps = 0usize;
+        let mut chunk_emitted = 0usize;
+        while !chunk_pending.is_empty() {
+            chunk_emitted += prefill_step(
+                &model,
+                &mut chunk_pending,
+                &mut chunk_active,
+                vocab,
+                &stop_ids,
+                16,
+                false,
+                0,
+                &mut prefix,
+            );
+            steps += 1;
+        }
+        assert!(steps >= 2, "expected multi-chunk prefill, got {steps}");
+        assert_eq!(chunk_emitted, 1);
+        assert_eq!(chunk_active[0].next_tok, want_t0);
+        assert!(matches!(
+            rx_chunk.blocking_recv(),
+            Some(EngineOut::Token(t)) if t == want_t0 as u32
+        ));
+
+        let mut ref_one: [&mut SeqKv; 1] = [&mut ref_seq];
+        let want_next = model.forward_step_batched(&[want_t0], &mut ref_one, &[prompt.len()], None)?;
+        let mut got_one: [&mut SeqKv; 1] = [&mut chunk_active[0].seq];
+        let got_next =
+            model.forward_step_batched(&[want_t0], &mut got_one, &[prompt.len()], None)?;
+        assert!(
+            want_next
+                .iter()
+                .zip(&got_next)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "chunked last-only prefill must match full prefill KV bit-identically"
+        );
+
+        // 3. `finish_prefill_chunk` handles both fused `[chunk_len * vocab]`
+        // and last-only `[vocab]` slices identically, and guards short logits.
+        let mut fused_active = Vec::new();
+        let (tx_fused, mut rx_fused) = mpsc::unbounded_channel();
+        let fused_emitted = finish_prefill_chunk(
+            Prefilling {
+                class: peregrine_model::TokenClass::Prose,
+                seq: SeqKv::new(&model.cfg),
+                prompt: prompt.clone(),
+                pos: 0,
+                sampler: Sampler::new(0.0, 0.9, 1),
+                out: tx_fused,
+                max_new: 4,
+                hist: Mutex::new(model.new_route_history()),
+                seq_id: 3,
+            },
+            prompt.len(),
+            &ref_logits,
+            &mut pending,
+            &mut fused_active,
+            OutputCfg {
+                vocab,
+                stop_ids: &stop_ids,
+            },
+            &mut prefix,
+        );
+        assert_eq!(fused_emitted, 1);
+        assert_eq!(fused_active[0].next_tok, want_t0);
+        assert!(matches!(
+            rx_fused.blocking_recv(),
+            Some(EngineOut::Token(t)) if t == want_t0 as u32
+        ));
+
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

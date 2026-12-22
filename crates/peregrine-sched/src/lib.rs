@@ -132,7 +132,7 @@ impl Streamer {
                 std::mem::take(&mut bufs[base + 1]),
                 std::mem::take(&mut bufs[base + 2]),
             ];
-            out.push((*eid, mlp_from_segments(&metas, &bufs6)?));
+            out.push((*eid, mlp_from_segments(&metas, bufs6)?));
         }
         Ok(out)
     }
@@ -200,11 +200,12 @@ pub fn moe_streamed(
         }
     }
 
-    // I/O lane (streaming, reusing the persistent ring) ∥ CPU lane (resident compute)
+    // I/O lane (streaming, reusing the persistent ring) ∥ CPU lane (resident + shared compute)
     let sr = &mut *streamer;
     let disk_ref = &disk;
-    let (mut out, streamed) = std::thread::scope(|sc| {
+    let (mut out, streamed, shared_out) = std::thread::scope(|sc| {
         let io = sc.spawn(move || sr.read_experts(disk_ref));
+        let sh_handle = shared.map(|sh| sc.spawn(move || sh.swiglu(x, s_n)));
         let mut out = vec![0f32; s_n * hidden];
         for &(eid, mlp) in &resident {
             contribute(&mut out, x, mlp, &r, eid, hidden, s_n);
@@ -221,7 +222,21 @@ pub fn moe_streamed(
                 Err(Error::Format(format!("io lane thread panicked: {why}")))
             }
         };
-        (out, streamed)
+        let shared_out = match sh_handle {
+            Some(h) => match h.join() {
+                Ok(hs) => Ok(Some(hs)),
+                Err(payload) => {
+                    let why = payload
+                        .downcast_ref::<&str>()
+                        .map(|m| (*m).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "non-string panic payload".to_string());
+                    Err(Error::Format(format!("shared expert thread panicked: {why}")))
+                }
+            },
+            None => Ok(None),
+        };
+        (out, streamed, shared_out)
     });
 
     // compute the streamed experts (now resident) and merge
@@ -229,8 +244,7 @@ pub fn moe_streamed(
         contribute(&mut out, x, &mlp, &r, eid, hidden, s_n);
     }
 
-    if let Some(sh) = shared {
-        let hs = sh.swiglu(x, s_n);
+    if let Some(hs) = shared_out? {
         for z in 0..s_n * hidden {
             out[z] += hs[z];
         }

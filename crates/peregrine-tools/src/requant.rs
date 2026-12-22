@@ -599,6 +599,8 @@ pub struct ShardWriter {
     /// `__metadata__` entries stamped into every shard header. Each shard is
     /// self-describing, so a stray one is still identifiable.
     meta: Vec<(String, String)>,
+    /// Optional per-tensor alignment padding (0 or 1 = compact default).
+    align: u64,
     pub written: Vec<PathBuf>,
 }
 
@@ -612,8 +614,17 @@ impl ShardWriter {
             pending_bytes: 0,
             index: 0,
             meta: Vec::new(),
+            align: 0,
             written: Vec::new(),
         }
+    }
+
+    /// Opt in to tensor start-offset alignment padding (e.g.
+    /// [`crate::stwrite::TENSOR_ALIGN_4K`]). Zero (the default) writes tensors
+    /// back-to-back with no padding.
+    pub fn with_align(mut self, align: u64) -> ShardWriter {
+        self.align = align;
+        self
     }
 
     /// Stamp provenance into every shard this writer produces.
@@ -640,6 +651,19 @@ impl ShardWriter {
         shape: Vec<i64>,
         bytes: Vec<u8>,
     ) -> Result<(), Error> {
+        self.push_no_flush(name, dtype, shape, bytes);
+        self.flush_if_full()
+    }
+
+    /// Stage one piece without rolling the shard so a multi-tensor expert run
+    /// (weights + scales in `EXPERT_REGION_ORDER`) stays intact inside one file.
+    pub(crate) fn push_no_flush(
+        &mut self,
+        name: &str,
+        dtype: &'static str,
+        shape: Vec<i64>,
+        bytes: Vec<u8>,
+    ) {
         self.pending_bytes += bytes.len() as u64;
         self.pending.push(Piece {
             name: name.to_string(),
@@ -647,6 +671,9 @@ impl ShardWriter {
             shape,
             bytes,
         });
+    }
+
+    pub(crate) fn flush_if_full(&mut self) -> Result<(), Error> {
         if self.pending_bytes >= self.shard_bytes {
             self.flush()?;
         }
@@ -676,7 +703,7 @@ impl ShardWriter {
             })
             .collect();
         let pending = &self.pending;
-        crate::stwrite::write_streaming(&path, &self.meta, &pieces, |i, w| {
+        crate::stwrite::write_streaming_aligned(&path, &self.meta, &pieces, self.align, |i, w| {
             w.write_all(&pending[i].bytes)
                 .ctx(|| format!("write payload for '{}'", pending[i].name))
         })?;
@@ -831,21 +858,64 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
     ]);
     w.index = resume.shards;
     let mut rep = Report::default();
-    let meta: Vec<(String, Vec<i64>, String)> = st
+    struct MetaEntry {
+        name: String,
+        shape: Vec<i64>,
+        dtype: String,
+        coords: Option<(usize, usize)>,
+        sort_key: (u8, usize, usize, usize, String, usize),
+    }
+    // Keep non-experts in source order first, and group each routed expert's
+    // tensors in EXPERT_REGION_ORDER so weights form one abutting run and their
+    // .qs scales form another.
+    let mut meta: Vec<MetaEntry> = st
         .tensors()
         .iter()
-        .map(|t| {
-            (
-                t.name.clone(),
-                t.shape.clone(),
-                format!("{:?}", t.dtype).to_uppercase(),
-            )
+        .enumerate()
+        .map(|(orig_idx, t)| {
+            let coords = expert_coords(&t.name);
+            let sort_key = match coords {
+                None => (0u8, 0usize, 0usize, 0usize, String::new(), orig_idx),
+                Some((l, e)) => {
+                    let (rank, suffix) = crate::stwrite::expert_region_rank(&t.name);
+                    (1u8, l, e, rank, suffix.to_string(), orig_idx)
+                }
+            };
+            MetaEntry {
+                name: t.name.clone(),
+                shape: t.shape.clone(),
+                dtype: format!("{:?}", t.dtype).to_uppercase(),
+                coords,
+                sort_key,
+            }
+        })
+        .collect();
+    meta.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+
+    // Mark the last non-`.qs` tensor of each `(layer, expert)` so an expert's
+    // six pieces emit together in EXPERT_REGION_ORDER without splitting across
+    // a shard boundary or checkpointing progress mid-expert.
+    let flush_after: Vec<bool> = (0..meta.len())
+        .map(|idx| match meta[idx].coords {
+            None => false,
+            Some(coords) if !meta[idx].name.ends_with(".qs") => {
+                let next_same = meta[idx + 1..]
+                    .iter()
+                    .find(|m| !m.name.ends_with(".qs"))
+                    .is_some_and(|m| m.coords == Some(coords));
+                !next_same
+            }
+            Some(_) => false,
         })
         .collect();
 
+    let mut pending_weights: Vec<Piece> = Vec::new();
+    let mut pending_scales: Vec<Piece> = Vec::new();
     let mut shards_seen = 0usize;
-    for (idx, (name, shape, dtype)) in meta.iter().enumerate() {
-        let name = name.as_str();
+    for (idx, entry) in meta.iter().enumerate() {
+        let name = entry.name.as_str();
+        let shape = &entry.shape;
+        let dtype = entry.dtype.as_str();
         rep.tensors_total += 1;
         if idx < resume.tensors_done {
             continue;
@@ -874,6 +944,7 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
             (true, Some(_)) => plan_target(plan, name, &cfg),
             _ => None,
         };
+        let mut requant_pair: Option<(Piece, Piece)> = None;
         if let (Some(target), Some((o, i))) = (target, two_d) {
             let info = QtInfo::detect(&st, name, o as i64, i as i64);
             match QtView::row_bytes(info.fmt, i) {
@@ -903,7 +974,8 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
                     // layers fall through to the data-free path. Same bytes on
                     // disk either way — only the rounding objective differs.
                     let calib_row = match (&plan.calib, target) {
-                        (Some(cal), Target::Int3G64) => expert_coords(name)
+                        (Some(cal), Target::Int3G64) => entry
+                            .coords
                             .and_then(|(layer, _)| cal.layers.get(layer))
                             .filter(|cw| cw.len() == i),
                         _ => None,
@@ -918,15 +990,24 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
                     rep.bytes_out += (nq.len() + nsc.len() * 4) as u64;
                     rep.tensors_requantized += 1;
                     let out_rb = (nq.len() / o.max(1)) as i64;
-                    w.push(name, "U8", vec![o as i64, out_rb], nq)?;
-                    let sc_bytes: Vec<u8> = nsc.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    w.push(
-                        &format!("{name}.qs"),
-                        "F32",
-                        vec![nsc.len() as i64],
-                        sc_bytes,
-                    )?;
-                    continue;
+                    let mut sc_bytes = Vec::with_capacity(nsc.len() * 4);
+                    for v in &nsc {
+                        sc_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    requant_pair = Some((
+                        Piece {
+                            name: name.to_string(),
+                            dtype: "U8",
+                            shape: vec![o as i64, out_rb],
+                            bytes: nq,
+                        },
+                        Piece {
+                            name: format!("{name}.qs"),
+                            dtype: "F32",
+                            shape: vec![nsc.len() as i64],
+                            bytes: sc_bytes,
+                        },
+                    ));
                 }
                 None => {
                     // F32/Unknown: no packed row form to decode. Copy through and
@@ -936,29 +1017,77 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
             }
         }
 
-        // Pass-through: byte-identical copy, including this tensor's `.qs` if it
-        // has one, so untouched weights survive the rewrite exactly.
-        let mut raw = vec![0u8; nbytes];
-        st.read_raw(name, &mut raw)?;
-        rep.bytes_out += raw.len() as u64;
-        w.push(name, static_dtype(dtype), shape.clone(), raw)?;
-        let qs = format!("{name}.qs");
-        if let Some(qs_info) = st.tensors().iter().find(|t| t.name == qs) {
-            let n = st.uncompressed_nbytes(&qs).unwrap_or(0).max(0) as usize;
-            let qs_shape = qs_info.shape.clone();
-            // Keep the *source* dtype. Hardcoding "F32" over a BF16 scale tensor
-            // declares 4n bytes for a 2n-byte payload, and `SafeTensors::open`
-            // then rejects the entire output directory — from a tensor this tool
-            // only copied.
-            let qs_dtype = static_dtype(&format!("{:?}", qs_info.dtype).to_uppercase());
-            let mut raw = vec![0u8; n];
-            st.read_raw(&qs, &mut raw)?;
-            rep.bytes_out += raw.len() as u64;
-            w.push(&qs, qs_dtype, qs_shape, raw)?;
+        let (weight_piece, scale_piece) = match requant_pair {
+            Some((wp, sp)) => (wp, Some(sp)),
+            None => {
+                // Pass-through: byte-identical copy, including this tensor's
+                // `.qs` if it has one, so untouched weights survive the rewrite
+                // exactly.
+                let mut raw = vec![0u8; nbytes];
+                st.read_raw(name, &mut raw)?;
+                rep.bytes_out += raw.len() as u64;
+                let wp = Piece {
+                    name: name.to_string(),
+                    dtype: static_dtype(dtype),
+                    shape: shape.clone(),
+                    bytes: raw,
+                };
+                let qs = format!("{name}.qs");
+                let sp = match st.find(&qs) {
+                    Some(qs_info) => {
+                        let n = qs_info.uncompressed_nbytes.max(0) as usize;
+                        let qs_shape = qs_info.shape.clone();
+                        // Keep the *source* dtype. Hardcoding "F32" over a BF16
+                        // scale tensor declares 4n bytes for a 2n-byte payload,
+                        // and `SafeTensors::open` then rejects the entire output
+                        // directory — from a tensor this tool only copied.
+                        let qs_dtype = static_dtype(&format!("{:?}", qs_info.dtype).to_uppercase());
+                        let mut raw = vec![0u8; n];
+                        st.read_raw(&qs, &mut raw)?;
+                        rep.bytes_out += raw.len() as u64;
+                        Some(Piece {
+                            name: qs,
+                            dtype: qs_dtype,
+                            shape: qs_shape,
+                            bytes: raw,
+                        })
+                    }
+                    None => None,
+                };
+                (wp, sp)
+            }
+        };
+
+        if entry.coords.is_some() {
+            pending_weights.push(weight_piece);
+            if let Some(sp) = scale_piece {
+                pending_scales.push(sp);
+            }
+            if flush_after[idx] {
+                for p in pending_weights.drain(..) {
+                    w.push_no_flush(&p.name, p.dtype, p.shape, p.bytes);
+                }
+                for p in pending_scales.drain(..) {
+                    w.push_no_flush(&p.name, p.dtype, p.shape, p.bytes);
+                }
+                w.flush_if_full()?;
+            }
+        } else {
+            w.push_no_flush(
+                &weight_piece.name,
+                weight_piece.dtype,
+                weight_piece.shape,
+                weight_piece.bytes,
+            );
+            if let Some(sp) = scale_piece {
+                w.push_no_flush(&sp.name, sp.dtype, sp.shape, sp.bytes);
+            }
+            w.flush_if_full()?;
         }
 
         // Record only at shard boundaries: a shard is the unit that is atomically
         // complete, so `tensors_done` is exactly what the shards on disk cover.
+        // Both the requantized arm and the pass-through arm reach this check.
         if w.written.len() != shards_seen {
             shards_seen = w.written.len();
             write_progress(
@@ -970,6 +1099,12 @@ pub fn requantize(indir: &Path, outdir: &Path, plan: &Plan) -> Result<Report, Er
                 },
             )?;
         }
+    }
+    for p in pending_weights.drain(..) {
+        w.push_no_flush(&p.name, p.dtype, p.shape, p.bytes);
+    }
+    for p in pending_scales.drain(..) {
+        w.push_no_flush(&p.name, p.dtype, p.shape, p.bytes);
     }
     w.flush()?;
     write_progress(
@@ -2116,6 +2251,160 @@ mod tests {
             .filter(|e| e.path().extension().is_some_and(|x| x == "part"))
             .count();
         assert_eq!(leftovers, 0, "no uncommitted .part files");
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn requantize_checkpoints_progress_on_requantized_shards_and_emits_expert_region_order(
+    ) -> Result<(), Error> {
+        // Regression test for requant.rs:929: previously the requantized arm
+        // ended with `continue;`, skipping `write_progress` so runs whose
+        // shards contained only `.mlp.experts.` tensors never checkpointed.
+        let (dir, out) = fixture_dirs("midresume")?;
+        let clean = dir.with_extension("clean");
+        if let Err(e) = std::fs::remove_dir_all(&clean) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "cleanup: {e}");
+        }
+        let cfg_json = serde_json::json!({
+            "hidden_size": 32, "num_hidden_layers": 1, "num_attention_heads": 4,
+            "n_routed_experts": 2, "num_experts_per_tok": 1, "moe_intermediate_size": 16,
+            "intermediate_size": 32, "first_k_dense_replace": 0, "n_shared_experts": 0,
+            "vocab_size": 32, "q_lora_rank": 16, "kv_lora_rank": 16,
+            "qk_nope_head_dim": 4, "qk_rope_head_dim": 4, "v_head_dim": 8,
+            "n_group": 1, "topk_group": 1, "norm_topk_prob": true,
+            "routed_scaling_factor": 1.0, "rms_norm_eps": 1e-5, "eos_token_id": [1],
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}
+        });
+        let make_expert = |e: usize, corrupt_qs: bool| -> Vec<peregrine_core::pack::Blob> {
+            use peregrine_core::pack::Blob;
+            let mut blobs = Vec::new();
+            for (proj, o, i) in [
+                ("down_proj", 32usize, 16usize),
+                ("gate_proj", 16usize, 32usize),
+                ("up_proj", 16usize, 32usize),
+            ] {
+                let name = format!("model.layers.0.mlp.experts.{e}.{proj}.weight");
+                let q = vec![0x22u8; o * (i / 2)];
+                let qs: Vec<u8> = (0..o).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+                blobs.push(Blob::new(name.clone(), "U8", vec![o as i64, (i / 2) as i64], q));
+                let mut sb = Blob::new(format!("{name}.qs"), "F32", vec![o as i64], qs);
+                if corrupt_qs && proj == "down_proj" {
+                    // Valid header so SafeTensors::open succeeds; fails when read_f32 runs.
+                    sb = Blob::new(
+                        format!("{name}.qs"),
+                        "F32",
+                        vec![o as i64],
+                        vec![0xFFu8; o * 4],
+                    );
+                    sb.compression = peregrine_core::Compression::Zstd;
+                }
+                blobs.push(sb);
+            }
+            blobs
+        };
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("config.json"), serde_json::to_vec(&cfg_json)?)?;
+        let mut corrupt_blobs = make_expert(0, false);
+        corrupt_blobs.extend(make_expert(1, true));
+        // Write manually so corrupt_qs bytes are not overwritten by valid zstd.
+        {
+            let mut header = serde_json::Map::new();
+            let mut data = Vec::new();
+            let mut cursor = 0u64;
+            for b in &corrupt_blobs {
+                let start = cursor;
+                let end = start + b.bytes.len() as u64;
+                let mut entry = serde_json::Map::new();
+                entry.insert("dtype".into(), serde_json::json!(b.dtype));
+                entry.insert("shape".into(), serde_json::json!(b.shape));
+                entry.insert("data_offsets".into(), serde_json::json!([start, end]));
+                if matches!(b.compression, peregrine_core::Compression::Zstd) {
+                    entry.insert("compression".into(), serde_json::json!("zstd"));
+                    entry.insert(
+                        "uncompressed_nbytes".into(),
+                        serde_json::json!(b.bytes.len()),
+                    );
+                }
+                header.insert(b.name.clone(), serde_json::Value::Object(entry));
+                data.extend_from_slice(&b.bytes);
+                cursor = end;
+            }
+            let hdr = serde_json::to_vec(&serde_json::Value::Object(header))?;
+            let mut buf = Vec::with_capacity(8 + hdr.len() + data.len());
+            buf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(&data);
+            std::fs::write(dir.join("model.safetensors"), buf)?;
+        }
+
+        let plan = Plan {
+            target: Target::Int4,
+            shard_bytes: 1,
+            ..Plan::default()
+        };
+        let err = requantize(&dir, &out, &plan);
+        assert!(err.is_err(), "corrupt second expert must abort mid-run");
+        let prog = read_progress(&out, &plan)?;
+        assert!(
+            prog.shards >= 1 && prog.tensors_done >= 1,
+            "requantized shard must checkpoint progress before abort: {prog:?}"
+        );
+
+        // Now resume from the clean source: must finish without duplicate tensors
+        // and lay out every expert in EXPERT_REGION_ORDER.
+        std::fs::create_dir_all(&clean)?;
+        std::fs::write(clean.join("config.json"), serde_json::to_vec(&cfg_json)?)?;
+        let mut clean_blobs = make_expert(0, false);
+        clean_blobs.extend(make_expert(1, false));
+        peregrine_core::pack::write_safetensors(&clean, &clean_blobs)?;
+        let resumed = requantize(&clean, &out, &plan)?;
+        assert_eq!(resumed.shards, 2, "resumed run finishes in 2 shards");
+        let st = SafeTensors::open(&out)?;
+        for e in 0..2usize {
+            let prefix = format!("model.layers.0.mlp.experts.{e}.");
+            let mut prev_end: Option<(usize, u64)> = None;
+            for suffix in crate::stwrite::EXPERT_REGION_ORDER {
+                let t = st
+                    .find(&format!("{prefix}{suffix}"))
+                    .ok_or_else(|| Error::Format(format!("{prefix}{suffix} missing")))?;
+                if let Some((fidx, end)) = prev_end {
+                    assert_eq!(t.file_idx, fidx, "{prefix}{suffix} same shard");
+                    assert_eq!(t.off, end, "{prefix}{suffix} abutting EXPERT_REGION_ORDER");
+                }
+                prev_end = Some((t.file_idx, t.off + t.nbytes as u64));
+            }
+        }
+        std::fs::remove_dir_all(&dir)?;
+        std::fs::remove_dir_all(&clean)?;
+        std::fs::remove_dir_all(&out)?;
+        Ok(())
+    }
+
+    #[test]
+    fn shard_writer_with_4k_align_aligns_every_tensor() -> Result<(), Error> {
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_requant_a4k_{}", std::process::id()));
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "cleanup: {e}");
+        }
+        let mut w = ShardWriter::new(&dir, "out", 1 << 30)
+            .with_align(crate::stwrite::TENSOR_ALIGN_4K);
+        let a: Vec<u8> = (0..17u8).collect();
+        let b: Vec<u8> = (0..99u8).map(|v| v.wrapping_mul(3)).collect();
+        w.push("a", "U8", vec![17], a.clone())?;
+        w.push("b", "U8", vec![99], b.clone())?;
+        w.flush()?;
+        let st = SafeTensors::open(&dir)?;
+        for (name, want) in [("a", &a), ("b", &b)] {
+            let info = st
+                .find(name)
+                .ok_or_else(|| Error::Format(format!("{name} missing")))?;
+            assert_eq!(info.off % crate::stwrite::TENSOR_ALIGN_4K, 0);
+            let mut got = vec![0u8; want.len()];
+            st.read_raw(name, &mut got)?;
+            assert_eq!(&got, want);
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }

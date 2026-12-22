@@ -4,11 +4,21 @@
 //! and the MoE compute of `moe()` (Phase A–E), minus the streaming/tiering
 //! (M2), CACHE_ROUTE, and EXPERT_BUDGET opt-ins.
 
-use crate::math::silu_mul_rows;
+use crate::math::{silu_mul, silu_mul_rows};
 use crate::router::{batch_union, route, Routed, RouterCfg};
-use crate::weight::QtWeight;
+use crate::weight::{output_tile_size, QtWeight, QuantAct};
 use peregrine_core::safetensors::TensorReader;
 use peregrine_core::Error;
+
+/// Parameters for one fused `gate` + `up` output-row tile.
+struct GateUpTile<'a> {
+    o0: usize,
+    o1: usize,
+    s_n: usize,
+    act_g: &'a QuantAct,
+    act_u: &'a QuantAct,
+    lim: f32,
+}
 
 /// One expert (or the shared expert / a dense layer's MLP): gate, up, down.
 pub struct Mlp {
@@ -42,27 +52,79 @@ impl Mlp {
     /// `swiglu_limit` and is skipped entirely at `limit == 0` — every other
     /// architecture takes the unclamped path bit-identically.
     pub fn swiglu(&self, x: &[f32], s_n: usize) -> Vec<f32> {
-        // Gate and up are independent projections of the same input: run them
-        // concurrently on the pool (index-ordered, each half deterministic, so
-        // the pair is bit-identical to the serial gate-then-up). Decode ran at
-        // ~190% of 1200% CPU with the serial shape; the two halves are the
-        // cheapest available parallelism on that path.
-        let mut parts = peregrine_par::par_map(2, 2, |i| {
-            if i == 0 {
-                self.gate.apply_vec(x, s_n)
+        if s_n == 0 || self.down.o == 0 {
+            return Vec::new();
+        }
+        let width = self.gate.o;
+        let can_fuse = s_n == 1
+            && self.gate.i == self.up.i
+            && self.gate.o == self.up.o
+            && self.gate.i.saturating_mul(width) >= 1 << 20
+            && width >= 32
+            && self.gate.row_pitch().is_some()
+            && self.up.row_pitch().is_some();
+        if can_fuse {
+            // Decode fast path: quantize `x` ONCE (reuse across `up` when format
+            // and group size match), fuse `gate` + `up` + optional clamp +
+            // `silu*u` in one cache-line-aligned parallel output-row pass, and
+            // skip both intermediate `g`/`u` Vecs and the `silu_mul_rows` barrier.
+            let act_g = self.gate.quantize_input(x, 1);
+            let act_u_owned =
+                (self.up.fmt != self.gate.fmt || self.up.gs != self.gate.gs)
+                    .then(|| self.up.quantize_input(x, 1));
+            let act_u: &QuantAct = act_u_owned.as_ref().unwrap_or(&act_g);
+            let mut fused = vec![0f32; width];
+            let tile = output_tile_size(width);
+            let full_tiles = width / tile;
+            let lim = self.limit;
+            if full_tiles >= 2 {
+                let (head, tail) = fused.split_at_mut(full_tiles * tile);
+                peregrine_par::par_rows_mut(head, tile, full_tiles, 2, |ti, g_chunk| {
+                    let o0 = ti * tile;
+                self.fused_gate_up_tile(
+                    GateUpTile {
+                        o0,
+                        o1: o0 + tile,
+                        s_n: 1,
+                        act_g: &act_g,
+                        act_u,
+                        lim,
+                    },
+                    g_chunk,
+                );
+                });
+                if !tail.is_empty() {
+                self.fused_gate_up_tile(
+                    GateUpTile {
+                        o0: full_tiles * tile,
+                        o1: width,
+                        s_n: 1,
+                        act_g: &act_g,
+                        act_u,
+                        lim,
+                    },
+                    tail,
+                );
+                }
             } else {
-                self.up.apply_vec(x, s_n)
+                self.fused_gate_up_tile(
+                    GateUpTile {
+                        o0: 0,
+                        o1: width,
+                        s_n: 1,
+                        act_g: &act_g,
+                        act_u,
+                        lim,
+                    },
+                    &mut fused,
+                );
             }
-        });
-        // `par_map` returns one value per index (0 = gate, 1 = up), popped last
-        // first, so this yields `(up, gate)`. A short result is a pool defect
-        // rather than an input condition; recomputing both halves in serial
-        // order is the correct fallback either way — same output, and no panic
-        // and no silent zero matrix.
-        let (mut u, mut g) = match (parts.pop(), parts.pop()) {
-            (Some(u), Some(g)) => (u, g),
-            _ => (self.up.apply_vec(x, s_n), self.gate.apply_vec(x, s_n)),
-        };
+            return self.down.apply_vec(&fused, 1);
+        }
+        // Run `gate` and `up` sequentially so each matmul uses ALL pool workers
+        // instead of trapping both serial inside `par_map(2)` (`IN_POOL=true`).
+        let mut g = self.gate.apply_vec(x, s_n);
+        let mut u = self.up.apply_vec(x, s_n);
         if self.limit > 0.0 {
             let lim = self.limit;
             for v in g.iter_mut() {
@@ -72,9 +134,167 @@ impl Mlp {
                 *v = v.clamp(-lim, lim);
             }
         }
-        let width = self.gate.o;
         silu_mul_rows(&mut g, &u, s_n, width);
         self.down.apply_vec(&g, s_n)
+    }
+
+    /// Compute `silu(clamp(gate[o0..o1]·x)) ⊙ clamp(up[o0..o1]·x)` into `dst`
+    /// using pre-quantized activations. Keeps `u` on the stack for tiles up to
+    /// 256 floats so worker chunks allocate nothing.
+    fn fused_gate_up_tile(&self, tile: GateUpTile<'_>, dst: &mut [f32]) {
+        let GateUpTile {
+            o0,
+            o1,
+            s_n,
+            act_g,
+            act_u,
+            lim,
+        } = tile;
+        let len = s_n * (o1 - o0);
+        self.gate
+            .apply_o_range_quant(o0..o1, s_n, act_g, &mut dst[..len]);
+        let mut u_stack = [0.0f32; 256];
+        let mut u_heap;
+        let u_buf: &mut [f32] = if len <= u_stack.len() {
+            &mut u_stack[..len]
+        } else {
+            u_heap = vec![0.0f32; len];
+            &mut u_heap[..len]
+        };
+        self.up.apply_o_range_quant(o0..o1, s_n, act_u, u_buf);
+        if lim > 0.0 {
+            for v in dst[..len].iter_mut() {
+                *v = v.min(lim);
+            }
+            for v in u_buf.iter_mut() {
+                *v = v.clamp(-lim, lim);
+            }
+        }
+        silu_mul(&mut dst[..len], u_buf);
+    }
+
+    /// Compute `self.swiglu(x, s_n)` and accumulate into `out` without
+    /// allocating a temporary `[hidden]` output buffer on decode (`s_n == 1`).
+    fn swiglu_add_into(&self, x: &[f32], s_n: usize, out: &mut [f32]) {
+        if s_n == 0 || self.down.o == 0 {
+            return;
+        }
+        if s_n == 1 && self.down.row_pitch().is_some() {
+            let width = self.gate.o;
+            let mut fused = vec![0f32; width];
+            let act_g = self.gate.quantize_input(x, 1);
+            let act_u_owned =
+                (self.up.fmt != self.gate.fmt || self.up.gs != self.gate.gs)
+                    .then(|| self.up.quantize_input(x, 1));
+            let act_u: &QuantAct = act_u_owned.as_ref().unwrap_or(&act_g);
+            let lim = self.limit;
+            let gate_par = self.gate.i.saturating_mul(width) >= 1 << 20
+                && width >= 32
+                && self.gate.i == self.up.i
+                && self.gate.o == self.up.o
+                && self.gate.row_pitch().is_some()
+                && self.up.row_pitch().is_some();
+            if gate_par {
+                let tile = output_tile_size(width);
+                let full_tiles = width / tile;
+                if full_tiles >= 2 {
+                    let (head, tail) = fused.split_at_mut(full_tiles * tile);
+                    peregrine_par::par_rows_mut(head, tile, full_tiles, 2, |ti, g_chunk| {
+                        let o0 = ti * tile;
+                    self.fused_gate_up_tile(
+                    GateUpTile {
+                        o0,
+                        o1: o0 + tile,
+                        s_n: 1,
+                        act_g: &act_g,
+                        act_u,
+                        lim,
+                    },
+                    g_chunk,
+                );
+                    });
+                    if !tail.is_empty() {
+                        self.fused_gate_up_tile(
+                            GateUpTile {
+                                o0: full_tiles * tile,
+                                o1: width,
+                                s_n: 1,
+                                act_g: &act_g,
+                                act_u,
+                                lim,
+                            },
+                            tail,
+                        );
+                    }
+                } else {
+                    self.fused_gate_up_tile(
+                    GateUpTile {
+                        o0: 0,
+                        o1: width,
+                        s_n: 1,
+                        act_g: &act_g,
+                        act_u,
+                        lim,
+                    },
+                    &mut fused,
+                );
+                }
+            } else {
+                let mut g = self.gate.apply_vec(x, 1);
+                let mut u = self.up.apply_vec(x, 1);
+                if lim > 0.0 {
+                    for v in g.iter_mut() {
+                        *v = v.min(lim);
+                    }
+                    for v in u.iter_mut() {
+                        *v = v.clamp(-lim, lim);
+                    }
+                }
+                silu_mul(&mut g, &u);
+                fused = g;
+            }
+            let act_d = self.down.quantize_input(&fused, 1);
+            let o_n = self.down.o;
+            let tile = output_tile_size(o_n);
+            let down_par = self.down.i.saturating_mul(o_n) >= 1 << 20 && o_n >= 32;
+            let full_tiles = o_n / tile;
+            if down_par && full_tiles >= 2 {
+                let (head, tail) = out[..o_n].split_at_mut(full_tiles * tile);
+                peregrine_par::par_rows_mut(head, tile, full_tiles, 2, |ti, dst| {
+                    let o0 = ti * tile;
+                    let mut buf = [0.0f32; 256];
+                    self.down.apply_o_range_quant(o0..o0 + tile, 1, &act_d, &mut buf[..tile]);
+                    for (d, &v) in dst.iter_mut().zip(&buf[..tile]) {
+                        *d += v;
+                    }
+                });
+                if !tail.is_empty() {
+                    let mut buf = [0.0f32; 256];
+                    let tlen = tail.len();
+                    self.down
+                        .apply_o_range_quant(full_tiles * tile..o_n, 1, &act_d, &mut buf[..tlen]);
+                    for (d, &v) in tail.iter_mut().zip(&buf[..tlen]) {
+                        *d += v;
+                    }
+                }
+            } else {
+                let mut buf = [0.0f32; 256];
+                let mut o0 = 0usize;
+                while o0 < o_n {
+                    let cols = (o_n - o0).min(256);
+                    self.down
+                        .apply_o_range_quant(o0..o0 + cols, 1, &act_d, &mut buf[..cols]);
+                    for (d, &v) in out[o0..o0 + cols].iter_mut().zip(&buf[..cols]) {
+                        *d += v;
+                    }
+                    o0 += cols;
+                }
+            }
+            return;
+        }
+        for (o, value) in out.iter_mut().zip(self.swiglu(x, s_n)) {
+            *o += value;
+        }
     }
 }
 
@@ -147,11 +367,155 @@ pub fn moe_forward(
     );
     let mut out = vec![0f32; s_n * hidden];
     let plans = expert_plans(&r, s_n, e_n);
+    let workers = peregrine_par::par_workers().max(1);
+    let can_steal_chunks = !plans.is_empty()
+        && workers >= 2
+        && plans.len() < workers.saturating_mul(2)
+        && plans.iter().all(|p| {
+            let m = &experts[p.expert];
+            m.gate.i == hidden
+                && m.up.i == hidden
+                && m.gate.o == m.up.o
+                && m.down.i == m.gate.o
+                && m.down.o == hidden
+                && m.gate.o >= 16
+                && m.down.o >= 16
+                && m.gate.i.saturating_mul(m.gate.o) >= 1 << 18
+                && m.gate.row_pitch().is_some()
+                && m.up.row_pitch().is_some()
+                && m.down.row_pitch().is_some()
+        });
+    if can_steal_chunks {
+        // Dynamic chunk-stealing across `(plan, row_chunk)` eliminates the
+        // `IN_POOL` trap when `plans.len() < workers` (e.g. decode topk=6..8
+        // on 12T), keeping P- and E-cores busy while preserving bit-identical
+        // scatter order.
+        let mut scratch_rows: Vec<Vec<f32>> = vec![Vec::new(); plans.len()];
+        let mut acts_g: Vec<QuantAct> = Vec::with_capacity(plans.len());
+        let mut acts_u: Vec<Option<QuantAct>> = Vec::with_capacity(plans.len());
+        let mut gu_tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let target_tasks = workers.saturating_mul(4);
+        let avg_inter = experts[plans[0].expert].gate.o;
+        let gu_tile = crate::weight::align16(
+            (plans.len().saturating_mul(avg_inter)).div_ceil(target_tasks),
+        )
+        .min(256);
+        for (pi, plan) in plans.iter().enumerate() {
+            let m = &experts[plan.expert];
+            let nr = plan.rows.len();
+            let inp = plan_input(plan, x, hidden, &mut scratch_rows[pi]);
+            let ag = m.gate.quantize_input(inp, nr);
+            let au = (m.up.fmt != m.gate.fmt || m.up.gs != m.gate.gs)
+                .then(|| m.up.quantize_input(inp, nr));
+            acts_g.push(ag);
+            acts_u.push(au);
+            let mut o0 = 0usize;
+            while o0 < m.gate.o {
+                let o1 = (o0 + gu_tile).min(m.gate.o);
+                gu_tasks.push((pi, o0, o1));
+                o0 = o1;
+            }
+        }
+        let act_slots: Vec<parking_lot::Mutex<Vec<f32>>> = plans
+            .iter()
+            .map(|p| {
+                parking_lot::Mutex::new(vec![0f32; p.rows.len() * experts[p.expert].gate.o])
+            })
+            .collect();
+        peregrine_par::par_chunk_steal(gu_tasks.len(), 2, 1, |start, end| {
+            for &(pi, o0, o1) in &gu_tasks[start..end] {
+                let plan = &plans[pi];
+                let m = &experts[plan.expert];
+                let nr = plan.rows.len();
+                let inter = m.gate.o;
+                let cols = o1 - o0;
+                let act_g = &acts_g[pi];
+                let act_u = acts_u[pi].as_ref().unwrap_or(act_g);
+                let len = nr * cols;
+                let mut g_stack = [0.0f32; 256];
+                let mut g_heap;
+                let g_buf: &mut [f32] = if len <= g_stack.len() {
+                    &mut g_stack[..len]
+                } else {
+                    g_heap = vec![0.0f32; len];
+                    &mut g_heap[..len]
+                };
+                m.fused_gate_up_tile(
+                    GateUpTile {
+                        o0,
+                        o1,
+                        s_n: nr,
+                        act_g,
+                        act_u,
+                        lim: m.limit,
+                    },
+                    g_buf,
+                );
+                let mut dst = act_slots[pi].lock();
+                for r in 0..nr {
+                    dst[r * inter + o0..r * inter + o1]
+                        .copy_from_slice(&g_buf[r * cols..(r + 1) * cols]);
+                }
+            }
+        });
+        let mut acts_d: Vec<QuantAct> = Vec::with_capacity(plans.len());
+        let mut dn_tasks: Vec<(usize, usize, usize)> = Vec::new();
+        let dn_tile = crate::weight::align16(
+            (plans.len().saturating_mul(hidden)).div_ceil(target_tasks),
+        )
+        .min(256);
+        for (pi, slot) in act_slots.into_iter().enumerate() {
+            let fused = slot.into_inner();
+            let plan = &plans[pi];
+            let m = &experts[plan.expert];
+            let nr = plan.rows.len();
+            acts_d.push(m.down.quantize_input(&fused, nr));
+            let mut o0 = 0usize;
+            while o0 < hidden {
+                let o1 = (o0 + dn_tile).min(hidden);
+                dn_tasks.push((pi, o0, o1));
+                o0 = o1;
+            }
+        }
+        let h_slots: Vec<parking_lot::Mutex<Vec<f32>>> = plans
+            .iter()
+            .map(|p| parking_lot::Mutex::new(vec![0f32; p.rows.len() * hidden]))
+            .collect();
+        peregrine_par::par_chunk_steal(dn_tasks.len(), 2, 1, |start, end| {
+            for &(pi, o0, o1) in &dn_tasks[start..end] {
+                let plan = &plans[pi];
+                let m = &experts[plan.expert];
+                let nr = plan.rows.len();
+                let cols = o1 - o0;
+                let len = nr * cols;
+                let mut h_stack = [0.0f32; 256];
+                let mut h_heap;
+                let h_buf: &mut [f32] = if len <= h_stack.len() {
+                    &mut h_stack[..len]
+                } else {
+                    h_heap = vec![0.0f32; len];
+                    &mut h_heap[..len]
+                };
+                m.down.apply_o_range_quant(o0..o1, nr, &acts_d[pi], h_buf);
+                let mut dst = h_slots[pi].lock();
+                for r in 0..nr {
+                    dst[r * hidden + o0..r * hidden + o1]
+                        .copy_from_slice(&h_buf[r * cols..(r + 1) * cols]);
+                }
+            }
+        });
+        for (plan, slot) in plans.iter().zip(h_slots) {
+            let h = slot.into_inner();
+            plan.scatter(&mut out, &h, hidden);
+        }
+        add_shared(&mut out, shared, x, s_n);
+        return out;
+    }
     let hs: Vec<Vec<f32>> = peregrine_par::par_map(plans.len(), peregrine_par::PAR_MOE_MIN, |i| {
         let plan = &plans[i];
-        let mut rows = Vec::with_capacity(plan.rows.len() * hidden);
-        plan.gather(x, hidden, &mut rows);
-        experts[plan.expert].swiglu(&rows, plan.rows.len())
+        let mut rows = Vec::new();
+        let inp = plan_input(plan, x, hidden, &mut rows);
+        experts[plan.expert].swiglu(inp, plan.rows.len())
     });
     for (plan, h) in plans.iter().zip(&hs) {
         plan.scatter(&mut out, h, hidden);
@@ -231,18 +595,20 @@ fn moe_forward_memoized(
         gathered: Vec<f32>,
         outputs: Vec<f32>,
         misses: Vec<usize>,
+        digest: u64,
     }
 
     // Phase 1 (serial, on this thread — the memo is thread-local):
-    // gather each plan's rows and serve what the cache holds.
+    // gather each plan's rows (zero-copy when `rows.len() == 1`) and serve what
+    // the cache holds.
     let mut works: Vec<PlanWork> = Vec::with_capacity(plans.len());
     for plan in &plans {
-        let mut gathered = Vec::with_capacity(plan.rows.len() * hidden);
-        plan.gather(x, hidden, &mut gathered);
+        let mut gathered = Vec::new();
+        let input_rows = plan_input(plan, x, hidden, &mut gathered);
         let digest = expert_weight_digest(&experts[plan.expert]);
         let mut outputs = vec![0f32; plan.rows.len() * hidden];
         let mut misses: Vec<usize> = Vec::new();
-        for (ri, row) in gathered.chunks_exact(hidden).enumerate() {
+        for (ri, row) in input_rows.chunks_exact(hidden).enumerate() {
             if !crate::statefp::row_is_finite(row) {
                 crate::statefp::memo_note_nonfinite(memo_cfg);
                 misses.push(ri);
@@ -266,6 +632,7 @@ fn moe_forward_memoized(
             gathered,
             outputs,
             misses,
+            digest,
         });
     }
 
@@ -277,9 +644,19 @@ fn moe_forward_memoized(
             if work.misses.is_empty() {
                 return Vec::new();
             }
+            let src_rows: &[f32] = if let &[row] = plans[i].rows.as_slice() {
+                &x[row * hidden..(row + 1) * hidden]
+            } else {
+                &work.gathered
+            };
+            if work.misses.len() == 1 {
+                let ri = work.misses[0];
+                return experts[plans[i].expert]
+                    .swiglu(&src_rows[ri * hidden..(ri + 1) * hidden], 1);
+            }
             let mut sub = Vec::with_capacity(work.misses.len() * hidden);
             for &ri in &work.misses {
-                sub.extend_from_slice(&work.gathered[ri * hidden..(ri + 1) * hidden]);
+                sub.extend_from_slice(&src_rows[ri * hidden..(ri + 1) * hidden]);
             }
             experts[plans[i].expert].swiglu(&sub, work.misses.len())
         });
@@ -287,11 +664,16 @@ fn moe_forward_memoized(
     // Phase 3 (serial): place miss outputs and store the finite ones.
     for (wi, work) in works.iter_mut().enumerate() {
         let miss_out = &miss_outputs[wi];
-        let digest = expert_weight_digest(&experts[plans[wi].expert]);
+        let digest = work.digest;
+        let src_rows: &[f32] = if let &[row] = plans[wi].rows.as_slice() {
+            &x[row * hidden..(row + 1) * hidden]
+        } else {
+            &work.gathered
+        };
         for (slot, &ri) in work.misses.iter().enumerate() {
             let src = &miss_out[slot * hidden..(slot + 1) * hidden];
             work.outputs[ri * hidden..(ri + 1) * hidden].copy_from_slice(src);
-            let input_row = &work.gathered[ri * hidden..(ri + 1) * hidden];
+            let input_row = &src_rows[ri * hidden..(ri + 1) * hidden];
             if crate::statefp::row_is_finite(input_row) && crate::statefp::row_is_finite(src) {
                 if let Some(fp) = crate::statefp::fingerprint(input_row, memo_cfg.band) {
                     let key = crate::statefp::MemoKey {
@@ -328,8 +710,8 @@ pub(crate) fn moe_forward_demand(
     let mut out = vec![0.0; s_n * hidden];
     let mut rows = Vec::new();
     for plan in expert_plans(r, s_n, n_experts) {
-        plan.gather(x, hidden, &mut rows);
-        let output = load(plan.expert)?.swiglu(&rows, plan.rows.len());
+        let inp = plan_input(&plan, x, hidden, &mut rows);
+        let output = load(plan.expert)?.swiglu(inp, plan.rows.len());
         plan.scatter(&mut out, &output, hidden);
     }
     add_shared(&mut out, shared, x, s_n);
@@ -414,11 +796,22 @@ fn expert_plans(r: &Routed, s_n: usize, e_n: usize) -> Vec<ExpertPlan> {
     plans
 }
 
+fn plan_input<'a>(
+    plan: &ExpertPlan,
+    input: &'a [f32],
+    hidden: usize,
+    scratch: &'a mut Vec<f32>,
+) -> &'a [f32] {
+    if let &[row] = plan.rows.as_slice() {
+        return &input[row * hidden..(row + 1) * hidden];
+    }
+    plan.gather(input, hidden, scratch);
+    scratch.as_slice()
+}
+
 fn add_shared(out: &mut [f32], shared: Option<&Mlp>, x: &[f32], s_n: usize) {
     if let Some(sh) = shared {
-        for (o, value) in out.iter_mut().zip(sh.swiglu(x, s_n)) {
-            *o += value;
-        }
+        sh.swiglu_add_into(x, s_n, out);
     }
 }
 
@@ -875,5 +1268,94 @@ mod tests {
         for z in 0..s_n * hidden {
             assert!((y[z] - yref[z]).abs() < 0.05 * (inter + hidden) as f32);
         }
+    }
+
+    #[test]
+    fn fused_swiglu_and_swiglu_add_into_match_unfused_bit_exact() {
+        let (hidden, inter) = (1024usize, 1031usize); // clears 1<<20 gate + odd tail
+        let mut rng = Lcg(0xF05E_1234);
+        for limit in [0.0f32, 3.5] {
+            let mut m = make_mlp(&mut rng, hidden, inter);
+            m.limit = limit;
+            let x: Vec<f32> = (0..hidden).map(|_| rng.f() * 2.0).collect();
+
+            // Unfused oracle: separate gate/up/clamp/silu_mul/down.
+            let mut g = m.gate.apply_vec(&x, 1);
+            let mut u = m.up.apply_vec(&x, 1);
+            if limit > 0.0 {
+                for v in g.iter_mut() {
+                    *v = v.min(limit);
+                }
+                for v in u.iter_mut() {
+                    *v = v.clamp(-limit, limit);
+                }
+            }
+            silu_mul(&mut g, &u);
+            let want = m.down.apply_vec(&g, 1);
+
+            let got = m.swiglu(&x, 1);
+            assert!(
+                got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "fused swiglu mismatch for limit={limit}"
+            );
+
+            let base: Vec<f32> = (0..hidden).map(|_| rng.f()).collect();
+            let mut got_add = base.clone();
+            m.swiglu_add_into(&x, 1, &mut got_add);
+            let want_add: Vec<f32> = base.iter().zip(&want).map(|(b, w)| b + w).collect();
+            assert!(
+                got_add
+                    .iter()
+                    .zip(&want_add)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "swiglu_add_into mismatch for limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn moe_forward_chunk_steal_matches_serial_bit_exact() {
+        // inter*hidden = 512*512 = 1<<18 clears `can_steal_chunks` with 2 plans < 2*workers.
+        let (hidden, inter, e_n, k, s_n) = (512usize, 512usize, 2usize, 1usize, 3usize);
+        let mut rng = Lcg(0x57EA1);
+        let x: Vec<f32> = (0..s_n * hidden).map(|_| rng.f()).collect();
+        let router_w: Vec<f32> = (0..e_n * hidden).map(|_| rng.f()).collect();
+        let router_bias: Vec<f32> = (0..e_n).map(|_| rng.f() * 0.1).collect();
+        let experts: Vec<Mlp> = (0..e_n)
+            .map(|_| make_mlp(&mut rng, hidden, inter))
+            .collect();
+        let cfg = MoeCfg {
+            s_n,
+            hidden,
+            k,
+            norm_topk: true,
+            routed_scale: 1.5,
+        };
+        let got = moe_forward(&x, &router_w, &router_bias, &experts, None, cfg);
+        let r = route(
+            &x,
+            &router_w,
+            &router_bias,
+            RouterCfg {
+                s_n,
+                d_n: hidden,
+                e_n,
+                k,
+                norm_topk: true,
+                routed_scale: 1.5,
+                min_share: 0.0,
+            },
+        );
+        let mut want = vec![0.0f32; s_n * hidden];
+        let mut scratch = Vec::new();
+        for plan in expert_plans(&r, s_n, e_n) {
+            let inp = plan_input(&plan, &x, hidden, &mut scratch);
+            let h = experts[plan.expert].swiglu(inp, plan.rows.len());
+            plan.scatter(&mut want, &h, hidden);
+        }
+        assert!(
+            got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()),
+            "chunk-stealing moe_forward must match serial bit-identically"
+        );
     }
 }

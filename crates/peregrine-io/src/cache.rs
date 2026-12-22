@@ -7,16 +7,18 @@ use std::collections::HashMap;
 
 struct Slot {
     eid: i32,
-    used: u64,
     data: Vec<u8>,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-/// Bounded LRU cache of expert slabs.
+/// Bounded O(1) LRU cache of expert slabs (intrusive index-linked list).
 pub struct ExpertCache {
     cap: usize,
     slots: Vec<Slot>,
     map: HashMap<i32, usize>,
-    clock: u64,
+    head: Option<usize>, // least-recently-used
+    tail: Option<usize>, // most-recently-used
     pub hits: u64,
     pub misses: u64,
 }
@@ -27,7 +29,8 @@ impl ExpertCache {
             cap: cap.max(1),
             slots: Vec::new(),
             map: HashMap::new(),
-            clock: 0,
+            head: None,
+            tail: None,
             hits: 0,
             misses: 0,
         }
@@ -46,13 +49,35 @@ impl ExpertCache {
         self.map.contains_key(&eid)
     }
 
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        let prev = self.slots[idx].prev;
+        let next = self.slots[idx].next;
+        match prev {
+            Some(p) => self.slots[p].next = next,
+            None => self.head = next,
+        }
+        if let Some(n) = next {
+            self.slots[n].prev = prev;
+        }
+        self.slots[idx].prev = self.tail;
+        self.slots[idx].next = None;
+        if let Some(t) = self.tail {
+            self.slots[t].next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        self.tail = Some(idx);
+    }
+
     /// Look up an expert. On a hit, bumps its recency and returns the slab; on a
     /// miss returns `None` (the caller streams it, then [`Self::insert`]s it).
     pub fn get(&mut self, eid: i32) -> Option<&[u8]> {
         match self.map.get(&eid).copied() {
             Some(idx) => {
-                self.clock += 1;
-                self.slots[idx].used = self.clock;
+                self.move_to_tail(idx);
                 self.hits += 1;
                 Some(&self.slots[idx].data)
             }
@@ -65,34 +90,33 @@ impl ExpertCache {
 
     /// Insert (or refresh) an expert slab, evicting the LRU slot when full.
     pub fn insert(&mut self, eid: i32, data: Vec<u8>) {
-        self.clock += 1;
         if let Some(&idx) = self.map.get(&eid) {
             self.slots[idx].data = data;
-            self.slots[idx].used = self.clock;
+            self.move_to_tail(idx);
             return;
         }
         if self.slots.len() < self.cap {
             let idx = self.slots.len();
+            let prev = self.tail;
             self.slots.push(Slot {
                 eid,
-                used: self.clock,
                 data,
+                prev,
+                next: None,
             });
-            self.map.insert(eid, idx);
-        } else {
-            let mut victim = 0;
-            for z in 1..self.slots.len() {
-                if self.slots[z].used < self.slots[victim].used {
-                    victim = z;
-                }
+            if let Some(t) = prev {
+                self.slots[t].next = Some(idx);
+            } else {
+                self.head = Some(idx);
             }
+            self.tail = Some(idx);
+            self.map.insert(eid, idx);
+        } else if let Some(victim) = self.head {
             self.map.remove(&self.slots[victim].eid);
-            self.slots[victim] = Slot {
-                eid,
-                used: self.clock,
-                data,
-            };
+            self.slots[victim].eid = eid;
+            self.slots[victim].data = data;
             self.map.insert(eid, victim);
+            self.move_to_tail(victim);
         }
     }
 

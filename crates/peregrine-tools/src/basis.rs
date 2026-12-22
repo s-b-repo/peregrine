@@ -854,7 +854,7 @@ fn load_stack(
     let mut container_bytes = 0usize;
     for e in 0..n {
         let name = format!("model.layers.{layer}.mlp.experts.{e}.{proj}.weight");
-        if !st.tensors().iter().any(|t| t.name == name) {
+        if !st.has(&name) {
             return Ok(None);
         }
         if e == 0 {

@@ -28,27 +28,29 @@ fn scales_from_bytes(s: &[u8]) -> Vec<f32> {
 }
 
 /// Rebuild one quantized weight from its streamed weight-bytes + scale-bytes.
-/// Errors if the streamed metadata claims an unquantized (F32) tensor, which has
-/// no compute path here.
-pub fn qt_from_raw(meta: QtMeta, w: &[u8], s: &[u8]) -> Result<QtWeight, Error> {
+/// Takes `w` by value so streamed landing buffers move into the `QtWeight` with
+/// no copy. Errors if the streamed metadata claims an unquantized (F32) tensor,
+/// which has no compute path here.
+pub fn qt_from_raw(meta: QtMeta, w: Vec<u8>, s: &[u8]) -> Result<QtWeight, Error> {
     let scale = scales_from_bytes(s);
     match meta.fmt {
-        QtFmt::Int4Grouped => Ok(QtWeight::new_grouped(meta.o, meta.i, w.to_vec(), scale, meta.gs)),
+        QtFmt::Int4Grouped => Ok(QtWeight::new_grouped(meta.o, meta.i, w, scale, meta.gs)),
         fmt => {
             let qf = QuantFmt::from_qt(fmt)
                 .ok_or_else(|| Error::Format("streamed expert tensor is unquantized (F32)".into()))?;
-            Ok(QtWeight::new(qf, meta.o, meta.i, w.to_vec(), scale))
+            Ok(QtWeight::new(qf, meta.o, meta.i, w, scale))
         }
     }
 }
 
 /// Rebuild an expert from its three streamed (weight, scale) tensor buffers.
 /// `metas`/`bufs` are ordered gate, up, down.
-pub fn mlp_from_segments(metas: &[QtMeta; 3], bufs: &[(Vec<u8>, Vec<u8>); 3]) -> Result<Mlp, Error> {
+pub fn mlp_from_segments(metas: &[QtMeta; 3], bufs: [(Vec<u8>, Vec<u8>); 3]) -> Result<Mlp, Error> {
+    let [(gw, gs), (uw, us), (dw, ds)] = bufs;
     Ok(Mlp {
-        gate: qt_from_raw(metas[0], &bufs[0].0, &bufs[0].1)?,
-        up: qt_from_raw(metas[1], &bufs[1].0, &bufs[1].1)?,
-        down: qt_from_raw(metas[2], &bufs[2].0, &bufs[2].1)?,
+        gate: qt_from_raw(metas[0], gw, &gs)?,
+        up: qt_from_raw(metas[1], uw, &us)?,
+        down: qt_from_raw(metas[2], dw, &ds)?,
         // This crate is the M4 GLM-5.2 scheduler; no clamped-SwiGLU model
         // routes through it (Glm5Next streams via `concurrent.rs`).
         limit: 0.0,

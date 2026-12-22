@@ -89,6 +89,56 @@ static uint64_t g_group_calls,g_group_experts,g_group_rows;
 static double g_group_h2d_ms,g_group_kernel_ms,g_group_d2h_ms;
 static std::mutex g_group_stats_mu;
 
+struct CudaEnvFlags {
+    int tc_int4;
+    int tc_min_rows;
+    int tc_w4a16;
+    int w4_packed;
+    int tc_w4a16_min;
+    int dual_proj;
+    int graph;
+    int async_copy;
+    int profile;
+};
+
+static CudaEnvFlags g_env = {0, 8, 0, 1, 16, 1, 0, 1, 0};
+static bool g_env_ready = false;
+static std::mutex g_env_mu;
+
+static int read_env_int(const char *name, int def) {
+    const char *v = std::getenv(name);
+    return v ? std::atoi(v) : def;
+}
+
+static void load_env_flags_locked(void) {
+    g_env.tc_int4 = read_env_int("COLI_CUDA_TC_INT4", 0) != 0;
+    g_env.tc_min_rows = read_env_int("COLI_CUDA_TC_MIN_ROWS", 8);
+    g_env.tc_w4a16 = read_env_int("COLI_CUDA_TC_W4A16", 0) != 0;
+    g_env.w4_packed = read_env_int("COLI_CUDA_W4_PACKED", 1) != 0;
+    g_env.tc_w4a16_min = read_env_int("COLI_CUDA_TC_W4A16_MIN", 16);
+    g_env.dual_proj = read_env_int("COLI_CUDA_DUAL_PROJ", 1) != 0;
+    g_env.graph = (read_env_int("COLI_CUDA_GRAPH", 0) != 0) ||
+                  (read_env_int("COLI_CUDA_GRAPHS", 0) != 0);
+    g_env.async_copy = read_env_int("COLI_CUDA_ASYNC", 1) != 0;
+    g_env.profile = read_env_int("COLI_CUDA_PROFILE", 0) != 0;
+    g_env_ready = true;
+}
+
+static void refresh_env_flags(void) {
+    std::lock_guard<std::mutex> lock(g_env_mu);
+    load_env_flags_locked();
+}
+
+static CudaEnvFlags env_flags(void) {
+    std::lock_guard<std::mutex> lock(g_env_mu);
+    if (!g_env_ready) {
+        load_env_flags_locked();
+    }
+    return g_env;
+}
+
+extern "C" void coli_cuda_shutdown(void);
+
 static int cuda_ok(cudaError_t err, const char *what) {
     if (err == cudaSuccess) return 1;
     std::fprintf(stderr, "[CUDA] %s: %s\n", what, cudaGetErrorString(err));
@@ -527,28 +577,33 @@ extern "C" int coli_cuda_init(const int *devices, int count) {
     int available = 0;
     if (!devices || count < 1 || count > COLI_CUDA_MAX_DEVICES) return 0;
     if (!cuda_ok(cudaGetDeviceCount(&available), "device discovery")) return 0;
-    g_nctx = 0;
+    if (g_nctx > 0) coli_cuda_shutdown();
+    refresh_env_flags();
     for (int i = 0; i < count; i++) {
         int device = devices[i];
         if (device < 0 || device >= available) {
             std::fprintf(stderr, "[CUDA] invalid device %d (available: 0..%d)\n", device, available - 1);
-            g_nctx = 0;
+            coli_cuda_shutdown();
             return 0;
         }
         if (find_ctx(device)) {
             std::fprintf(stderr, "[CUDA] duplicate device %d\n", device);
-            g_nctx = 0;
+            coli_cuda_shutdown();
             return 0;
         }
         DeviceContext *ctx = &g_ctx[g_nctx];
         *ctx = {};
         ctx->device = device;
-        if (!select_ctx(ctx)) { g_nctx = 0; return 0; }
+        if (!select_ctx(ctx)) { coli_cuda_shutdown(); return 0; }
         cudaDeviceProp prop{};
-        if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "device properties")) { g_nctx = 0; return 0; }
+        if (!cuda_ok(cudaGetDeviceProperties(&prop, device), "device properties")) {
+            coli_cuda_shutdown();
+            return 0;
+        }
         ctx->compute_major=prop.major;ctx->compute_minor=prop.minor;
         if(!cuda_ok(cudaStreamCreateWithFlags(&ctx->stream,cudaStreamNonBlocking),"stream creation")){
-            g_nctx=0;return 0;
+            coli_cuda_shutdown();
+            return 0;
         }
         g_nctx++;
         std::fprintf(stderr, "[CUDA] device %d: %s, %.1f GB VRAM, sm_%d%d\n",
@@ -687,6 +742,7 @@ extern "C" void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor
 
 extern "C" void coli_cuda_group_stats(uint64_t *calls, uint64_t *experts, uint64_t *rows,
                                         double *h2d_ms, double *kernel_ms, double *d2h_ms) {
+    std::lock_guard<std::mutex> lock(g_group_stats_mu);
     if(calls) *calls=g_group_calls; if(experts) *experts=g_group_experts; if(rows) *rows=g_group_rows;
     if(h2d_ms) *h2d_ms=g_group_h2d_ms; if(kernel_ms) *kernel_ms=g_group_kernel_ms;
     if(d2h_ms) *d2h_ms=g_group_d2h_ms;
@@ -1191,14 +1247,15 @@ extern "C" int coli_cuda_w4_matvec(ColiCudaTensor *w, float *y, const float *x) 
 enum { ARM_TC_INT4 = 0, ARM_W4A16 = 1, ARM_W4_PACKED = 2, ARM_GENERIC = 3 };
 
 static int select_arm(DeviceContext *ctx, int all_s4, int D, int I, const int *rows, int count) {
-    int tc = COLI_HAS_WMMA && getenv("COLI_CUDA_TC_INT4") && atoi(getenv("COLI_CUDA_TC_INT4"));
+    CudaEnvFlags env = env_flags();
+    int tc = COLI_HAS_WMMA && env.tc_int4;
     tc = tc && all_s4 && D % 32 == 0 && I % 32 == 0 && D % 8 == 0 && I % 8 == 0;
-    int tc_min = getenv("COLI_CUDA_TC_MIN_ROWS") ? atoi(getenv("COLI_CUDA_TC_MIN_ROWS")) : 8;
+    int tc_min = env.tc_min_rows;
     for (int c = 0; c < count && tc; c++) tc = rows[c] >= tc_min;
     if (tc) return ARM_TC_INT4;
-    if (COLI_HAS_WMMA && all_s4 && ctx->compute_major >= 7 && getenv("COLI_CUDA_TC_W4A16") && atoi(getenv("COLI_CUDA_TC_W4A16")))
+    if (COLI_HAS_WMMA && all_s4 && ctx->compute_major >= 7 && env.tc_w4a16)
         return ARM_W4A16;
-    if (all_s4 && (!getenv("COLI_CUDA_W4_PACKED") || atoi(getenv("COLI_CUDA_W4_PACKED")))) return ARM_W4_PACKED;
+    if (all_s4 && env.w4_packed) return ARM_W4_PACKED;
     return ARM_GENERIC;
 }
 
@@ -1246,7 +1303,7 @@ static void dispatch_arm(DeviceContext *ctx, int arm, const GroupDesc *host, Gro
          * kernel arguments, so a captured graph would be bound to the expert set
          * it was recorded with. That is why it is excluded from the graph cache;
          * see `graph_cacheable_arm`. */
-        int tc16_min=getenv("COLI_CUDA_TC_W4A16_MIN")?atoi(getenv("COLI_CUDA_TC_W4A16_MIN")):16;
+        int tc16_min=env_flags().tc_w4a16_min;
         int off16=0;
         for(int c=0;c<count;c++){
             int r=rows[c];
@@ -1279,7 +1336,7 @@ static void dispatch_arm(DeviceContext *ctx, int arm, const GroupDesc *host, Gro
         }
     } else if (arm == ARM_W4_PACKED) {
         dim3 hg((unsigned)I,(unsigned)max_rows,(unsigned)count),og((unsigned)D,(unsigned)max_rows,(unsigned)count);
-        int dual=!getenv("COLI_CUDA_DUAL_PROJ")||atoi(getenv("COLI_CUDA_DUAL_PROJ"));
+        int dual=env_flags().dual_proj;
         if(dual)grouped_hidden_w4_dual<<<hg,256,0,ctx->stream>>>(ctx->gate,ctx->up,ctx->x,dev,I,D);
         else{
             grouped_hidden_w4<<<hg,256,0,ctx->stream>>>(ctx->gate,ctx->x,dev,I,D,0);
@@ -1302,10 +1359,7 @@ static void dispatch_arm(DeviceContext *ctx, int arm, const GroupDesc *host, Gro
 static int graph_cacheable_arm(int arm) { return arm != ARM_W4A16; }
 
 static int graph_enabled(void) {
-    const char *v = getenv("COLI_CUDA_GRAPH");
-    if (v && atoi(v)) return 1;
-    const char *w = getenv("COLI_CUDA_GRAPHS");
-    return w && atoi(w);
+    return env_flags().graph;
 }
 
 /* Launch a cached graph and wait for it, so the pinned output buffer is settled
@@ -1360,10 +1414,11 @@ static int expert_group_impl(ColiCudaTensor *const *gates,
     if(!reserve(ctx, &ctx->x,&ctx->x_cap,xb)||!reserve(ctx, &ctx->y,&ctx->y_cap,xb)||
        !reserve(ctx, &ctx->gate,&ctx->gate_cap,ib)||!reserve(ctx, &ctx->up,&ctx->up_cap,ib)||
        !reserve_bytes(ctx, &ctx->group_desc,&ctx->group_desc_cap,(size_t)count*sizeof(GroupDesc))) return 0;
-    int async=!getenv("COLI_CUDA_ASYNC")||atoi(getenv("COLI_CUDA_ASYNC"));
+    CudaEnvFlags env = env_flags();
+    int async = env.async_copy;
     if(async&&(!reserve_pinned(ctx, &ctx->host_x,&ctx->host_x_cap,xb)||
                !reserve_pinned(ctx, &ctx->host_y,&ctx->host_y_cap,xb)))return 0;
-    int profile=getenv("COLI_CUDA_PROFILE")&&atoi(getenv("COLI_CUDA_PROFILE"));
+    int profile = env.profile;
     GroupDesc *dev=(GroupDesc*)ctx->group_desc;
     int arm=select_arm(ctx,all_s4,D,I,rows,count);
     /* Report which arm actually ran. The tile only reaches ARM_W4A16, so a

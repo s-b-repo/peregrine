@@ -485,8 +485,8 @@ fn copy_tensor(
     rep.tensors_copied += 1;
     w.push(out_name, static_dtype_of(dtype), shape.to_vec(), raw)?;
     let qs = format!("{name}.qs");
-    if let Some(info) = st.tensors().iter().find(|t| t.name == qs) {
-        let n = st.uncompressed_nbytes(&qs).unwrap_or(0).max(0) as usize;
+    if let Some(info) = st.find(&qs) {
+        let n = info.uncompressed_nbytes.max(0) as usize;
         let mut raw = vec![0u8; n];
         st.read_raw(&qs, &mut raw)?;
         rep.bytes_out += raw.len() as u64;

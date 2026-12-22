@@ -14,11 +14,12 @@
 use std::collections::HashMap;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use peregrine_core::safetensors::TensorReader;
 use peregrine_core::{Cfg, Context, Error, QtInfo, SafeTensors};
-use peregrine_io::{Bytes, CacheHit, OwnedReadReq, Reactor, ReadReq, RegionDone, WarmCache};
+use peregrine_io::{Bytes, CacheHitArc, OwnedReadReq, Reactor, ReadReq, RegionDone, WarmCache};
 
 use crate::gpu::{GpuDenseTier, GpuTier, HeatTable};
 use crate::lane::LaneTimingsAccum;
@@ -363,6 +364,30 @@ pub struct ExpertIndex {
     entries: Vec<Option<ExpertEntry>>,
 }
 
+fn push_usize(out: &mut String, n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    let mut v = n;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
+fn expert_layer_prefix(cfg: &Cfg) -> &'static str {
+    match cfg.arch {
+        peregrine_core::Arch::HybridGdn => "model.language_model.layers.",
+        _ => "model.layers.",
+    }
+}
+
 impl ExpertIndex {
     /// Resolve every routed expert once, up front.
     ///
@@ -371,6 +396,38 @@ impl ExpertIndex {
     /// to [`tplan`] and would raise the identical error there. Building it here
     /// must not turn a container that used to run into one that will not load.
     pub fn build(st: &SafeTensors, cfg: &Cfg) -> ExpertIndex {
+        match Self::build_inner(st, cfg, false, true) {
+            Ok(ix) => ix,
+            Err(err) => {
+                peregrine_io::note_advisory_err("expert index build", &err);
+                ExpertIndex {
+                    n_experts: cfg.n_experts.max(0) as usize,
+                    entries: Vec::new(),
+                }
+            }
+        }
+    }
+
+    /// Resolve every routed expert and verify all required main-stack expert
+    /// tensors exist (`first_dense..n_layers`) in a single header-lookup pass,
+    /// unifying the former `check_layer_experts` + `ExpertIndex::build` scans.
+    pub fn build_checked(st: &SafeTensors, cfg: &Cfg) -> Result<ExpertIndex, Error> {
+        Self::build_inner(st, cfg, true, true)
+    }
+
+    /// Verify all required main-stack expert tensors exist without allocating
+    /// an index table (used by demand mode).
+    pub fn verify_layers(st: &SafeTensors, cfg: &Cfg) -> Result<(), Error> {
+        Self::build_inner(st, cfg, true, false)?;
+        Ok(())
+    }
+
+    fn build_inner(
+        st: &SafeTensors,
+        cfg: &Cfg,
+        check_required: bool,
+        build_entries: bool,
+    ) -> Result<ExpertIndex, Error> {
         let n_experts = cfg.n_experts.max(0) as usize;
         let n_layers = cfg.n_layers.max(0) as usize;
         let first_dense = cfg.first_dense.clamp(0, cfg.n_layers) as usize;
@@ -381,29 +438,90 @@ impl ExpertIndex {
         // routed experts. On this container those 256 are stored at **int8**
         // while every other sparse layer is int4, so an exclusive bound would
         // leave the one layer whose format differs unindexed — exactly the case
-        // the map exists to get right. (`HeatTable` has the off-by-one this
-        // avoids: it is sized `n_layers × n_experts`, so the MTP layer's experts
-        // have never accumulated heat.)
-        let mut entries = vec![None; (n_layers + 1).saturating_mul(n_experts)];
-        for layer in first_dense..=n_layers {
+        // the map exists to get right.
+        let mut entries = if build_entries {
+            vec![None; (n_layers + 1).saturating_mul(n_experts)]
+        } else {
+            Vec::new()
+        };
+        let layer_end = if build_entries { n_layers } else { n_layers.saturating_sub(1) };
+        let lprefix = expert_layer_prefix(cfg);
+        let mut name = String::with_capacity(lprefix.len() + 64);
+        let require_pair = |name: &mut String| -> Result<(), Error> {
+            if !st.has(name.as_str()) {
+                return Err(Error::Format(format!("missing expert tensor: {name}")));
+            }
+            name.push_str(".qs");
+            let has_qs = st.has(name.as_str());
+            if !has_qs {
+                return Err(Error::Format(format!("missing expert tensor: {name}")));
+            }
+            name.truncate(name.len() - 3);
+            Ok(())
+        };
+        if n_layers == 0 && !build_entries {
+            return Ok(ExpertIndex { n_experts, entries });
+        }
+        for layer in first_dense..=layer_end {
+            let required = check_required && layer < n_layers;
             for e in 0..n_experts {
-                let p = |t: &str| format!("model.layers.{layer}.mlp.experts.{e}.{t}");
-                let plans = match (
-                    tplan(st, &p("gate_proj.weight"), mi, hidden),
-                    tplan(st, &p("up_proj.weight"), mi, hidden),
-                    tplan(st, &p("down_proj.weight"), hidden, mi),
-                ) {
-                    (Ok(g), Ok(u), Ok(d)) => [g, u, d],
-                    _ => continue,
+                let make_name = |buf: &mut String, proj: &str| {
+                    buf.clear();
+                    buf.push_str(lprefix);
+                    push_usize(buf, layer);
+                    buf.push_str(".mlp.experts.");
+                    push_usize(buf, e);
+                    buf.push('.');
+                    buf.push_str(proj);
+                    buf.push_str(".weight");
                 };
-                entries[layer * n_experts + e] = Some(ExpertEntry {
-                    w_run: merge_run(&plans, true),
-                    s_run: merge_run(&plans, false),
-                    plans,
-                });
+                if !build_entries {
+                    if !required {
+                        continue;
+                    }
+                    for proj in ["gate_proj", "up_proj", "down_proj"] {
+                        make_name(&mut name, proj);
+                        require_pair(&mut name)?;
+                    }
+                    continue;
+                }
+                let mut plans_opt = [None, None, None];
+                let mut ok = true;
+                for (slot, (proj, o, i)) in [
+                    ("gate_proj", mi, hidden),
+                    ("up_proj", mi, hidden),
+                    ("down_proj", hidden, mi),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    make_name(&mut name, proj);
+                    match tplan(st, &name, o, i) {
+                        Ok(tp) => plans_opt[slot] = Some(tp),
+                        Err(err) => {
+                            if required {
+                                require_pair(&mut name)?;
+                            } else {
+                                peregrine_io::note_advisory_err("expert index tplan", &err);
+                            }
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    if let [Some(g), Some(u), Some(d)] = plans_opt {
+                        let plans = [g, u, d];
+                        entries[layer * n_experts + e] = Some(ExpertEntry {
+                            w_run: merge_run(&plans, true),
+                            s_run: merge_run(&plans, false),
+                            plans,
+                        });
+                    }
+                }
             }
         }
-        ExpertIndex { n_experts, entries }
+        Ok(ExpertIndex { n_experts, entries })
     }
 
     /// The resolved entry for one expert, or `None` if it was not indexed.
@@ -1818,8 +1936,7 @@ pub fn moe_forward_concurrent(
     // first matching `kk`) are unchanged, so the reduce stays bit-identical.
     let mut rows_of: Vec<(Vec<usize>, Vec<f32>)> =
         uniq.iter().map(|_| (Vec::new(), Vec::new())).collect();
-    let mut slot_of: std::collections::HashMap<usize, usize> =
-        std::collections::HashMap::with_capacity(uniq.len());
+    let mut slot_of: Vec<usize> = vec![usize::MAX; n_experts_layer];
     for (i, &e) in uniq.iter().enumerate() {
         // `batch_union` only yields ids the router selected, and the router
         // never emits a negative id — a conversion failure would mean corrupt
@@ -1831,7 +1948,11 @@ pub fn moe_forward_concurrent(
                 continue;
             }
         };
-        slot_of.entry(e).or_insert(i);
+        if let Some(slot) = slot_of.get_mut(e) {
+            if *slot == usize::MAX {
+                *slot = i;
+            }
+        }
     }
     for s in 0..s_n {
         for kk in 0..(r.keff[s].max(0) as usize).min(r.k) {
@@ -1842,7 +1963,10 @@ pub fn moe_forward_concurrent(
                     continue;
                 }
             };
-            let Some(&i) = slot_of.get(&e) else { continue };
+            let Some(&i) = slot_of.get(e) else { continue };
+            if i == usize::MAX {
+                continue;
+            }
             if rows_of[i].0.last() == Some(&s) {
                 continue; // one row per position per expert (the old `break`)
             }
@@ -2065,8 +2189,8 @@ pub fn moe_forward_concurrent(
         /// Freshly streamed from disk: compute, and admit to the warm cache on
         /// the worker — the zstd encode runs here, not on the I/O lane.
         Stream(usize, Bytes3),
-        /// Warm hit, raw slot: compute only.
-        CacheRaw(usize, Bytes3),
+        /// Warm hit, raw slot: compute only (`Arc` clone under cache lock, no `Box` or copy).
+        CacheRaw(usize, Arc<peregrine_io::ExpertSlab>),
         /// Warm hit, compressed slot: the refcounted frames decode on the
         /// worker — the decode used to run on the I/O lane *inside* the cache
         /// lock, serializing every lane behind one zstd pass.
@@ -2213,14 +2337,17 @@ pub fn moe_forward_concurrent(
         .map(|c| c.lock().compress_on_admit())
         .unwrap_or(false);
 
-    // `(per-expert slots, the GPU lane's device-reduced partial)`. The partial is
-    // `None` unless `COLI_CUDA_FUSED_REDUCE` is on and the layer had GPU experts.
-    type LaneResults = (Vec<Option<EOut>>, Option<Vec<f32>>);
+    // `(per-expert slots, GPU device-reduced partial, shared-expert output)`.
+    type LaneResults = (Vec<Option<EOut>>, Option<Vec<f32>>, Option<Vec<f32>>);
     // Wall clock of the 3-lane region. Every other lane counter is summed over
     // *threads*, which cannot distinguish a saturated lane from an idle one; this
     // is the denominator that makes them duty cycles.
     let t_lane = std::time::Instant::now();
     let results: Result<LaneResults, Error> = std::thread::scope(|scope| {
+        // Shared expert is RAM-resident and independent of routed experts: run
+        // it concurrently inside this scope to overlap with NVMe I/O wait, then
+        // add it into `out` in its original fixed position for bit-identity.
+        let shared_handle = shared.map(|sh| scope.spawn(move || sh.swiglu(x_ref, s_n)));
         // ---- I/O lanes: N io_uring rings in PARALLEL, lock-free (atomic) work-stealing ----
         // One thread per ring. Each atomically claims a batch of experts off its
         // home group's cursor (falling back to stealing from other groups),
@@ -2300,20 +2427,20 @@ pub fn moe_forward_concurrent(
                                 if let Some(t) = timings_ref {
                                     t.add_cache_wait(t_lock.elapsed().as_micros() as u64);
                                 }
-                                g.get_hit(key)
+                                g.get_hit_arc(key)
                             }
                         });
                         match hit {
-                            // Raw slot: bytes are ready — straight to a worker.
-                            Some(CacheHit::Raw(bytes)) => {
-                                if job_tx.send(Job::CacheRaw(idx, *bytes)).is_err() {
+                            // Raw slot: `Arc` bump only, straight to a worker.
+                            Some(CacheHitArc::Raw(slab)) => {
+                                if job_tx.send(Job::CacheRaw(idx, slab)).is_err() {
                                     return;
                                 }
                             }
                             // Compressed slot: ship the refcounted frames; the
                             // zstd decode runs on the worker, not on this lane
                             // (and no longer inside the cache lock).
-                            Some(CacheHit::Compressed(frames)) => {
+                            Some(CacheHitArc::Compressed(frames)) => {
                                 if job_tx.send(Job::CacheZ(idx, frames)).is_err() {
                                     return;
                                 }
@@ -2508,7 +2635,7 @@ pub fn moe_forward_concurrent(
                         Err(crossbeam_channel::RecvError) => break,
                     };
                     let (idx, bytes) = match job {
-                        Job::CacheRaw(idx, bytes) => (idx, bytes),
+                        Job::CacheRaw(idx, slab) => (idx, (*slab).clone()),
                         Job::CacheZ(idx, frames) => match frames.materialize() {
                             Some(slab) => (idx, slab),
                             None => {
@@ -2735,9 +2862,28 @@ pub fn moe_forward_concurrent(
         if let Some(e) = failure {
             // Unblock every lane still queued on a full channel, then report.
             while res_rx.recv().is_ok() {}
+            if let Some(h) = shared_handle {
+                if h.join().is_err() {
+                    peregrine_io::note_advisory_err(
+                        "shared expert thread join after lane error",
+                        &"thread panicked",
+                    );
+                }
+            }
             return Err(e);
         }
-        Ok((slots, gpu_partial))
+        let shared_out = match shared_handle {
+            Some(h) => Some(h.join().map_err(|payload| {
+                let why = payload
+                    .downcast_ref::<&str>()
+                    .map(|m| (*m).to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic payload".to_string());
+                Error::Format(format!("shared expert thread panicked: {why}"))
+            })?),
+            None => None,
+        };
+        Ok((slots, gpu_partial, shared_out))
     });
     // Recorded before `?` would return: a layer that failed still consumed wall
     // clock, and dropping it would flatter the duty cycle exactly when something
@@ -2745,7 +2891,7 @@ pub fn moe_forward_concurrent(
     if let Some(t) = timings_ref {
         t.add_lane_wall(t_lane.elapsed().as_micros() as u64);
     }
-    let (slots, gpu_partial) = results?;
+    let (slots, gpu_partial, shared_out) = results?;
 
     // ---- deterministic reduce: scatter in fixed batch-union order ----
     //
@@ -2821,8 +2967,7 @@ pub fn moe_forward_concurrent(
             *o += v;
         }
     }
-    if let Some(sh) = shared {
-        let hs = sh.swiglu(x, s_n);
+    if let Some(hs) = shared_out {
         for z in 0..s_n * hidden {
             out[z] += hs[z];
         }
@@ -2929,6 +3074,32 @@ pub fn prefetch_read(
     read_expert(Some(reactor), &item.entry, direct)
 }
 
+/// Stream a batch of prefetch items in one deep `read_regions` submit on the
+/// prefetch lane's own ring, returning slabs in `items` order.
+pub fn prefetch_read_many(
+    reactor: &mut Reactor,
+    items: &[&PrefetchItem],
+    direct: bool,
+) -> Result<Vec<peregrine_io::ExpertSlab>, Error> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut regions: Vec<(RawFd, u64, usize)> = Vec::with_capacity(items.len() * 6);
+    let mut counts: Vec<usize> = Vec::with_capacity(items.len());
+    for item in items {
+        let r = expert_regions(&item.entry, direct);
+        counts.push(r.len());
+        regions.extend_from_slice(&r);
+    }
+    let mut bytes = read_regions(Some(reactor), &regions, direct)?.into_iter();
+    let mut slabs = Vec::with_capacity(items.len());
+    for (item, &k) in items.iter().zip(&counts) {
+        let got: Vec<Bytes> = bytes.by_ref().take(k).collect();
+        slabs.push(pack_slab_from(&item.entry, got)?);
+    }
+    Ok(slabs)
+}
+
 /// One expert queued for a page-cache *hint* (`fadvise(WILLNEED)`): its six
 /// `(fd, offset, len)` regions to warm without streaming into the cache. Used for
 /// low-confidence multi-path predictions, where a full prefetch isn't worth the
@@ -3025,6 +3196,77 @@ mod tests {
     /// the tiny model lives on one real device, so the split is synthetic on
     /// purpose), produces **bit-identical** output. Only claim/submission order
     /// may change; the `pos`-keyed reduce erases it.
+    /// Split `dir/model.safetensors` into two real shards so tests that assign
+    /// synthetic device ordinals (`fd % 2`) exercise real cross-device claims
+    /// even though `testkit::build_tiny_model_seeded` writes one shard.
+    fn split_model_into_two_shards(dir: &std::path::Path) -> Result<(), Error> {
+        let src = dir.join("model.safetensors");
+        let raw = std::fs::read(&src).map_err(Error::Io)?;
+        if raw.len() < 8 {
+            return Err(Error::Format("tiny model.safetensors shorter than 8 bytes".into()));
+        }
+        let hlen = u64::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]) as usize;
+        let data_start = 8usize
+            .checked_add(hlen)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| Error::Format("tiny model.safetensors header truncated".into()))?;
+        let header: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&raw[8..data_start])
+                .map_err(|e| Error::Format(format!("parse tiny header: {e}")))?;
+        let data = &raw[data_start..];
+        let mut shards: [_; 2] = [
+            (serde_json::Map::new(), Vec::<u8>::new()),
+            (serde_json::Map::new(), Vec::<u8>::new()),
+        ];
+        for (i, (name, mut meta)) in header.into_iter().enumerate() {
+            if name == "__metadata__" {
+                continue;
+            }
+            let offs = meta
+                .get("data_offsets")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| Error::Format(format!("missing data_offsets for {name}")))?;
+            let s = offs
+                .first()
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| Error::Format(format!("missing start offset for {name}")))?
+                as usize;
+            let e = offs
+                .get(1)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| Error::Format(format!("missing end offset for {name}")))?
+                as usize;
+            if e < s || e > data.len() {
+                return Err(Error::Format(format!("bad offsets {s}..{e} for {name}")));
+            }
+            let (map, blob) = &mut shards[i % 2];
+            let new_s = blob.len();
+            blob.extend_from_slice(&data[s..e]);
+            let new_e = blob.len();
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert(
+                    "data_offsets".into(),
+                    serde_json::json!([new_s as u64, new_e as u64]),
+                );
+            }
+            map.insert(name, meta);
+        }
+        for (idx, (map, blob)) in shards.into_iter().enumerate() {
+            let hdr_bytes = serde_json::to_vec(&map)
+                .map_err(|e| Error::Format(format!("encode shard header: {e}")))?;
+            let mut out = Vec::with_capacity(8 + hdr_bytes.len() + blob.len());
+            out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hdr_bytes);
+            out.extend_from_slice(&blob);
+            std::fs::write(dir.join(format!("model-0000{}.safetensors", idx + 1)), out)
+                .map_err(Error::Io)?;
+        }
+        std::fs::remove_file(&src).map_err(Error::Io)?;
+        Ok(())
+    }
+
     #[test]
     fn device_pure_claims_are_bit_identical_to_the_blind_cursor() -> Result<(), Error> {
         use peregrine_core::Cfg;
@@ -3034,6 +3276,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
         }
         crate::testkit::build_tiny_model_seeded(&dir, 0xD5C4ED)?;
+        split_model_into_two_shards(&dir)?;
         let cfg = Cfg::load(&dir)?;
         let st = SafeTensors::open(&dir)?;
 
@@ -3139,6 +3382,7 @@ mod tests {
             std::fs::remove_dir_all(&dir).map_err(Error::Io)?;
         }
         crate::testkit::build_tiny_model_seeded(&dir, 0x55DCA)?;
+        split_model_into_two_shards(&dir)?;
         let cfg = Cfg::load(&dir)?;
         let st = SafeTensors::open(&dir)?;
 

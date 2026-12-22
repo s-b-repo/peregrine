@@ -364,9 +364,10 @@ swallows; the ignored-closure form `…or_else(|_e|` *is* gated).
 
 ## Current status
 
-`--strict` is green: **P=0, B=0, U=0, C=0, Q=0, I=0, L=0** (informational:
-R=60 unreferenced `pub fn`s; 106 files; `peregrine-token` excluded
-as vendored).
+`--strict` is green: **P=0, B=0, U=0, C=0, Q=0, L=0** (informational:
+I=1 `unsafe` outside io/cuda/kernels/par — `posix_fadvise` in
+`peregrine-tools/src/stwrite.rs:76` — and R=85 unreferenced `pub fn`s;
+109 files; `peregrine-token` excluded as vendored).
 
 *These counts had drifted — this block read `L=16, R=50, 55 files` while the gate
 reported `L=23, R=21, 62 files`, which is the same failure the gate exists to

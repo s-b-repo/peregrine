@@ -61,6 +61,22 @@ pub(crate) struct SpanScratch(Box<SpanBatch<'static>>);
 // SAFETY: see the type doc — the wrapped ptrs are inert between calls.
 unsafe impl Send for SpanScratch {}
 
+/// Precomputed, deduplicated vocab-seed entries (with added-token overwrites
+/// already applied) shared across forked workers so `fork`/`fork_sized` replay
+/// pre-hashed `(key, hash, val, ext)` tuples instead of re-running 50k–320k
+/// BPE merge loops per worker.
+struct SeedEntry {
+    key: u128,
+    h: u64,
+    val: u64,
+    ext: u64,
+}
+
+struct SeedCache {
+    entries: Vec<SeedEntry>,
+    arena: Vec<TokenId>,
+}
+
 /// Byte-level BPE tokenizer (tiktoken / GPT-2 style).
 ///
 /// Initial symbols are individual bytes (0–255).  Merge priority is
@@ -140,6 +156,11 @@ pub struct Tokenizer {
     /// non-empty added-token-split segment that does not already start with
     /// a space gets one prepended before pretokenization.
     add_prefix_space: bool,
+    /// Precomputed seed entries shared via `Arc` across forks so `fork_sized`
+    /// never re-runs BPE merges on the whole vocab. Cleared on any mutator
+    /// (`set_ignore_merges`, `set_added_tokens`) so forks fall back to fresh
+    /// reseeding if mutated after construction.
+    seed_cache: Option<Arc<SeedCache>>,
     /// HF BPE `ignore_merges`: a pretoken whose whole byte string is a
     /// vocab entry encodes as that single ID without running the merge
     /// loop. Matters when the vocab has whole-word entries the merges
@@ -397,7 +418,115 @@ impl Tokenizer {
             added_matcher: None,
             normalize_nfc: false,
             add_prefix_space: false,
+            seed_cache: None,
             ignore_merges: false,
+        }
+    }
+
+    /// Direct constructor for the HuggingFace loader: takes `Arc<[u8]>` vocab
+    /// and prebuilt `vocab_inv` without roundtripping through `Vec<u8>` or
+    /// rebuilding `vocab_inv`, applies `ignore_merges` and `added_tokens` in a
+    /// **single** cache-seeding pass, and captures a shareable `SeedCache` so
+    /// subsequent `fork`/`fork_sized` calls replay pre-hashed entries instead
+    /// of re-running BPE merges on the entire vocabulary.
+    pub(crate) fn from_hf_tables(
+        merges: HashMap<(TokenId, TokenId), TokenId, rustc_hash::FxBuildHasher>,
+        ranked_merges: Option<RankedMerges>,
+        vocab: Vec<Arc<[u8]>>,
+        vocab_inv: HashMap<Arc<[u8]>, TokenId, rustc_hash::FxBuildHasher>,
+        byte_remapping: Option<ByteRemapping>,
+        ignore_merges: bool,
+        added_tokens: Vec<AddedTokenDef>,
+    ) -> Self {
+        let mut added_tokens: Vec<AddedTokenDef> = added_tokens
+            .into_iter()
+            .filter(|t| !t.content.is_empty())
+            .collect();
+        added_tokens.sort_by_key(|t| std::cmp::Reverse(t.content.len()));
+        let added_matcher = (!added_tokens.is_empty()).then(|| {
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .build(added_tokens.iter().map(|t| t.content.as_ref()))
+                .expect("added-token automaton construction cannot fail")
+        });
+        let ranked_merges = ranked_merges.map(Arc::new);
+        let pair_ranks = if ranked_merges.is_none() {
+            PairRankTable::build(&merges, byte_remapping.as_ref(), vocab.len()).map(Arc::new)
+        } else {
+            None
+        };
+        let mut token_arena = Vec::new();
+        let mut added_overwrites: HashMap<u128, (u64, u64), rustc_hash::FxBuildHasher> =
+            HashMap::with_hasher(rustc_hash::FxBuildHasher {});
+        for tok in &added_tokens {
+            if !(1..=15).contains(&tok.content.len()) {
+                continue;
+            }
+            let Some(&id) = vocab_inv.get(&tok.content) else {
+                continue;
+            };
+            let key = pack_pretoken_key(&tok.content).expect("length checked <= 15");
+            let val_ext = Self::pack_val(&[id], &mut token_arena);
+            added_overwrites.insert(key, val_ext);
+        }
+        let n_short = vocab
+            .iter()
+            .filter(|bytes| (1..=15).contains(&bytes.len()))
+            .count();
+        let mut pretoken_cache = ShortPretokenCache::with_at_least(n_short, 0);
+        let mut seed_entries = Vec::with_capacity(n_short);
+        let mut buf = [TokenId(0); SHORT_MERGE_MAX];
+        for bytes in &vocab {
+            if !(1..=15).contains(&bytes.len()) {
+                continue;
+            }
+            let key = pack_pretoken_key(bytes).expect("length checked <= 15");
+            let h = pretoken_key_hash(key);
+            if let Err(slot) = pretoken_cache.get_or_slot(key, h) {
+                let (val, ext) = match added_overwrites.get(&key) {
+                    Some(&ve) => ve,
+                    None => {
+                        let n = Self::seed_symbols_any(
+                            byte_remapping.as_ref(),
+                            pair_ranks.as_deref(),
+                            &merges,
+                            ranked_merges.as_deref(),
+                            ignore_merges,
+                            &vocab_inv,
+                            bytes,
+                            &mut buf,
+                        );
+                        Self::pack_val(&buf[..n], &mut token_arena)
+                    }
+                };
+                pretoken_cache.insert_at(slot, key, h, val, ext);
+                seed_entries.push(SeedEntry { key, h, val, ext });
+            }
+        }
+        let seed_cache = Some(Arc::new(SeedCache {
+            entries: seed_entries,
+            arena: token_arena.clone(),
+        }));
+        Tokenizer {
+            merges: Arc::new(merges),
+            pair_ranks,
+            ranked_merges,
+            vocab_inv: Arc::new(vocab_inv),
+            vocab: Arc::new(vocab),
+            byte_remapping,
+            token_arena,
+            pretoken_cache,
+            pretoken_cache_long: HashMap::with_hasher(rustc_hash::FxBuildHasher {}),
+            merge_scratch: MergeScratch::default(),
+            symbol_scratch: Vec::new(),
+            span_scratch: None, // Local modification (vendoring): see field doc
+            pretokenizer_type: PretokenizerType::GPT2,
+            added_tokens,
+            added_matcher,
+            normalize_nfc: false,
+            add_prefix_space: false,
+            seed_cache,
+            ignore_merges,
         }
     }
 
@@ -734,29 +863,45 @@ impl Tokenizer {
             .next_power_of_two();
         let arena_cap = (expected_bytes / 256).min(1 << 24);
         let long_cap = (expected_bytes / 8192).min(1 << 20);
-        let mut token_arena = Vec::with_capacity(arena_cap);
-        let mut pretoken_cache = Self::seeded_pretoken_cache(
-            &self.vocab,
-            self.byte_remapping.as_ref(),
-            self.pair_ranks.as_deref(),
-            &self.merges,
-            self.ranked_merges.as_deref(),
-            self.ignore_merges,
-            &self.vocab_inv,
-            &mut token_arena,
-            cache_slots,
-        );
-        // The vocab seed above holds the plain seed encoding of every short
-        // byte string (merge result, or own ID under `ignore_merges`);
-        // re-apply the added-token `[id]` overwrites so the fork's cache
-        // matches the parent's seed-level state (the shared function is the
-        // sync invariant — see `apply_added_token_overwrites`).
-        apply_added_token_overwrites(
-            &self.added_tokens,
-            &self.vocab_inv,
-            &mut pretoken_cache,
-            &mut token_arena,
-        );
+        let (mut token_arena, mut pretoken_cache) = match &self.seed_cache {
+            Some(seed) => {
+                // Fast path: replay the pre-hashed vocab seed (with added-token
+                // overwrites already applied) instead of re-running 50k–320k
+                // BPE merge loops for every forked worker.
+                let mut arena = Vec::with_capacity(arena_cap.max(seed.arena.len()));
+                arena.extend_from_slice(&seed.arena);
+                let mut cache = ShortPretokenCache::with_at_least(seed.entries.len(), cache_slots);
+                for e in &seed.entries {
+                    cache.insert(e.key, e.h, e.val, e.ext);
+                }
+                (arena, cache)
+            }
+            None => {
+                let mut arena = Vec::with_capacity(arena_cap);
+                let mut cache = Self::seeded_pretoken_cache(
+                    &self.vocab,
+                    self.byte_remapping.as_ref(),
+                    self.pair_ranks.as_deref(),
+                    &self.merges,
+                    self.ranked_merges.as_deref(),
+                    self.ignore_merges,
+                    &self.vocab_inv,
+                    &mut arena,
+                    cache_slots,
+                );
+                // The vocab seed above holds the plain seed encoding of every
+                // short byte string (merge result, or own ID under
+                // `ignore_merges`); re-apply the added-token `[id]` overwrites
+                // so the fork's cache matches the parent's seed-level state.
+                apply_added_token_overwrites(
+                    &self.added_tokens,
+                    &self.vocab_inv,
+                    &mut cache,
+                    &mut arena,
+                );
+                (arena, cache)
+            }
+        };
         Tokenizer {
             merges: Arc::clone(&self.merges),
             pair_ranks: self.pair_ranks.clone(),
@@ -778,6 +923,7 @@ impl Tokenizer {
             added_matcher: self.added_matcher.clone(),
             normalize_nfc: self.normalize_nfc,
             add_prefix_space: self.add_prefix_space,
+            seed_cache: self.seed_cache.clone(),
             ignore_merges: self.ignore_merges,
         }
     }
@@ -828,6 +974,7 @@ impl Tokenizer {
             return;
         }
         self.ignore_merges = ignore_merges;
+        self.seed_cache = None;
         let mut buf = [TokenId(0); SHORT_MERGE_MAX];
         for bytes in self.vocab.iter() {
             if !(1..=15).contains(&bytes.len()) {
@@ -877,6 +1024,7 @@ impl Tokenizer {
                 .expect("added-token automaton construction cannot fail")
         });
         let outgoing = std::mem::replace(&mut self.added_tokens, added_tokens);
+        self.seed_cache = None;
         // Restore the plain seed value for the outgoing set first (only
         // contents that resolve in `vocab_inv` were ever overwritten, so
         // this replaces existing entries and never inserts), then apply

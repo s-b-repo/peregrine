@@ -29,9 +29,33 @@ pub const fn align_up(x: u64, a: u64) -> u64 {
     (x + (a - 1)) & !(a - 1)
 }
 
-/// `usize` variant of [`align_up`] for buffer-capacity math.
+/// Checked `usize` variant of [`align_up`] for buffer-capacity math. Returns
+/// `None` if `a` is not a power of two, if `x + (a - 1)` overflows, or if the
+/// aligned result would be 0.
+pub const fn checked_align_up_usize(x: usize, a: usize) -> Option<usize> {
+    if a == 0 || !a.is_power_of_two() {
+        return None;
+    }
+    match x.checked_add(a - 1) {
+        Some(v) => {
+            let aligned = v & !(a - 1);
+            if aligned == 0 {
+                None
+            } else {
+                Some(aligned)
+            }
+        }
+        None => None,
+    }
+}
+
+/// `usize` variant of [`align_up`] for buffer-capacity math. Saturates at the
+/// largest multiple of `a` instead of wrapping to 0 or panicking on overflow.
 pub const fn align_up_usize(x: usize, a: usize) -> usize {
-    (x + (a - 1)) & !(a - 1)
+    match checked_align_up_usize(x, a) {
+        Some(v) => v,
+        None => usize::MAX & !(a.wrapping_sub(1)),
+    }
 }
 
 /// Optional host-memory pin hook, installed once at process start by a backend
@@ -81,10 +105,14 @@ pub fn pin_hook_installed() -> bool {
 }
 
 /// A heap buffer whose base address and length are both multiples of [`ALIGN`].
-/// RAII: frees its allocation on drop.
+/// RAII: frees its allocation on drop. Tracks `init_len` so DMA callers can
+/// allocate uninitialized memory (applying hugepage and NUMA advice before the
+/// kernel's first page touch) while safe accessors only expose initialized
+/// bytes `[0..init_len]`.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
-    len: usize, // multiple of ALIGN
+    len: usize,      // multiple of ALIGN
+    init_len: usize, // initialized prefix [0..init_len], <= len
     layout: Layout,
     /// Whether [`PIN_HOOK`]'s `pin` accepted this allocation, and therefore
     /// whether `unpin` must run before the `dealloc` in [`Drop`]. Unregistering
@@ -108,34 +136,34 @@ unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
     /// Allocate an [`ALIGN`]-aligned buffer of at least `cap` bytes (rounded up to
-    /// a multiple of `ALIGN`). Returns `None` on a bad layout or allocation
-    /// failure — never panics (honoring the crate's no-panic gate).
-    pub fn with_capacity(cap: usize) -> Option<AlignedBuf> {
-        let len = align_up_usize(cap.max(1), ALIGN);
+    /// a multiple of `ALIGN`) **without** zero-filling it. `advise_hugepages` and
+    /// `bind_local_if_enabled` run while the pages are genuinely untouched, before
+    /// the kernel or caller writes into them. Initially `init_len == 0`, so safe
+    /// slice accessors return empty until [`Self::set_init_len`] records how many
+    /// leading bytes were written. Returns `None` on a bad layout or allocation
+    /// failure — never panics.
+    pub fn with_capacity_uninit(cap: usize) -> Option<AlignedBuf> {
+        let len = checked_align_up_usize(cap.max(1), ALIGN)?;
         let layout = Layout::from_size_align(len, ALIGN).ok()?;
         // SAFETY: `layout` has non-zero size (>= ALIGN) and a valid power-of-two
-        // alignment. `alloc_zeroed` returns a fresh, uniquely-owned allocation or
-        // null; null → `None` below (no `handle_alloc_error` panic).
-        let raw = unsafe { std::alloc::alloc_zeroed(layout) };
+        // alignment. `alloc` returns a fresh, uniquely-owned uninitialized
+        // allocation or null; null -> `None` below (no `handle_alloc_error`).
+        // Uninitialized bytes are never exposed through `&[u8]`/`&mut [u8]`
+        // until the caller writes `[0..n]` and records `n` via `set_init_len`.
+        let raw = unsafe { std::alloc::alloc(layout) };
         let ptr = NonNull::new(raw)?;
         debug_assert_eq!(
             ptr.as_ptr() as usize % ALIGN,
             0,
             "allocator honored the layout alignment"
         );
-        // Ask the kernel to back the range with a transparent huge page when the
-        // buffer is at least one huge page (2 MB) — the streaming path allocates
-        // per-expert buffers that comfortably exceed that. No-op on non-Linux and
-        // when the user set `COLI_HUGEPAGE=0`.
+        // Advise hugepages and bind NUMA node BEFORE first touch — unlike
+        // `alloc_zeroed`, `std::alloc::alloc` has not faulted or zeroed pages.
         if len >= 2 * 1024 * 1024 {
             // SAFETY: allocation just returned, unique, and lives for exactly `len`
-            // bytes; the advice is read-only from the caller's viewpoint.
+            // bytes; neither call reads or writes the payload bytes.
             unsafe {
                 crate::mem::advise_hugepages(ptr.as_ptr(), len);
-                // NUMA-bind to the allocating thread's node while the pages are
-                // still untouched (binding before first touch is the correct
-                // moment — MPOL_BIND controls where faults place pages). Opt-in
-                // via COLI_NUMA_PIN=1 and multi-node boxes only.
                 crate::mem::bind_local_if_enabled(ptr.as_ptr(), len);
             }
         }
@@ -145,17 +173,31 @@ impl AlignedBuf {
             // SAFETY: `ptr` is a live allocation of exactly `len` bytes (created
             // above, not yet returned or freed), the exact precondition the pin
             // hook's contract states. On acceptance the buffer records `pinned`,
-            // which is what routes the matching unpin through `Drop` below
-            // before the range is ever deallocated.
+            // which routes the matching unpin through `Drop` before dealloc.
             Some((pin, _)) => unsafe { pin(ptr.as_ptr(), len) },
             None => false,
         };
         Some(AlignedBuf {
             ptr,
             len,
+            init_len: 0,
             layout,
             pinned,
         })
+    }
+
+    /// Allocate a zero-initialized [`ALIGN`]-aligned buffer of at least `cap`
+    /// bytes (rounded up to a multiple of `ALIGN`). Applies hugepage and NUMA
+    /// advice **before** zero-filling so pages are placed on the right node and
+    /// backing size on first touch. Returns `None` on a bad layout or allocation
+    /// failure — never panics (honoring the crate's no-panic gate).
+    pub fn with_capacity(cap: usize) -> Option<AlignedBuf> {
+        let mut buf = Self::with_capacity_uninit(cap)?;
+        // SAFETY: `buf.ptr` owns `buf.len` writable bytes; writing zeros initializes
+        // the whole allocation before `init_len` is raised to `buf.len`.
+        unsafe { std::ptr::write_bytes(buf.ptr.as_ptr(), 0, buf.len) };
+        buf.init_len = buf.len;
+        Some(buf)
     }
 
     /// Whether this buffer is registered with the [`PIN_HOOK`] backend — i.e.
@@ -169,17 +211,40 @@ impl AlignedBuf {
         self.len
     }
 
-    /// Mutable view of the whole buffer.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `ptr` is a live allocation of exactly `len` bytes, uniquely
-        // borrowed for the duration of `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    /// Number of leading bytes guaranteed initialized (and visible via `as_slice`).
+    pub fn init_len(&self) -> usize {
+        self.init_len
     }
 
-    /// Shared view of the whole buffer.
+    /// Raw pointer to the allocation base for DMA/kernel writes.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    /// Record that the leading `n` bytes (`n <= capacity()`) are now initialized.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that every byte in `[0..n.min(self.capacity())]`
+    /// has been fully initialized (e.g. written by a completed kernel read).
+    pub unsafe fn set_init_len(&mut self, n: usize) {
+        let clamped = n.min(self.len);
+        if clamped > self.init_len {
+            self.init_len = clamped;
+        }
+    }
+
+    /// Mutable view of the initialized prefix `[0..init_len]`.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` is a live allocation and `[0..init_len]` is initialized
+        // and uniquely borrowed for the duration of `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.init_len) }
+    }
+
+    /// Shared view of the initialized prefix `[0..init_len]`.
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: as above, shared borrow tied to `&self`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.init_len) }
     }
 }
 
@@ -195,8 +260,8 @@ impl Drop for AlignedBuf {
                 unsafe { unpin(self.ptr.as_ptr(), self.len) };
             }
         }
-        // SAFETY: `ptr` came from `alloc_zeroed` with exactly `self.layout` and is
-        // freed exactly once here.
+        // SAFETY: `ptr` came from `std::alloc::alloc` with exactly `self.layout`
+        // and is freed exactly once here.
         unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
     }
 }
@@ -226,14 +291,23 @@ pub enum Bytes {
     /// (~19 MB) expert — the copy used to happen while the cache lock was held,
     /// serializing every I/O lane behind it.
     Shared(std::sync::Arc<[u8]>),
+    /// Refcounted shared [`AlignedBuf`] window (zero-copy admission from O_DIRECT
+    /// reads; preserves [`Self::is_pinned`] because `AlignedBuf` is `Sync`).
+    SharedAligned {
+        buf: std::sync::Arc<AlignedBuf>,
+        head: usize,
+        len: usize,
+    },
+    /// Refcounted shared `Vec<u8>` (zero-copy admission from buffered reads:
+    /// wraps the heap pointer directly instead of copying into `Arc<[u8]>`).
+    SharedVec(std::sync::Arc<Vec<u8>>),
     /// A refcounted **window** onto shared bytes: `owner[head..head + len]`.
     ///
     /// This is what lets one coalesced read be split back into its regions for
     /// free. An expert's three weight tensors are contiguous on disk, so they can
     /// be fetched as a single extent — but an [`ExpertSlab`] needs them as three
     /// separate [`Bytes`], and without a window that split costs a full copy of
-    /// each. Backed by `Arc<[u8]>` rather than `Arc<Bytes>` so no variant has to
-    /// become `Sync`: [`AlignedBuf`] holds a raw pointer and is deliberately not.
+    /// each.
     View {
         owner: std::sync::Arc<[u8]>,
         head: usize,
@@ -246,8 +320,9 @@ impl Bytes {
     pub fn len(&self) -> usize {
         match self {
             Bytes::Vec(v) => v.len(),
-            Bytes::Aligned { len, .. } => *len,
+            Bytes::Aligned { len, .. } | Bytes::SharedAligned { len, .. } => *len,
             Bytes::Shared(a) => a.len(),
+            Bytes::SharedVec(v) => v.len(),
             Bytes::View { len, .. } => *len,
         }
     }
@@ -266,47 +341,55 @@ impl Bytes {
         match self {
             Bytes::Vec(v) => v.capacity(),
             Bytes::Aligned { buf, .. } => buf.capacity(),
+            Bytes::SharedAligned { buf, .. } => buf.capacity(),
             Bytes::Shared(a) => a.len(),
+            Bytes::SharedVec(v) => v.capacity(),
             Bytes::View { len, .. } => *len,
         }
     }
 
     /// Whether these bytes sit in memory the pin hook registered — i.e. whether
     /// they can be the source of an async device copy without the driver
-    /// bouncing them through its own staging buffer. Only an aligned region can
-    /// be: a `Vec` is never offered to the hook, and a shared region may be read
-    /// by other holders.
+    /// bouncing them through its own staging buffer. Preserved across
+    /// [`Self::into_shared`] for [`AlignedBuf`]-backed regions.
     ///
     /// This is the exact question, as against "is the pointer 4096-aligned",
     /// which a plain `Vec` can answer yes to by luck.
     pub fn is_pinned(&self) -> bool {
         match self {
             Bytes::Aligned { buf, .. } => buf.is_pinned(),
-            Bytes::Vec(_) | Bytes::Shared(_) | Bytes::View { .. } => false,
+            Bytes::SharedAligned { buf, .. } => buf.is_pinned(),
+            Bytes::Vec(_) | Bytes::Shared(_) | Bytes::SharedVec(_) | Bytes::View { .. } => false,
         }
     }
 
     /// The exposed bytes as a mutable slice, or `None` for a region other holders
-    /// may be reading concurrently ([`Bytes::Shared`], [`Bytes::View`]).
+    /// may be reading concurrently ([`Bytes::Shared`], [`Bytes::SharedAligned`],
+    /// [`Bytes::SharedVec`], [`Bytes::View`]).
     pub fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
         match self {
             Bytes::Vec(v) => Some(v),
             Bytes::Aligned { buf, head, len } => Some(&mut buf.as_mut_slice()[*head..*head + *len]),
-            Bytes::Shared(_) | Bytes::View { .. } => None,
+            Bytes::Shared(_)
+            | Bytes::SharedAligned { .. }
+            | Bytes::SharedVec(_)
+            | Bytes::View { .. } => None,
         }
     }
 
-    /// Convert into refcounted shared bytes (copies once, from an owned variant).
-    /// Cloning the result is a refcount bump.
-    ///
-    /// Already-refcounted variants return themselves untouched — a [`Bytes::View`]
-    /// is as shareable as a [`Bytes::Shared`], so admitting a coalesced expert to
-    /// the warm cache costs no copy at all.
+    /// Convert into refcounted shared bytes with **zero payload copy**:
+    /// [`Bytes::Vec`] moves into `Arc<Vec<u8>>`, [`Bytes::Aligned`] moves into
+    /// `Arc<AlignedBuf>` (preserving [`Self::is_pinned`]), and already-shared
+    /// variants return unchanged. Cloning the result is a refcount bump.
     pub fn into_shared(self) -> Bytes {
         match self {
-            Bytes::Shared(a) => Bytes::Shared(a),
-            v @ Bytes::View { .. } => v,
-            other => Bytes::Shared(std::sync::Arc::from(other.as_slice())),
+            Bytes::Vec(v) => Bytes::SharedVec(std::sync::Arc::new(v)),
+            Bytes::Aligned { buf, head, len } => Bytes::SharedAligned {
+                buf: std::sync::Arc::new(buf),
+                head,
+                len,
+            },
+            already => already,
         }
     }
 
@@ -350,9 +433,11 @@ impl std::ops::Deref for Bytes {
     fn deref(&self) -> &[u8] {
         match self {
             Bytes::Vec(v) => v,
-            // head+len <= capacity by construction (the aligned window covers the region)
+            // head+len <= init_len <= capacity by construction
             Bytes::Aligned { buf, head, len } => &buf.as_slice()[*head..*head + *len],
+            Bytes::SharedAligned { buf, head, len } => &buf.as_slice()[*head..*head + *len],
             Bytes::Shared(a) => a,
+            Bytes::SharedVec(v) => v,
             // head+len <= owner.len() by construction (`Bytes::view` refuses otherwise)
             Bytes::View { owner, head, len } => &owner[*head..*head + *len],
         }
@@ -360,12 +445,18 @@ impl std::ops::Deref for Bytes {
 }
 
 impl Clone for Bytes {
-    /// [`Bytes::Shared`] and [`Bytes::View`] clone by refcount; the owned variants
-    /// copy their exposed region into a fresh [`Bytes::Vec`] (this keeps
-    /// [`AlignedBuf`] non-cloneable while staying byte-identical to the original).
+    /// Refcounted variants clone by refcount bump; owned variants copy their
+    /// exposed region into a fresh [`Bytes::Vec`] (keeping [`AlignedBuf`]
+    /// non-cloneable while staying byte-identical to the original).
     fn clone(&self) -> Self {
         match self {
             Bytes::Shared(a) => Bytes::Shared(std::sync::Arc::clone(a)),
+            Bytes::SharedAligned { buf, head, len } => Bytes::SharedAligned {
+                buf: std::sync::Arc::clone(buf),
+                head: *head,
+                len: *len,
+            },
+            Bytes::SharedVec(v) => Bytes::SharedVec(std::sync::Arc::clone(v)),
             Bytes::View { owner, head, len } => Bytes::View {
                 owner: std::sync::Arc::clone(owner),
                 head: *head,
@@ -447,7 +538,7 @@ impl SlabPool {
     pub fn new(buf_cap: usize, max_bufs: usize) -> SlabPool {
         SlabPool {
             free: Vec::new(),
-            buf_cap: align_up_usize(buf_cap.max(ALIGN), ALIGN),
+            buf_cap: checked_align_up_usize(buf_cap.max(ALIGN), ALIGN).unwrap_or(0),
             max_bufs: max_bufs.max(1),
             allocated: 0,
             gen: 0,
@@ -459,7 +550,7 @@ impl SlabPool {
     /// exceeds `buf_cap` (caller must allocate a one-off) or if the pool is at
     /// `max_bufs` with none free (caller must return a buffer first).
     pub fn checkout(&mut self, needed: usize) -> Option<AlignedBuf> {
-        if needed > self.buf_cap {
+        if self.buf_cap == 0 || needed > self.buf_cap {
             return None;
         }
         if let Some(b) = self.free.pop() {
@@ -471,6 +562,32 @@ impl SlabPool {
             return Some(b);
         }
         None
+    }
+
+    /// Borrow a buffer able to hold `needed` bytes without zero-filling fresh
+    /// allocations (for DMA callers that track `init_len` via `set_init_len`).
+    pub fn checkout_uninit(&mut self, needed: usize) -> Option<AlignedBuf> {
+        if self.buf_cap == 0 || needed > self.buf_cap {
+            return None;
+        }
+        if let Some(b) = self.free.pop() {
+            return Some(b);
+        }
+        if self.allocated < self.max_bufs {
+            let b = AlignedBuf::with_capacity_uninit(self.buf_cap)?;
+            self.allocated += 1;
+            return Some(b);
+        }
+        None
+    }
+
+    /// Generation-tagged uninitialized checkout for DMA readers.
+    pub fn checkout_tagged_uninit(&mut self, needed: usize) -> Option<SlabHandle> {
+        let buf = self.checkout_uninit(needed)?;
+        let g = self.gen;
+        self.gen = self.gen.wrapping_add(1);
+        self.outstanding.push(g);
+        Some(SlabHandle { buf, gen: g })
     }
 
     /// Generation-tagged checkout. Prefer this over [`Self::checkout`] when the
@@ -759,5 +876,60 @@ mod tests {
             unpins,
             "a declined buffer must not be unpinned"
         );
+    }
+
+    #[test]
+    fn bytes_into_shared_is_zero_copy_and_preserves_pin() -> Result<(), &'static str> {
+        let v = vec![11u8, 22, 33, 44];
+        let v_ptr = v.as_ptr();
+        let sv = Bytes::Vec(v).into_shared();
+        assert_eq!(sv.as_slice().as_ptr(), v_ptr, "Vec into_shared must not copy");
+
+        let mut ab = AlignedBuf::with_capacity_uninit(ALIGN).ok_or("alloc")?;
+        assert_eq!(ab.as_slice().len(), 0, "uninit buf exposes no bytes yet");
+        let ab_ptr = ab.as_mut_ptr();
+        // SAFETY: writing 4 bytes starting at base initializes [0..4].
+        unsafe {
+            std::ptr::copy_nonoverlapping([1u8, 2, 3, 4].as_ptr(), ab_ptr, 4);
+            ab.set_init_len(4);
+        }
+        assert_eq!(ab.as_slice(), &[1, 2, 3, 4]);
+        let was_pinned = ab.is_pinned();
+        let sa = Bytes::Aligned {
+            buf: ab,
+            head: 1,
+            len: 3,
+        }
+        .into_shared();
+        assert_eq!(sa.as_slice(), &[2, 3, 4]);
+        assert_eq!(
+            sa.as_slice().as_ptr(),
+            // SAFETY: offset 1 inside the live allocation.
+            unsafe { ab_ptr.add(1) },
+            "AlignedBuf into_shared must not copy"
+        );
+        assert_eq!(sa.is_pinned(), was_pinned);
+        Ok(())
+    }
+
+    #[test]
+    fn with_capacity_uninit_rejects_overflow_without_ub_or_panic() {
+        for cap in [usize::MAX, usize::MAX - 10, usize::MAX - (ALIGN - 2)] {
+            assert_eq!(checked_align_up_usize(cap, ALIGN), None);
+            assert!(AlignedBuf::with_capacity_uninit(cap).is_none());
+            assert!(AlignedBuf::with_capacity(cap).is_none());
+        }
+        // `usize::MAX - (ALIGN - 1)` does not overflow `checked_add(ALIGN - 1)`
+        // (it equals `usize::MAX & !(ALIGN - 1)`), but exceeds `isize::MAX` so
+        // `Layout::from_size_align` still declines cleanly.
+        assert_eq!(
+            checked_align_up_usize(usize::MAX - (ALIGN - 1), ALIGN),
+            Some(usize::MAX & !(ALIGN - 1))
+        );
+        assert!(AlignedBuf::with_capacity_uninit(usize::MAX - (ALIGN - 1)).is_none());
+        let mut p = SlabPool::new(usize::MAX, 1);
+        assert_eq!(p.buf_cap(), 0);
+        assert!(p.checkout(1).is_none());
+        assert!(p.checkout_uninit(1).is_none());
     }
 }

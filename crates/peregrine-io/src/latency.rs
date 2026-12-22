@@ -34,7 +34,7 @@
 /// there a 200 ms tail?") needs and still bounds the table at 96 entries.
 const SUB_BITS: u32 = 2;
 const SUB: u64 = 1 << SUB_BITS;
-/// Covers 0 µs to ~16 s. Anything slower is clamped into the last bucket and is
+/// Covers 0 µs to ~33.5 s. Anything slower is clamped into the last bucket and is
 /// a catastrophe rather than a latency measurement.
 const BUCKETS: usize = 96;
 

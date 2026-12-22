@@ -1175,12 +1175,19 @@ pub fn apply_layout_with_opts(
     kblock: bool,
 ) -> Result<(), Error> {
     use peregrine_core::{pack, SafeTensors};
+    use std::io::Write;
+    use std::os::unix::fs::FileExt;
+
     let st = SafeTensors::open(model_dir).ctx(|| format!("open {}", model_dir.display()))?;
     if st.paths().len() != 1 {
         return Err(Error::Format(
             "apply_layout supports single-shard checkpoints only".to_string(),
         ));
     }
+    let (_, src_file) = st
+        .shards()
+        .next()
+        .ok_or_else(|| Error::Format("apply_layout source shard missing".to_string()))?;
     // K-block detection needs the config's logical expert dims (see
     // `kblock_expert_dims`); load it only when the operator asked, and fail
     // the rewrite loudly if it is unavailable rather than guessing dims.
@@ -1211,96 +1218,221 @@ pub fn apply_layout_with_opts(
         Some((layer, e))
     };
     // Order all tensors: non-expert tensors keep original order (key = their
-    // original index); expert tensors sort by (layer, schedule rank, original).
-    let mut keys: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(st.len());
+    // original index); expert tensors sort by (layer, schedule rank,
+    // EXPERT_REGION_ORDER, original) so each expert's weights and scales form
+    // two abutting runs.
+    let mut keys: Vec<(usize, usize, usize, (usize, &str), usize)> = Vec::with_capacity(st.len());
     for (i, t) in st.tensors().iter().enumerate() {
         match parse(&t.name) {
-            Some((layer, e)) => keys.push((1, layer, rank(layer, e), i)),
-            None => keys.push((0, 0, 0, i)),
+            Some((layer, e)) => {
+                keys.push((1, layer, rank(layer, e), stwrite::expert_region_rank(&t.name), i))
+            }
+            None => keys.push((0, 0, 0, (0, ""), i)),
         }
     }
     keys.sort_unstable();
-    // Copy each tensor's raw on-disk payload into a new blob list, preserving
-    // dtype/shape/compression metadata verbatim.
-    let mut blobs: Vec<pack::Blob> = Vec::with_capacity(st.len());
-    let mut kblock_converted = 0usize;
-    for &(_, _, _, i) in &keys {
-        let t = &st.tensors()[i];
-        let mut raw = vec![0u8; t.uncompressed_nbytes as usize];
-        st.read_raw_by_index(i, &mut raw)
-            .ctx(|| format!("read '{}'", t.name))?;
-        let dtype_str = match t.dtype {
-            peregrine_core::Dtype::F32 => "F32",
-            peregrine_core::Dtype::Bf16 => "BF16",
-            peregrine_core::Dtype::F16 => "F16",
-            peregrine_core::Dtype::U8 => "U8",
-            peregrine_core::Dtype::F8E4M3 => "F8_E4M3",
-            peregrine_core::Dtype::I64 => "I64",
-        };
-        let mut b = pack::Blob::new(t.name.clone(), dtype_str, t.shape.clone(), raw);
-        b.compression = t.compression;
-        // Expert payloads only: the dense path and head are read on every
-        // token and should not grow a decompress step from a layout rewrite.
-        if let Some(c) = compress {
-            if parse(&t.name).is_some() {
-                b = b.with_compression(c);
-            }
-        }
-        if let Some(cfg) = cfg.as_ref() {
-            if let Some((o, i)) = kblock_expert_dims(&t.name, cfg) {
-                let info = peregrine_core::QtInfo::detect(&st, &t.name, o as i64, i as i64);
-                let gs_bytes = match info.fmt {
-                    peregrine_core::QtFmt::Int4Grouped if info.gs > 0 => {
-                        Some((info.gs / 2) as usize)
-                    }
-                    peregrine_core::QtFmt::Int2G64 if info.gs > 0 => Some((info.gs / 4) as usize),
-                    _ => None,
-                };
-                if let Some(gsb) = gs_bytes {
-                    b = b.with_kblock_layout(o, gsb);
-                    if b.layout.is_none() {
-                        return Err(Error::Format(format!(
-                            "kblock layout does not tile '{}' (o={o}, gs_bytes={gsb}, payload {} bytes) — container dims and payload disagree, refusing the rewrite",
-                            t.name, t.uncompressed_nbytes
-                        )));
-                    }
-                    kblock_converted += 1;
-                }
-            }
-        }
-        blobs.push(b);
+
+    enum PieceSource {
+        Verbatim { off: u64, nbytes: u64 },
+        Spooled { off: u64, nbytes: u64 },
     }
-    if kblock && kblock_converted == 0 {
-        return Err(Error::Format(
-            "--kblock requested but no grouped-int4/int2-g64 expert tensors were found to convert; refusing a rewrite that claims kblock and delivers none"
-                .to_string(),
-        ));
-    }
-    // Write to a temp dir entry then swap in.
+
     let tmp = model_dir.join(".relayout.tmp");
-    if let Err(e) = std::fs::remove_dir_all(&tmp) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            peregrine_core::note_advisory_err("pre-clean relayout tmp dir", &e);
+    let clean_tmp = || match std::fs::remove_dir_all(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => peregrine_core::note_advisory_err("remove relayout tmp dir", &e),
+    };
+    clean_tmp();
+
+    // Stream verbatim tensors directly from the source shard through a bounded
+    // 4 MiB chunk buffer. Only tensors transformed by kblock/compression pass
+    // through memory one tensor at a time and land in a temp spool file so the
+    // final header's exact on-disk sizes are known without holding the model in RAM.
+    let res = (|| -> Result<(), Error> {
+        let mut pieces: Vec<stwrite::PieceMeta> = Vec::with_capacity(keys.len());
+        let mut sources: Vec<PieceSource> = Vec::with_capacity(keys.len());
+        let mut spool: Option<std::io::BufWriter<std::fs::File>> = None;
+        let mut spool_path = std::path::PathBuf::new();
+        let mut spool_cursor: u64 = 0;
+        let mut kblock_converted = 0usize;
+
+        for &(_, _, _, _, i) in &keys {
+            let t = &st.tensors()[i];
+            let is_expert = parse(&t.name).is_some();
+            let target_compress = match (compress, is_expert) {
+                (Some(c), true) => c,
+                _ => t.compression,
+            };
+            let kblock_spec = cfg
+                .as_ref()
+                .and_then(|cfg| kblock_expert_dims(&t.name, cfg))
+                .and_then(|(o, inp)| {
+                    let info = peregrine_core::QtInfo::detect(&st, &t.name, o as i64, inp as i64);
+                    match info.fmt {
+                        peregrine_core::QtFmt::Int4Grouped if info.gs > 0 => {
+                            Some((o, (info.gs / 2) as usize))
+                        }
+                        peregrine_core::QtFmt::Int2G64 if info.gs > 0 => {
+                            Some((o, (info.gs / 4) as usize))
+                        }
+                        _ => None,
+                    }
+                });
+
+            let dtype = stwrite::dtype_str(t.dtype).to_string();
+            let needs_transform = kblock_spec.is_some() || target_compress != t.compression;
+            if !needs_transform {
+                let mut extra = Vec::new();
+                if let Some(tag) = t.compression.tag() {
+                    extra.push(("compression".into(), serde_json::json!(tag)));
+                    extra.push((
+                        "uncompressed_nbytes".into(),
+                        serde_json::json!(t.uncompressed_nbytes),
+                    ));
+                }
+                if let Some((tag, gs)) = &t.layout {
+                    extra.push(("layout".into(), serde_json::json!(tag)));
+                    extra.push(("layout_gs_bytes".into(), serde_json::json!(gs)));
+                }
+                let nbytes = t.nbytes.max(0) as u64;
+                pieces.push(stwrite::PieceMeta {
+                    name: t.name.clone(),
+                    dtype,
+                    shape: t.shape.clone(),
+                    nbytes,
+                    extra,
+                });
+                sources.push(PieceSource::Verbatim { off: t.off, nbytes });
+                continue;
+            }
+
+            let mut raw = vec![0u8; t.uncompressed_nbytes.max(0) as usize];
+            st.read_raw_by_index(i, &mut raw)
+                .ctx(|| format!("read '{}'", t.name))?;
+            let mut layout = t.layout.as_ref().map(|(tag, gs)| (tag.clone(), *gs));
+            if let Some((o, gsb)) = kblock_spec {
+                let tiled = pack::to_kblock(&raw, o, gsb).ok_or_else(|| {
+                    Error::Format(format!(
+                        "kblock layout does not tile '{}' (o={o}, gs_bytes={gsb}, payload {} bytes) — container dims and payload disagree, refusing the rewrite",
+                        t.name, t.uncompressed_nbytes
+                    ))
+                })?;
+                raw = tiled;
+                layout = Some(("kblock".to_string(), gsb));
+                kblock_converted += 1;
+            }
+            let uncompressed_nbytes = raw.len() as u64;
+            let payload = match target_compress {
+                peregrine_core::Compression::None => raw,
+                c => peregrine_core::encode(&raw, c, 3)
+                    .ctx(|| format!("compress '{}'", t.name))?,
+            };
+            let nbytes = payload.len() as u64;
+            let writer = match spool.as_mut() {
+                Some(w) => w,
+                None => {
+                    std::fs::create_dir_all(&tmp).ctx(|| format!("create {}", tmp.display()))?;
+                    spool_path = tmp.join("transform.spool");
+                    let f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(true)
+                        .read(true)
+                        .write(true)
+                        .open(&spool_path)
+                        .ctx(|| format!("create {}", spool_path.display()))?;
+                    spool.insert(std::io::BufWriter::with_capacity(stwrite::COPY_CHUNK, f))
+                }
+            };
+            writer
+                .write_all(&payload)
+                .ctx(|| format!("spool '{}'", t.name))?;
+            let off = spool_cursor;
+            spool_cursor = spool_cursor
+                .checked_add(nbytes)
+                .ok_or_else(|| Error::Format("relayout spool offset overflow".into()))?;
+            let mut extra = Vec::new();
+            if let Some(tag) = target_compress.tag() {
+                extra.push(("compression".into(), serde_json::json!(tag)));
+                extra.push((
+                    "uncompressed_nbytes".into(),
+                    serde_json::json!(uncompressed_nbytes),
+                ));
+            }
+            if let Some((tag, gs)) = layout {
+                extra.push(("layout".into(), serde_json::json!(tag)));
+                extra.push(("layout_gs_bytes".into(), serde_json::json!(gs)));
+            }
+            pieces.push(stwrite::PieceMeta {
+                name: t.name.clone(),
+                dtype,
+                shape: t.shape.clone(),
+                nbytes,
+                extra,
+            });
+            sources.push(PieceSource::Spooled { off, nbytes });
         }
-    }
-    pack::write_safetensors(&tmp, &blobs).ctx(|| "write relayout".to_string())?;
-    // fsync the rewritten checkpoint before it replaces the original: this
-    // rename overwrites the *only* copy of the weights, so a crash between the
-    // rename and the data reaching disk would leave a truncated model.
-    let written = tmp.join("model.safetensors");
-    {
-        let f = std::fs::File::open(&written).ctx(|| format!("open {}", written.display()))?;
-        f.sync_all()
-            .ctx(|| format!("fsync {}", written.display()))?;
-    }
-    peregrine_core::commit_atomic(&written, &model_dir.join("model.safetensors"))
-        .ctx(|| "swap relayout in".to_string())?;
-    if let Err(e) = std::fs::remove_dir_all(&tmp) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            peregrine_core::note_advisory_err("remove relayout tmp dir", &e);
+
+        if kblock && kblock_converted == 0 {
+            return Err(Error::Format(
+                "--kblock requested but no grouped-int4/int2-g64 expert tensors were found to convert; refusing a rewrite that claims kblock and delivers none"
+                    .to_string(),
+            ));
         }
-    }
-    Ok(())
+
+        let spool_file = match spool {
+            Some(w) => {
+                let f = w
+                    .into_inner()
+                    .map_err(|e| Error::Format(format!("flush relayout spool: {e}")))?;
+                Some(f)
+            }
+            None => None,
+        };
+        std::fs::create_dir_all(&tmp).ctx(|| format!("create {}", tmp.display()))?;
+        let written = tmp.join("model.safetensors");
+        let mut copy_buf: Vec<u8> = Vec::new();
+        stwrite::write_streaming_aligned(&written, &[], &pieces, 0, |idx, out| {
+            let (file, mut off, mut remaining) = match sources[idx] {
+                PieceSource::Verbatim { off, nbytes } => (src_file, off, nbytes),
+                PieceSource::Spooled { off, nbytes } => {
+                    let sf = spool_file
+                        .as_ref()
+                        .ok_or_else(|| Error::Format("missing relayout spool file".into()))?;
+                    (sf, off, nbytes)
+                }
+            };
+            let need = stwrite::COPY_CHUNK.min(remaining as usize);
+            if copy_buf.len() < need {
+                copy_buf.resize(need, 0);
+            }
+            while remaining > 0 {
+                let n = stwrite::COPY_CHUNK.min(remaining as usize);
+                file.read_exact_at(&mut copy_buf[..n], off)
+                    .ctx(|| format!("read '{}' @ {off}", pieces[idx].name))?;
+                out.write_all(&copy_buf[..n])
+                    .ctx(|| format!("write '{}'", pieces[idx].name))?;
+                off += n as u64;
+                remaining -= n as u64;
+            }
+            Ok(())
+        })
+        .ctx(|| "write relayout".to_string())?;
+        // `write_streaming_aligned` fsynced `written` before renaming `.part`
+        // into place; swap it over the original atomically.
+        peregrine_core::commit_atomic(&written, &model_dir.join("model.safetensors"))
+            .ctx(|| "swap relayout in".to_string())?;
+        if spool_file.is_some() {
+            match std::fs::remove_file(&spool_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => peregrine_core::note_advisory_err("remove relayout spool", &e),
+            }
+        }
+        Ok(())
+    })();
+    clean_tmp();
+    res
 }
 
 pub fn write_schedule(dir: &Path, ordered: &[Vec<i32>]) -> Result<(), Error> {

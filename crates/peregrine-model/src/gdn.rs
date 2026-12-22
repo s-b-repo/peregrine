@@ -61,6 +61,7 @@ pub struct GdnWeights<'a> {
 #[derive(Clone)]
 pub struct GdnSnapshot {
     ring: Vec<f32>,
+    ring_head: usize,
     filled: usize,
     s: Vec<f32>,
     len: usize,
@@ -68,6 +69,20 @@ pub struct GdnSnapshot {
 }
 
 impl GdnSnapshot {
+    /// An empty snapshot shell suitable for passing to [`GdnState::snapshot_into`]
+    /// before the first checkpoint; subsequent calls reuse its buffers with zero
+    /// allocations.
+    pub fn empty() -> GdnSnapshot {
+        GdnSnapshot {
+            ring: Vec::new(),
+            ring_head: 0,
+            filled: 0,
+            s: Vec::new(),
+            len: 0,
+            ple: None,
+        }
+    }
+
     /// Bytes this snapshot holds. The spec-decode caller reports the sum as
     /// `[spec] gdn_snapshot_bytes`, because the whole question of whether
     /// recurrent speculation pays is this copy against the tokens it buys, and
@@ -77,15 +92,23 @@ impl GdnSnapshot {
     }
 }
 
+impl Default for GdnSnapshot {
+    fn default() -> GdnSnapshot {
+        GdnSnapshot::empty()
+    }
+}
+
 /// Per-stream recurrent state for one GDN layer: the conv ring (last `k-1`
 /// pre-activation rows) and the delta-rule memory `S`. This replaces the KV
 /// cache for linear layers — constant size however long the context runs,
 /// which is most of why the hybrid can hold 262k tokens on consumer hardware.
 #[derive(Clone)]
 pub struct GdnState {
-    /// `[k-1, conv_dim]` ring of past pre-activation projections, oldest first
-    /// once full. `filled` counts real rows during warmup (zero-padding).
+    /// `[k-1, conv_dim]` circular ring of past pre-activation projections.
+    /// `ring_head` points to the next write slot (oldest entry once full);
+    /// `filled` counts real rows during warmup (zero-padding).
     ring: Vec<f32>,
+    ring_head: usize,
     filled: usize,
     /// `S`: `[v_heads, k_dim, v_dim]`, kept f32 (`mamba_ssm_dtype`).
     s: Vec<f32>,
@@ -100,6 +123,7 @@ impl GdnState {
         let taps = (c.lin_conv_k as usize).max(1);
         GdnState {
             ring: vec![0.0; (taps - 1) * conv_dim],
+            ring_head: 0,
             filled: 0,
             s: vec![0.0; (c.lin_v_heads * c.lin_k_dim * c.lin_v_dim) as usize],
             len: 0,
@@ -118,6 +142,7 @@ impl GdnState {
     pub fn new_like(like: &GdnState) -> GdnState {
         GdnState {
             ring: vec![0.0; like.ring.len()],
+            ring_head: 0,
             filled: 0,
             s: vec![0.0; like.s.len()],
             len: 0,
@@ -135,13 +160,31 @@ impl GdnState {
     /// the accepted rows. ~3.1 MB per layer at 27B dims — one snapshot per
     /// sequence per verify step, never one per draft position.
     pub fn snapshot(&self) -> GdnSnapshot {
-        GdnSnapshot {
-            ring: self.ring.clone(),
-            filled: self.filled,
-            s: self.s.clone(),
-            len: self.len,
-            ple: self.ple.clone(),
+        let mut dst = GdnSnapshot::empty();
+        self.snapshot_into(&mut dst);
+        dst
+    }
+
+    /// Copy this state into an existing [`GdnSnapshot`], reusing its `ring` and
+    /// `s` allocations so repeated checkpoints/rollbacks perform zero per-call
+    /// heap allocations once `dst` has been sized.
+    pub fn snapshot_into(&self, dst: &mut GdnSnapshot) {
+        if dst.ring.len() == self.ring.len() {
+            dst.ring.copy_from_slice(&self.ring);
+        } else {
+            dst.ring.clear();
+            dst.ring.extend_from_slice(&self.ring);
         }
+        dst.ring_head = self.ring_head;
+        dst.filled = self.filled;
+        if dst.s.len() == self.s.len() {
+            dst.s.copy_from_slice(&self.s);
+        } else {
+            dst.s.clear();
+            dst.s.extend_from_slice(&self.s);
+        }
+        dst.len = self.len;
+        dst.ple.clone_from(&self.ple);
     }
 
     /// Restore a snapshot taken from this layer's own stream. Geometry is
@@ -158,6 +201,7 @@ impl GdnState {
             )));
         }
         self.ring.copy_from_slice(&snap.ring);
+        self.ring_head = snap.ring_head;
         self.filled = snap.filled;
         self.s.copy_from_slice(&snap.s);
         self.len = snap.len;
@@ -168,6 +212,7 @@ impl GdnState {
     /// Reset to the empty-context state (a new sequence on the same stream).
     pub fn reset(&mut self) {
         self.ring.fill(0.0);
+        self.ring_head = 0;
         self.filled = 0;
         self.s.fill(0.0);
         self.len = 0;
@@ -175,8 +220,12 @@ impl GdnState {
     }
 }
 
-/// One head's delta-rule update and readout, on plain slices — the pure core,
-/// testable without projections or a config. `s` is `[k_dim, v_dim]` row-major.
+/// One head's delta-rule update and readout in 2 unit-stride passes over
+/// row-major `s[k_dim, v_dim]`:
+///   1) fuse `S *= decay` and `mem = S·k`
+///   2) fuse `S += outer(k, (v - mem) * beta)` and `out = q·S`
+/// Preserves exact per-`(i, j)` algebraic order (`to_bits()`-identical to the
+/// 4-pass reference) while halving state DRAM traffic and enabling auto-vectorization.
 fn gdn_step_head(
     s: &mut [f32],
     q: &[f32],
@@ -188,27 +237,40 @@ fn gdn_step_head(
 ) {
     let (kd, vd) = (q.len(), v.len());
     debug_assert_eq!(s.len(), kd * vd);
-    for x in s.iter_mut() {
-        *x *= decay;
+    let mut mem_stack = [0.0f32; 256];
+    let mut mem_heap;
+    let mem: &mut [f32] = if vd <= mem_stack.len() {
+        &mut mem_stack[..vd]
+    } else {
+        mem_heap = vec![0.0f32; vd];
+        &mut mem_heap[..vd]
+    };
+    mem.fill(0.0);
+    // Pass 1 (unit-stride): decay S in place and accumulate mem = S·k.
+    for i in 0..kd {
+        let row = &mut s[i * vd..i * vd + vd];
+        let ki = k[i];
+        for (sv, mv) in row.iter_mut().zip(mem.iter_mut()) {
+            let val = *sv * decay;
+            *sv = val;
+            *mv += val * ki;
+        }
     }
-    // kv_mem = S·k ; delta = (v - kv_mem) * beta ; S += outer(k, delta)
-    for j in 0..vd {
-        let mut mem = 0.0f32;
-        for i in 0..kd {
-            mem += s[i * vd + j] * k[i];
-        }
-        let delta = (v[j] - mem) * beta;
-        for i in 0..kd {
-            s[i * vd + j] += k[i] * delta;
-        }
+    // delta[j] = (v[j] - mem[j]) * beta (reuses `mem`).
+    for (mv, &vj) in mem.iter_mut().zip(v) {
+        *mv = (vj - *mv) * beta;
     }
-    // out = q·S
-    for j in 0..vd {
-        let mut acc = 0.0f32;
-        for i in 0..kd {
-            acc += s[i * vd + j] * q[i];
+    // Pass 2 (unit-stride): apply S += outer(k, delta) and accumulate out = q·S.
+    out[..vd].fill(0.0);
+    for i in 0..kd {
+        let row = &mut s[i * vd..i * vd + vd];
+        let ki = k[i];
+        let qi = q[i];
+        for ((sv, &dv), ov) in row.iter_mut().zip(mem.iter()).zip(out[..vd].iter_mut()) {
+            let val = *sv + ki * dv;
+            *sv = val;
+            *ov += val * qi;
         }
-        out[j] = acc;
     }
 }
 
@@ -221,24 +283,14 @@ fn l2norm(v: &mut [f32], eps: f32) {
     }
 }
 
-/// `softplus(x) = ln(1 + e^x)`, with the standard large-`x` shortcut so the
-/// exponential never overflows.
+/// `softplus(x) = ln(1 + e^x)`, with `x` shortcut above 20 so `e^x` never
+/// overflows and `x.exp().ln_1p()` below so tiny `e^x` (e.g. `x < -16`) never
+/// cancels against `1.0`.
 fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else {
-        (1.0 + x.exp()).ln_1p_free()
-    }
-}
-
-/// A tiny shim so `softplus` reads as the formula: `ln(1+e^x)` computed as
-/// `ln_1p(e^x)` for accuracy at small magnitudes.
-trait Ln1pFree {
-    fn ln_1p_free(self) -> f32;
-}
-impl Ln1pFree for f32 {
-    fn ln_1p_free(self) -> f32 {
-        (self - 1.0).ln_1p()
+        x.exp().ln_1p()
     }
 }
 
@@ -295,92 +347,138 @@ pub(crate) fn gdn_forward_projected(
         c.lin_v_dim as usize,
     );
     let taps = c.lin_conv_k as usize;
+    if kh == 0 || vh == 0 || kd == 0 || vd == 0 || taps == 0 || !vh.is_multiple_of(kh) {
+        return Err(Error::Format("gdn: invalid head or conv geometry".into()));
+    }
     let conv_dim = 2 * kh * kd + vh * vd;
     let group = vh / kh;
+    if !a_all.len().is_multiple_of(vh) {
+        return Err(Error::Format(
+            "gdn: projected input geometry mismatch".into(),
+        ));
+    }
     let s_n = a_all.len() / vh;
+    let cap = taps - 1;
     if qkv_pre.len() != s_n * conv_dim
         || z_all.len() != s_n * vh * vd
         || b_all.len() != s_n * vh
         || w.conv.len() != conv_dim * taps
+        || w.a_log.len() != vh
+        || w.dt_bias.len() != vh
+        || w.norm.len() != vd
+        || state.ring.len() != cap * conv_dim
+        || state.s.len() != vh * kd * vd
     {
         return Err(Error::Format(
             "gdn: projected input geometry mismatch".into(),
         ));
     }
-    let mut y = vec![0.0f32; s_n * (c.hidden as usize)];
+    if s_n == 0 {
+        return Ok(Vec::new());
+    }
+    let q_scale = (kd as f32).powf(-0.5);
+    let use_sigmoid_gate = matches!(
+        c.qwen4.as_ref().map(|q| q.output_gate),
+        Some(peregrine_core::config::Qwen4OutputGate::Sigmoid)
+    );
+    let a_exp: Vec<f32> = w.a_log.iter().map(|v| v.exp()).collect();
     let mut mixed = vec![0.0f32; conv_dim];
-    let mut head_out = vec![0.0f32; vd];
-    let mut gated = vec![0.0f32; vh * vd];
+    let mut gated_all = vec![0.0f32; s_n * vh * vd];
+    let mut dummy_pad = vec![0.0f32; vh];
+    let par_gate = if vh >= 2 && kd.saturating_mul(vd) >= 1024 {
+        peregrine_par::PAR_ROWS_MIN
+    } else {
+        usize::MAX
+    };
+    let eps = c.eps;
     for t in 0..s_n {
         let pre = &qkv_pre[t * conv_dim..(t + 1) * conv_dim];
-        // Depthwise causal conv over [ring rows.., current], tap k-1 = current.
-        // Ring rows older than `filled` are the zero left-padding.
-        for ch in 0..conv_dim {
+        // Depthwise causal conv over circular ring (no `copy_within` shift).
+        let head = state.ring_head;
+        let filled = state.filled;
+        for (ch, dst) in mixed.iter_mut().enumerate() {
             let taps_w = &w.conv[ch * taps..(ch + 1) * taps];
-            let mut acc = taps_w[taps - 1] * pre[ch];
-            for (j, &wj) in taps_w[..taps - 1].iter().enumerate() {
-                // ring row index j is the (taps-1-j)-steps-ago token
-                let age = taps - 1 - j;
-                if age <= state.filled {
-                    acc += wj * state.ring[j * conv_dim + ch];
+            let mut acc = taps_w[cap] * pre[ch];
+            for (j, &wj) in taps_w[..cap].iter().enumerate() {
+                let age = cap - j;
+                if age <= filled {
+                    let slot = (head + cap - age) % cap;
+                    acc += wj * state.ring[slot * conv_dim + ch];
                 }
             }
-            mixed[ch] = siluf(acc);
+            *dst = siluf(acc);
         }
-        // Advance the ring: shift rows left by one, append `pre`.
-        if taps > 1 {
-            state.ring.copy_within(conv_dim.., 0);
-            let last = (taps - 2) * conv_dim;
-            state.ring[last..last + conv_dim].copy_from_slice(pre);
-            state.filled = (state.filled + 1).min(taps - 1);
+        // Advance circular ring index in O(conv_dim), never shifting `cap` rows.
+        if cap > 0 {
+            let write_at = head * conv_dim;
+            state.ring[write_at..write_at + conv_dim].copy_from_slice(pre);
+            state.ring_head = (head + 1) % cap;
+            state.filled = (filled + 1).min(cap);
         }
 
         let (q_all, rest) = mixed.split_at_mut(kh * kd);
         let (k_all, v_all) = rest.split_at_mut(kh * kd);
-        let scale = (kd as f32).powf(-0.5);
         for h in 0..kh {
             let qh = &mut q_all[h * kd..(h + 1) * kd];
             l2norm(qh, 1e-6);
             for v in qh.iter_mut() {
-                *v *= scale;
+                *v *= q_scale;
             }
             l2norm(&mut k_all[h * kd..(h + 1) * kd], 1e-6);
         }
+        let q_ref: &[f32] = q_all;
+        let k_ref: &[f32] = k_all;
+        let v_ref: &[f32] = v_all;
+        let a_row = &a_all[t * vh..(t + 1) * vh];
+        let b_row = &b_all[t * vh..(t + 1) * vh];
+        let z_row = &z_all[t * vh * vd..(t + 1) * vh * vd];
+        let gated_row = &mut gated_all[t * vh * vd..(t + 1) * vh * vd];
 
-        for h in 0..vh {
-            let a = a_all[t * vh + h];
-            let b = b_all[t * vh + h];
-            let g = -w.a_log[h].exp() * softplus(a + w.dt_bias[h]);
-            let decay = g.exp();
-            let beta = sigmoidf(b);
-            let kh_idx = h / group; // repeat_interleave mapping (gate-verified)
-            gdn_step_head(
-                &mut state.s[h * kd * vd..(h + 1) * kd * vd],
-                &q_all[kh_idx * kd..(kh_idx + 1) * kd],
-                &k_all[kh_idx * kd..(kh_idx + 1) * kd],
-                &v_all[h * vd..(h + 1) * vd],
-                decay,
-                beta,
-                &mut head_out,
-            );
-            // Gated RMS norm per value head, then ⊙ silu(z).
-            let ms = head_out.iter().map(|v| v * v).sum::<f32>() / vd as f32;
-            let inv = 1.0 / (ms + c.eps).sqrt();
-            let z = &z_all[t * vh * vd + h * vd..t * vh * vd + (h + 1) * vd];
-            for j in 0..vd {
-                let gate = match c.qwen4.as_ref().map(|q| q.output_gate) {
-                    Some(peregrine_core::config::Qwen4OutputGate::Sigmoid) => sigmoidf(z[j]),
-                    _ => siluf(z[j]),
+        peregrine_par::par_rows_mut3(
+            (&mut state.s, gated_row, &mut dummy_pad),
+            [kd * vd, vd, 1],
+            vh,
+            par_gate,
+            |h, s_head, gated_h, _| {
+                let g = -a_exp[h] * softplus(a_row[h] + w.dt_bias[h]);
+                let decay = g.exp();
+                let beta = sigmoidf(b_row[h]);
+                let kh_idx = h / group; // repeat_interleave mapping (gate-verified)
+                let mut out_stack = [0.0f32; 256];
+                let mut out_heap;
+                let head_out: &mut [f32] = if vd <= out_stack.len() {
+                    &mut out_stack[..vd]
+                } else {
+                    out_heap = vec![0.0f32; vd];
+                    &mut out_heap[..vd]
                 };
-                gated[h * vd + j] = head_out[j] * inv * w.norm[j] * gate;
-            }
-        }
+                gdn_step_head(
+                    s_head,
+                    &q_ref[kh_idx * kd..(kh_idx + 1) * kd],
+                    &k_ref[kh_idx * kd..(kh_idx + 1) * kd],
+                    &v_ref[h * vd..(h + 1) * vd],
+                    decay,
+                    beta,
+                    head_out,
+                );
+                let ms = head_out.iter().map(|v| v * v).sum::<f32>() / vd as f32;
+                let inv = 1.0 / (ms + eps).sqrt();
+                let z = &z_row[h * vd..(h + 1) * vd];
+                for j in 0..vd {
+                    let gate = if use_sigmoid_gate {
+                        sigmoidf(z[j])
+                    } else {
+                        siluf(z[j])
+                    };
+                    gated_h[j] = head_out[j] * inv * w.norm[j] * gate;
+                }
+            },
+        );
         state.len += 1;
-        let row = w.out.apply_vec(&gated, 1);
-        let d = c.hidden as usize;
-        y[t * d..(t + 1) * d].copy_from_slice(&row);
     }
-    Ok(y)
+    // Batch `w.out` across all `s_n` rows in one call so prefill hits the tiled
+    // GEMM once instead of `s_n` separate M=1 matvecs.
+    Ok(w.out.apply_vec(&gated_all, s_n))
 }
 
 /// KDA (Kimi Delta Attention) weights — the Glm5Next linear-attention layer,
@@ -417,9 +515,8 @@ pub struct KdaWeights<'a> {
     pub o: &'a QtWeight,
 }
 
-/// One head's KDA update and readout: like [`gdn_step_head`] but the decay is
-/// per k-channel (`g_log[i]` is the *log* decay of S's row `i`), which is the
-/// whole "Delta" refinement KDA adds over GDN.
+/// One head's KDA update and readout in 2 unit-stride passes over row-major
+/// `s[k_dim, v_dim]`, matching [`gdn_step_head`] with per-k-channel decay.
 fn kda_step_head(
     s: &mut [f32],
     q: &[f32],
@@ -432,29 +529,40 @@ fn kda_step_head(
     let (kd, vd) = (q.len(), v.len());
     debug_assert_eq!(s.len(), kd * vd);
     debug_assert_eq!(g_log.len(), kd);
+    let mut mem_stack = [0.0f32; 256];
+    let mut mem_heap;
+    let mem: &mut [f32] = if vd <= mem_stack.len() {
+        &mut mem_stack[..vd]
+    } else {
+        mem_heap = vec![0.0f32; vd];
+        &mut mem_heap[..vd]
+    };
+    mem.fill(0.0);
+    // Pass 1 (unit-stride): per-channel decay and mem = S·k.
     for i in 0..kd {
         let decay = g_log[i].exp();
-        for x in s[i * vd..(i + 1) * vd].iter_mut() {
-            *x *= decay;
+        let row = &mut s[i * vd..i * vd + vd];
+        let ki = k[i];
+        for (sv, mv) in row.iter_mut().zip(mem.iter_mut()) {
+            let val = *sv * decay;
+            *sv = val;
+            *mv += val * ki;
         }
     }
-    // kv_mem = S·k ; delta = (v - kv_mem) * beta ; S += outer(k, delta)
-    for j in 0..vd {
-        let mut mem = 0.0f32;
-        for i in 0..kd {
-            mem += s[i * vd + j] * k[i];
-        }
-        let delta = (v[j] - mem) * beta;
-        for i in 0..kd {
-            s[i * vd + j] += k[i] * delta;
-        }
+    for (mv, &vj) in mem.iter_mut().zip(v) {
+        *mv = (vj - *mv) * beta;
     }
-    for j in 0..vd {
-        let mut acc = 0.0f32;
-        for i in 0..kd {
-            acc += s[i * vd + j] * q[i];
+    // Pass 2 (unit-stride): S += outer(k, delta) and out = q·S.
+    out[..vd].fill(0.0);
+    for i in 0..kd {
+        let row = &mut s[i * vd..i * vd + vd];
+        let ki = k[i];
+        let qi = q[i];
+        for ((sv, &dv), ov) in row.iter_mut().zip(mem.iter()).zip(out[..vd].iter_mut()) {
+            let val = *sv + ki * dv;
+            *sv = val;
+            *ov += val * qi;
         }
-        out[j] = acc;
     }
 }
 
@@ -474,8 +582,12 @@ pub fn kda_forward(
     let h_n = c.lin_k_heads as usize;
     let dd = c.lin_k_dim as usize;
     let taps = (c.lin_conv_k as usize).max(1);
+    if h_n == 0 || dd == 0 {
+        return Err(Error::Format("kda: invalid head geometry".into()));
+    }
     let qkv = h_n * dd;
     let conv_dim = 3 * qkv;
+    let cap = taps - 1;
     if w.conv.len() != conv_dim * taps {
         return Err(Error::Format(format!(
             "kda: conv1d holds {} taps, expected {} ({} channels x {} taps)",
@@ -485,14 +597,20 @@ pub fn kda_forward(
             taps
         )));
     }
-    if state.ring.len() != (taps - 1) * conv_dim || state.s.len() != h_n * dd * dd {
+    if w.a_log.len() != h_n || w.dt_bias.len() != qkv || w.o_norm.len() != dd {
+        return Err(Error::Format("kda: gate/norm length mismatch".into()));
+    }
+    if state.ring.len() != cap * conv_dim || state.s.len() != h_n * dd * dd {
         return Err(Error::Format(format!(
             "kda: state geometry (ring {}, S {}) does not match the layer (ring {}, S {})",
             state.ring.len(),
             state.s.len(),
-            (taps - 1) * conv_dim,
+            cap * conv_dim,
             h_n * dd * dd
         )));
+    }
+    if s_n == 0 {
+        return Ok(Vec::new());
     }
 
     let q_pre = w.q.apply_vec(x, s_n); // [s_n, qkv]
@@ -502,38 +620,55 @@ pub fn kda_forward(
     let gate_all = w.g_b.apply_vec(&w.g_a.apply_vec(x, s_n), s_n); // [s_n, qkv]
     let b_all = w.b.apply_vec(x, s_n); // [s_n, h]
 
-    let mut y = vec![0.0f32; s_n * (c.hidden as usize)];
-    let mut pre = vec![0.0f32; conv_dim];
+    let scale = (dd as f32).powf(-0.5);
+    let a_exp: Vec<f32> = w.a_log.iter().map(|v| v.exp()).collect();
+    let gate_lb = c.lin_gate_lb;
+    let eps = c.eps;
     let mut mixed = vec![0.0f32; conv_dim];
-    let mut g_log = vec![0.0f32; dd];
-    let mut head_out = vec![0.0f32; dd];
-    let mut gated = vec![0.0f32; qkv];
+    let mut gated_all = vec![0.0f32; s_n * qkv];
+    let mut dummy_pad = vec![0.0f32; h_n];
+    let par_gate = if h_n >= 2 && dd.saturating_mul(dd) >= 1024 {
+        peregrine_par::PAR_ROWS_MIN
+    } else {
+        usize::MAX
+    };
     for t in 0..s_n {
-        pre[..qkv].copy_from_slice(&q_pre[t * qkv..(t + 1) * qkv]);
-        pre[qkv..2 * qkv].copy_from_slice(&k_pre[t * qkv..(t + 1) * qkv]);
-        pre[2 * qkv..].copy_from_slice(&v_pre[t * qkv..(t + 1) * qkv]);
-        // Depthwise causal conv + SiLU — same ring discipline as gdn_forward.
-        for ch in 0..conv_dim {
+        let qt = &q_pre[t * qkv..(t + 1) * qkv];
+        let kt = &k_pre[t * qkv..(t + 1) * qkv];
+        let vt = &v_pre[t * qkv..(t + 1) * qkv];
+        let head = state.ring_head;
+        let filled = state.filled;
+        // Depthwise causal conv + SiLU over circular ring without copying q/k/v.
+        for (ch, dst) in mixed.iter_mut().enumerate() {
+            let cur = if ch < qkv {
+                qt[ch]
+            } else if ch < 2 * qkv {
+                kt[ch - qkv]
+            } else {
+                vt[ch - 2 * qkv]
+            };
             let taps_w = &w.conv[ch * taps..(ch + 1) * taps];
-            let mut acc = taps_w[taps - 1] * pre[ch];
-            for (j, &wj) in taps_w[..taps - 1].iter().enumerate() {
-                let age = taps - 1 - j;
-                if age <= state.filled {
-                    acc += wj * state.ring[j * conv_dim + ch];
+            let mut acc = taps_w[cap] * cur;
+            for (j, &wj) in taps_w[..cap].iter().enumerate() {
+                let age = cap - j;
+                if age <= filled {
+                    let slot = (head + cap - age) % cap;
+                    acc += wj * state.ring[slot * conv_dim + ch];
                 }
             }
-            mixed[ch] = siluf(acc);
+            *dst = siluf(acc);
         }
-        if taps > 1 {
-            state.ring.copy_within(conv_dim.., 0);
-            let last = (taps - 2) * conv_dim;
-            state.ring[last..last + conv_dim].copy_from_slice(&pre);
-            state.filled = (state.filled + 1).min(taps - 1);
+        if cap > 0 {
+            let write_at = head * conv_dim;
+            state.ring[write_at..write_at + qkv].copy_from_slice(qt);
+            state.ring[write_at + qkv..write_at + 2 * qkv].copy_from_slice(kt);
+            state.ring[write_at + 2 * qkv..write_at + conv_dim].copy_from_slice(vt);
+            state.ring_head = (head + 1) % cap;
+            state.filled = (filled + 1).min(cap);
         }
 
         let (q_all, rest) = mixed.split_at_mut(qkv);
         let (k_all, v_all) = rest.split_at_mut(qkv);
-        let scale = (dd as f32).powf(-0.5);
         for h in 0..h_n {
             let qh = &mut q_all[h * dd..(h + 1) * dd];
             l2norm(qh, 1e-6);
@@ -542,43 +677,65 @@ pub fn kda_forward(
             }
             l2norm(&mut k_all[h * dd..(h + 1) * dd], 1e-6);
         }
-
+        let q_ref: &[f32] = q_all;
+        let k_ref: &[f32] = k_all;
+        let v_ref: &[f32] = v_all;
         let f_row = &f_all[t * qkv..(t + 1) * qkv];
-        for h in 0..h_n {
-            let a = w.a_log[h].exp();
-            // Per-channel log decay. Bounded form: `lb · sigmoid(A · (f + dt_bias))`
-            // keeps it in (lb, 0); unbounded: `-A · softplus(f + dt_bias)`.
-            for (i, gl) in g_log.iter_mut().enumerate() {
-                let g_raw = f_row[h * dd + i] + w.dt_bias[h * dd + i];
-                *gl = match c.lin_gate_lb {
-                    Some(lb) => lb * sigmoidf(a * g_raw),
-                    None => -a * softplus(g_raw),
+        let b_row = &b_all[t * h_n..(t + 1) * h_n];
+        let gt_row = &gate_all[t * qkv..(t + 1) * qkv];
+        let gated_row = &mut gated_all[t * qkv..(t + 1) * qkv];
+
+        peregrine_par::par_rows_mut3(
+            (&mut state.s, gated_row, &mut dummy_pad),
+            [dd * dd, dd, 1],
+            h_n,
+            par_gate,
+            |h, s_head, gated_h, _| {
+                let a = a_exp[h];
+                let mut g_stack = [0.0f32; 256];
+                let mut g_heap;
+                let g_log: &mut [f32] = if dd <= g_stack.len() {
+                    &mut g_stack[..dd]
+                } else {
+                    g_heap = vec![0.0f32; dd];
+                    &mut g_heap[..dd]
                 };
-            }
-            let beta = sigmoidf(b_all[t * h_n + h]);
-            kda_step_head(
-                &mut state.s[h * dd * dd..(h + 1) * dd * dd],
-                &q_all[h * dd..(h + 1) * dd],
-                &k_all[h * dd..(h + 1) * dd],
-                &v_all[h * dd..(h + 1) * dd],
-                &g_log,
-                beta,
-                &mut head_out,
-            );
-            // Sigmoid-gated RMS norm per head: RMSNorm(out)·w ⊙ σ(g_b(g_a(x))).
-            let ms = head_out.iter().map(|v| v * v).sum::<f32>() / dd as f32;
-            let inv = 1.0 / (ms + c.eps).sqrt();
-            let gt = &gate_all[t * qkv + h * dd..t * qkv + (h + 1) * dd];
-            for j in 0..dd {
-                gated[h * dd + j] = head_out[j] * inv * w.o_norm[j] * sigmoidf(gt[j]);
-            }
-        }
+                for (i, gl) in g_log.iter_mut().enumerate() {
+                    let g_raw = f_row[h * dd + i] + w.dt_bias[h * dd + i];
+                    *gl = match gate_lb {
+                        Some(lb) => lb * sigmoidf(a * g_raw),
+                        None => -a * softplus(g_raw),
+                    };
+                }
+                let beta = sigmoidf(b_row[h]);
+                let mut out_stack = [0.0f32; 256];
+                let mut out_heap;
+                let head_out: &mut [f32] = if dd <= out_stack.len() {
+                    &mut out_stack[..dd]
+                } else {
+                    out_heap = vec![0.0f32; dd];
+                    &mut out_heap[..dd]
+                };
+                kda_step_head(
+                    s_head,
+                    &q_ref[h * dd..(h + 1) * dd],
+                    &k_ref[h * dd..(h + 1) * dd],
+                    &v_ref[h * dd..(h + 1) * dd],
+                    g_log,
+                    beta,
+                    head_out,
+                );
+                let ms = head_out.iter().map(|v| v * v).sum::<f32>() / dd as f32;
+                let inv = 1.0 / (ms + eps).sqrt();
+                let gt = &gt_row[h * dd..(h + 1) * dd];
+                for j in 0..dd {
+                    gated_h[j] = head_out[j] * inv * w.o_norm[j] * sigmoidf(gt[j]);
+                }
+            },
+        );
         state.len += 1;
-        let row = w.o.apply_vec(&gated, 1);
-        let d = c.hidden as usize;
-        y[t * d..(t + 1) * d].copy_from_slice(&row);
     }
-    Ok(y)
+    Ok(w.o.apply_vec(&gated_all, s_n))
 }
 
 #[cfg(test)]
@@ -1064,6 +1221,167 @@ mod tests {
             before,
             "linear attention must not grow with context — that is its whole point"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn softplus_preserves_precision_at_extreme_negative_values() {
+        for x in [-16.0f32, -20.0, -40.0, -80.0] {
+            let got = softplus(x);
+            let want = (x as f64).exp().ln_1p() as f32;
+            assert!(got.is_finite() && got > 0.0, "x={x}: got {got}");
+            let rel = (got - want).abs() / want.max(1e-30);
+            assert!(rel < 1e-5, "x={x}: got {got}, want {want} (rel={rel})");
+        }
+        assert_eq!(softplus(25.0), 25.0);
+        assert!((softplus(0.0) - std::f32::consts::LN_2).abs() < 1e-7);
+    }
+
+    #[test]
+    fn gdn_forward_projected_guards_invalid_geometry_and_norm_lengths(
+    ) -> Result<(), peregrine_core::Error> {
+        let c = tiny_gdn_cfg()?;
+        let w = make_weights(&c, 41);
+        let kh = c.lin_k_heads as usize;
+        let vh = c.lin_v_heads as usize;
+        let kd = c.lin_k_dim as usize;
+        let vd = c.lin_v_dim as usize;
+        let conv_dim = 2 * kh * kd + vh * vd;
+        let qkv = vec![0.0f32; conv_dim];
+        let z = vec![0.0f32; vh * vd];
+        let a = vec![0.0f32; vh];
+        let b = vec![0.0f32; vh];
+
+        // Short `a_log`, `dt_bias`, `norm` must error cleanly (never panic).
+        let mut bad_a = w.view();
+        bad_a.a_log = &w.a_log[..vh - 1];
+        assert!(gdn_forward_projected(&bad_a, &qkv, &z, &a, &b, &mut GdnState::new(&c), &c).is_err());
+
+        let mut bad_dt = w.view();
+        bad_dt.dt_bias = &w.dt_bias[..vh - 1];
+        assert!(gdn_forward_projected(&bad_dt, &qkv, &z, &a, &b, &mut GdnState::new(&c), &c).is_err());
+
+        let mut bad_norm = w.view();
+        bad_norm.norm = &w.norm[..vd - 1];
+        assert!(
+            gdn_forward_projected(&bad_norm, &qkv, &z, &a, &b, &mut GdnState::new(&c), &c).is_err()
+        );
+
+        // Zero `lin_k_heads` / `lin_v_heads` / non-divisible `vh % kh` / `taps == 0`.
+        let mut c_zero_kh = c.clone();
+        c_zero_kh.lin_k_heads = 0;
+        assert!(gdn_forward_projected(&w.view(), &qkv, &z, &a, &b, &mut GdnState::new(&c), &c_zero_kh).is_err());
+
+        let mut c_zero_vh = c.clone();
+        c_zero_vh.lin_v_heads = 0;
+        assert!(gdn_forward_projected(&w.view(), &qkv, &z, &a, &b, &mut GdnState::new(&c), &c_zero_vh).is_err());
+
+        let mut c_indiv = c.clone();
+        c_indiv.lin_k_heads = 3; // vh=4 not divisible by 3
+        assert!(gdn_forward_projected(&w.view(), &qkv, &z, &a, &b, &mut GdnState::new(&c), &c_indiv).is_err());
+
+        let mut c_zero_tap = c.clone();
+        c_zero_tap.lin_conv_k = 0;
+        assert!(gdn_forward_projected(&w.view(), &qkv, &z, &a, &b, &mut GdnState::new(&c), &c_zero_tap).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn gdn_two_pass_and_parallel_vh_match_stepwise_and_reference() -> Result<(), peregrine_core::Error>
+    {
+        // kd*vd = 32*32 = 1024 engages the parallel `vh` path.
+        let c = Cfg::from_json(&serde_json::json!({
+            "model_type": "qwen3_5",
+            "vocab_size": 32, "hidden_size": 16, "intermediate_size": 8,
+            "num_hidden_layers": 1, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 4,
+            "layer_types": ["linear_attention"],
+            "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32, "linear_value_head_dim": 32,
+            "linear_conv_kernel_dim": 4, "attn_output_gate": true,
+            "partial_rotary_factor": 0.5,
+            "rope_theta": 10000.0, "rms_norm_eps": 1e-6, "eos_token_id": 0
+        }))?;
+        let w = make_weights(&c, 77);
+        let d = c.hidden as usize;
+        let mut r = Lcg(101);
+        let x: Vec<f32> = (0..6 * d).map(|_| r.f()).collect();
+        let mut st_bat = GdnState::new(&c);
+        let bat = gdn_forward(&w.view(), &x, 6, &mut st_bat, &c)?;
+        let mut st_step = GdnState::new(&c);
+        let mut step = Vec::new();
+        for t in 0..6 {
+            step.extend(gdn_forward(
+                &w.view(),
+                &x[t * d..(t + 1) * d],
+                1,
+                &mut st_step,
+                &c,
+            )?);
+        }
+        assert!(bat.iter().zip(&step).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(st_bat
+            .s
+            .iter()
+            .zip(&st_step.s)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_into_matches_snapshot_and_reuses_buffers() -> Result<(), peregrine_core::Error> {
+        let c = tiny_gdn_cfg()?;
+        let w = make_weights(&c, 131);
+        let d = c.hidden as usize;
+        let mut r = Lcg(2026);
+        let x: Vec<f32> = (0..9 * d).map(|_| r.f()).collect();
+
+        let mut st = GdnState::new(&c);
+        gdn_forward(&w.view(), &x[..2 * d], 2, &mut st, &c)?;
+
+        let mut reusable = GdnSnapshot::empty();
+        st.snapshot_into(&mut reusable);
+        let ring_ptr = reusable.ring.as_ptr();
+        let ring_cap = reusable.ring.capacity();
+        let s_ptr = reusable.s.as_ptr();
+        let s_cap = reusable.s.capacity();
+        assert_eq!(reusable.bytes(), st.bytes());
+
+        // Advance to a second checkpoint and overwrite `reusable` in place:
+        // pointers and capacities must not change (zero reallocation).
+        gdn_forward(&w.view(), &x[2 * d..5 * d], 3, &mut st, &c)?;
+        let fresh = st.snapshot();
+        st.snapshot_into(&mut reusable);
+        assert_eq!(reusable.ring.as_ptr(), ring_ptr, "ring buffer must be reused");
+        assert_eq!(reusable.ring.capacity(), ring_cap);
+        assert_eq!(reusable.s.as_ptr(), s_ptr, "state buffer must be reused");
+        assert_eq!(reusable.s.capacity(), s_cap);
+        assert_eq!(reusable.ring_head, fresh.ring_head);
+        assert_eq!(reusable.filled, fresh.filled);
+        assert_eq!(reusable.len, fresh.len);
+        assert!(reusable
+            .ring
+            .iter()
+            .zip(&fresh.ring)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(reusable
+            .s
+            .iter()
+            .zip(&fresh.s)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        // Diverge via rejected draft, restore from `reusable`, verify exactness.
+        gdn_forward(&w.view(), &x[5 * d..8 * d], 3, &mut st, &c)?;
+        st.restore(&reusable)?;
+        let got = gdn_forward(&w.view(), &x[8 * d..9 * d], 1, &mut st, &c)?;
+
+        let mut clean = GdnState::new(&c);
+        gdn_forward(&w.view(), &x[..5 * d], 5, &mut clean, &c)?;
+        let want = gdn_forward(&w.view(), &x[8 * d..9 * d], 1, &mut clean, &c)?;
+        assert!(got
+            .iter()
+            .zip(&want)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
         Ok(())
     }
 }

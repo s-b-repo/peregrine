@@ -668,12 +668,86 @@ pub fn kv_dtype() -> KvDtype {
             None => {
                 peregrine_core::note_advisory_err(
                     "COLI_KV_DTYPE",
-                    &format!("unrecognised value {s:?}; using f32 (accepted: f32, f16)"),
+                    &format!("unrecognised value {s:?}; using f32 (accepted: f32, f16, q8)"),
                 );
                 KvDtype::F32
             }
         }
     })
+}
+
+fn layer_is_recurrent(cfg: &Cfg, li: usize) -> bool {
+    matches!(
+        cfg.arch,
+        peregrine_core::Arch::HybridGdn
+            | peregrine_core::Arch::Glm5Next
+            | peregrine_core::Arch::Qwen4Exp
+    ) && !cfg.full_attn.get(li).copied().unwrap_or(true)
+}
+
+fn export_layer_kv(k: &LayerKv, n: usize) -> KvLayerExport {
+    let mut lc = Vec::new();
+    let mut rc = Vec::new();
+    let mut ix = Vec::new();
+    let ixw = k.export_rows_f32(n, &mut lc, &mut rc, &mut ix);
+    KvLayerExport {
+        lc,
+        rc,
+        ix,
+        ix_width: ixw,
+    }
+}
+
+fn import_layer_kv(
+    k: &mut LayerKv,
+    le: &KvLayerExport,
+    n: usize,
+    kvl: usize,
+    qkr: usize,
+) -> Result<(), Error> {
+    let want_lc = n
+        .checked_mul(kvl)
+        .ok_or_else(|| Error::Format("KV import: latent element count overflows usize".into()))?;
+    let want_rc = n
+        .checked_mul(qkr)
+        .ok_or_else(|| Error::Format("KV import: rope element count overflows usize".into()))?;
+    if le.lc.len() != want_lc || le.rc.len() != want_rc {
+        return Err(Error::Format(format!(
+            "KV import: layer stream lengths ({}, {}) do not match {n} rows of ({kvl}, {qkr})",
+            le.lc.len(),
+            le.rc.len(),
+        )));
+    }
+    if le.ix_width > 0 {
+        let want_ix = n.checked_mul(le.ix_width).ok_or_else(|| {
+            Error::Format("KV import: indexer element count overflows usize".into())
+        })?;
+        if le.ix.len() != want_ix {
+            return Err(Error::Format(format!(
+                "KV import: indexer stream is {} elements, expected {n} rows of {}",
+                le.ix.len(),
+                le.ix_width
+            )));
+        }
+    } else if !le.ix.is_empty() {
+        return Err(Error::Format(format!(
+            "KV import: indexer stream carries {} elements with ix_width == 0",
+            le.ix.len()
+        )));
+    }
+    if kvl > 0 || qkr > 0 {
+        k.append_rows(0, &le.lc, &le.rc)?;
+    } else {
+        for r in 0..n {
+            k.append(r, &[], &[])?;
+        }
+    }
+    if le.ix_width > 0 {
+        for row in le.ix.chunks_exact(le.ix_width) {
+            k.append_index_key(row);
+        }
+    }
+    Ok(())
 }
 
 impl SeqKv {
@@ -692,15 +766,7 @@ impl SeqKv {
                 .map(|_| LayerKv::with_dtype(kvl, qkr, dt))
                 .collect(),
             gdn: (0..cfg.n_layers as usize)
-                .map(|i| {
-                    (matches!(
-                        cfg.arch,
-                        peregrine_core::Arch::HybridGdn
-                            | peregrine_core::Arch::Glm5Next
-                            | peregrine_core::Arch::Qwen4Exp
-                    ) && !cfg.full_attn.get(i).copied().unwrap_or(true))
-                    .then(|| GdnState::new(cfg))
-                })
+                .map(|i| layer_is_recurrent(cfg, i).then(|| GdnState::new(cfg)))
                 .collect(),
         }
     }
@@ -877,34 +943,7 @@ impl SeqKv {
         let layers = self
             .layers
             .iter()
-            .map(|k| {
-                // The indexer stream is exported only when it is row-aligned
-                // with the latents from position 0. Mid-sequence DSA enablement
-                // leaves `ix` shorter than `len` with its rows belonging to
-                // *later* positions; exporting those as rows 0..ix_rows would
-                // rebuild a silently misaligned cache. Dropping `ix` is safe —
-                // it degrades DSA selection for the restored prefix, never
-                // correctness of the latents.
-                let ixw = if k.index_len() == k.len() {
-                    k.ix_width()
-                } else {
-                    0
-                };
-                let mut lc = Vec::new();
-                let mut rc = Vec::new();
-                let mut ix = Vec::new();
-                k.lc_span(n).extend_f32(n, k.kv_lora_width(), &mut lc);
-                k.rc_span(n).extend_f32(n, k.qk_rope_width(), &mut rc);
-                if ixw > 0 {
-                    k.ix_span(n).extend_f32(n, ixw, &mut ix);
-                }
-                KvLayerExport {
-                    lc,
-                    rc,
-                    ix,
-                    ix_width: ixw,
-                }
-            })
+            .map(|k| export_layer_kv(k, n))
             .collect();
         KvExport { n, layers }
     }
@@ -924,34 +963,7 @@ impl SeqKv {
         }
         let mut kv = SeqKv::with_dtype(cfg, dt);
         for (k, le) in kv.layers.iter_mut().zip(&ex.layers) {
-            if le.lc.len() != ex.n * kvl || le.rc.len() != ex.n * qkr {
-                return Err(Error::Format(format!(
-                    "KV import: layer stream lengths ({}, {}) do not match {} rows of ({kvl}, {qkr})",
-                    le.lc.len(),
-                    le.rc.len(),
-                    ex.n
-                )));
-            }
-            if le.ix_width > 0 && le.ix.len() != ex.n * le.ix_width {
-                return Err(Error::Format(format!(
-                    "KV import: indexer stream is {} elements, expected {} rows of {}",
-                    le.ix.len(),
-                    ex.n,
-                    le.ix_width
-                )));
-            }
-            for r in 0..ex.n {
-                k.append(
-                    r,
-                    &le.lc[r * kvl..(r + 1) * kvl],
-                    &le.rc[r * qkr..(r + 1) * qkr],
-                )?;
-            }
-            if le.ix_width > 0 {
-                for row in le.ix.chunks_exact(le.ix_width) {
-                    k.append_index_key(row);
-                }
-            }
+            import_layer_kv(k, le, ex.n, kvl, qkr)?;
         }
         Ok(kv)
     }
@@ -959,6 +971,7 @@ impl SeqKv {
 
 /// One layer's exported KV streams (see [`SeqKv::export_prefix`]): flat
 /// row-major `f32`, `n` rows each of the layer's own widths.
+#[derive(Clone)]
 pub struct KvLayerExport {
     pub lc: Vec<f32>,
     pub rc: Vec<f32>,
@@ -970,10 +983,40 @@ pub struct KvLayerExport {
 
 /// A `SeqKv` prefix as plain vectors — the unit the serve-side disk store
 /// (`COLI_KV_STORE_DIR`) serializes and restores.
+#[derive(Clone)]
 pub struct KvExport {
     /// Positions exported.
     pub n: usize,
     pub layers: Vec<KvLayerExport>,
+}
+
+/// Checkpointed `(kv, gdn_state)` prefix state for exact warm multi-turn
+/// prefill reuse across both pure-KV and recurrent (`HybridGdn`/`Glm5Next`)
+/// architectures.
+#[derive(Clone)]
+pub struct PrefixCheckpoint {
+    pub arch: Arch,
+    pub dtype: KvDtype,
+    pub tokens: Vec<i32>,
+    pub kv: KvExport,
+    pub gdn: Vec<Option<crate::gdn::GdnSnapshot>>,
+}
+
+impl PrefixCheckpoint {
+    /// Number of prompt tokens covered by this checkpoint.
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Whether this checkpoint covers zero prompt tokens.
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Whether `prompt` starts with this checkpoint's exact token sequence.
+    pub fn matches_prefix(&self, prompt: &[i32]) -> bool {
+        prompt.len() >= self.tokens.len() && prompt[..self.tokens.len()] == self.tokens[..]
+    }
 }
 
 /// Memory this process may actually use, in bytes (0 if unreadable): the smaller of
@@ -1517,28 +1560,59 @@ pub(crate) fn io_rings_for(n_devices: usize, avail_bytes: u64, per_expert_bytes:
 /// on the O_DIRECT path, which falls back to a one-off allocation, but it does
 /// feed `stream_transient_reserve` → `ram::project_load`, and under-projecting
 /// the streaming reserve is how a run gets OOM-killed with no warning.
-fn max_expert_region_bytes(st: &SafeTensors) -> usize {
+/// Single-pass metadata summary gathered once per `Model::load`, replacing
+/// separate `routed_bytes`, `total_bytes`, `has_compressed_tensors`, and
+/// four `max_expert_region_bytes` scans.
+struct HeaderSummary {
+    routed_bytes: u64,
+    total_bytes: u64,
+    has_compressed: bool,
+    max_expert_region_bytes: usize,
+    layer_first_loc: Vec<Option<(usize, u64)>>,
+}
+
+fn summarize_headers(st: &SafeTensors, n_layers: usize) -> HeaderSummary {
     use std::collections::HashMap;
-    // Per (expert, is_scale): the summed bytes of that group, which is the extent
+    // Per (expert, is_scale): summed bytes of that group, which is the extent
     // length whenever the group is contiguous. Experts differ in size across
     // layers on a precision-tiered container, so this maxes over all of them.
+    let mut routed_bytes = 0u64;
+    let mut total_bytes = 0u64;
+    let mut has_compressed = false;
     let mut runs: HashMap<(&str, bool), usize> = HashMap::new();
+    let mut layer_first_loc: Vec<Option<(usize, u64)>> = vec![None; n_layers];
     for t in st.tensors() {
-        let Some((head, rest)) = t.name.split_once(".mlp.experts.") else {
-            continue;
-        };
-        let Some((eid, _)) = rest.split_once('.') else {
-            continue;
-        };
-        let key_end = head.len() + ".mlp.experts.".len() + eid.len();
-        let Some(key) = t.name.get(..key_end) else {
-            continue;
-        };
-        *runs.entry((key, t.name.ends_with(".qs"))).or_insert(0) +=
-            t.nbytes.max(t.uncompressed_nbytes).max(0) as usize;
+        let uncomp = t.uncompressed_nbytes.max(0) as u64;
+        total_bytes = total_bytes.saturating_add(uncomp);
+        if t.compression != peregrine_core::Compression::None {
+            has_compressed = true;
+        }
+        if let Some((layer, _)) = peregrine_core::safetensors::layer_tensor(&t.name) {
+            if let Some(slot) = layer_first_loc.get_mut(layer) {
+                let loc = (t.file_idx, t.off);
+                *slot = Some(slot.map_or(loc, |cur| cur.min(loc)));
+            }
+        }
+        if let Some((head, rest)) = t.name.split_once(".mlp.experts.") {
+            routed_bytes = routed_bytes.saturating_add(uncomp);
+            if let Some((eid, _)) = rest.split_once('.') {
+                let key_end = head.len() + ".mlp.experts.".len() + eid.len();
+                if let Some(key) = t.name.get(..key_end) {
+                    *runs.entry((key, t.name.ends_with(".qs"))).or_insert(0) +=
+                        t.nbytes.max(t.uncompressed_nbytes).max(0) as usize;
+                }
+            }
+        }
     }
-    let max = runs.into_values().max().unwrap_or(32 << 20);
-    max + 2 * peregrine_io::ALIGN
+    let max_expert_region_bytes =
+        runs.into_values().max().unwrap_or(32 << 20) + 2 * peregrine_io::ALIGN;
+    HeaderSummary {
+        routed_bytes,
+        total_bytes,
+        has_compressed,
+        max_expert_region_bytes,
+        layer_first_loc,
+    }
 }
 
 /// The layer-step clock the forward loops advance and the prefetch workers read.
@@ -1712,9 +1786,11 @@ fn prefetch_lanes() -> usize {
 /// Spawn `lanes` prefetch workers sharing `cache`, each on its own ring. Read
 /// `COLI_PREFETCH_VERIFY` fresh here (not a process-global) so it can be toggled at
 /// load time: when set, each worker re-reads and byte-compares its speculative loads.
+const PREFETCH_QUEUE_CAP: usize = 64;
+
 fn spawn_prefetch_pool(
     cache: &Arc<Mutex<WarmCache>>,
-    st: &SafeTensors,
+    max_region_bytes: usize,
     direct: bool,
     lanes: usize,
     sweep: &Arc<SweepClock>,
@@ -1728,11 +1804,11 @@ fn spawn_prefetch_pool(
     for i in 0..lanes {
         let mut reactor = Reactor::new(64).ctx(|| "prefetch io_uring reactor init".to_string())?;
         if direct {
-            reactor.configure_slab(max_expert_region_bytes(st), 2);
+            reactor.configure_slab(max_region_bytes, 2);
         }
         let cache = Arc::clone(cache);
         let sweep = Arc::clone(sweep);
-        let (tx, rx) = crossbeam_channel::unbounded::<PrefetchMsg>();
+        let (tx, rx) = crossbeam_channel::bounded::<PrefetchMsg>(PREFETCH_QUEUE_CAP);
         let join = std::thread::Builder::new()
             .name(format!("peregrine-prefetch-{i}"))
             .spawn(move || {
@@ -1755,7 +1831,30 @@ fn spawn_prefetch_pool(
 /// **Opt-in**: no-op unless `COLI_NUMA_PIN=1` (pinning on a single-node desktop
 /// usually just fights the OS scheduler). Also installed as the `peregrine-par`
 /// worker-startup hook (see [`install_numa_pin_hook`]).
+fn opt_in_env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(v.trim(), "1" | "true" | "yes" | "on"),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => {
+            peregrine_io::note_advisory_err(name, &e);
+            false
+        }
+    }
+}
+
 fn numa_pin_worker(worker: usize) {
+    if opt_in_env_flag("COLI_PIN_P_CORES") {
+        // Bool-returning OS affinity hint; bare statement per BAD_PATTERNS.md.
+        peregrine_par::pin_current_thread_to_p_cores();
+        return;
+    }
+    if opt_in_env_flag("COLI_PIN_HYBRID") {
+        let cpus = peregrine_par::ordered_hybrid_cpus();
+        if !cpus.is_empty() {
+            peregrine_par::pin_current_thread_to_cpu(cpus[worker % cpus.len()]);
+            return;
+        }
+    }
     if !peregrine_io::numa_pin_enabled() {
         return;
     }
@@ -2605,8 +2704,10 @@ impl PrefetchCtx<'_> {
             return;
         }
         let hint_cutoff = self.warm_paths.saturating_add(self.hint_paths);
-        let mut warms = Vec::new();
-        let mut hints = Vec::new();
+        // Pick candidate IDs under a short cache lock, then release the lock
+        // before resolving tensor plans / metadata.
+        let mut warm_ids = Vec::new();
+        let mut hint_ids = Vec::new();
         {
             let cache = self.cache.lock();
             let mut rank = 0usize; // rank among fresh (not-warm, non-GPU) candidates
@@ -2619,45 +2720,49 @@ impl PrefetchCtx<'_> {
                     continue; // computed on the GPU lane, never streamed
                 }
                 if rank < self.warm_paths {
-                    match crate::concurrent::prefetch_item(
-                        self.expert_index,
-                        self.st,
-                        self.cfg,
-                        layer,
-                        e as usize,
-                    ) {
-                        Ok(item) => warms.push(item),
-                        // speculative: the real forward will stream this expert normally
-                        Err(e) => peregrine_io::note_advisory_err("prefetch item resolve", &e),
-                    }
+                    warm_ids.push(e as usize);
                 } else if rank < hint_cutoff && !self.direct {
-                    match crate::concurrent::prefetch_hint_item(
-                        self.expert_index,
-                        self.st,
-                        self.cfg,
-                        layer,
-                        e as usize,
-                    ) {
-                        Ok(item) => hints.push(item),
-                        Err(e) => peregrine_io::note_advisory_err("prefetch hint resolve", &e),
-                    }
+                    hint_ids.push(e as usize);
                 } else {
                     break; // beyond both tiers — lower-ranked candidates ignored
                 }
                 rank += 1;
             }
         }
-        if !warms.is_empty()
-            && self
+        let mut warms = Vec::with_capacity(warm_ids.len());
+        for e in warm_ids {
+            match crate::concurrent::prefetch_item(self.expert_index, self.st, self.cfg, layer, e) {
+                Ok(item) => warms.push(item),
+                // speculative: the real forward will stream this expert normally
+                Err(e) => peregrine_io::note_advisory_err("prefetch item resolve", &e),
+            }
+        }
+        let mut hints = Vec::with_capacity(hint_ids.len());
+        for e in hint_ids {
+            match crate::concurrent::prefetch_hint_item(
+                self.expert_index,
+                self.st,
+                self.cfg,
+                layer,
+                e,
+            ) {
+                Ok(item) => hints.push(item),
+                Err(e) => peregrine_io::note_advisory_err("prefetch hint resolve", &e),
+            }
+        }
+        if !warms.is_empty() {
+            if let Err(e) = self
                 .prefetch
                 .tx
-                .send(PrefetchMsg::Warm(warms, self.sweep.now()))
-                .is_err()
-        {
-            peregrine_io::note_advisory_err("prefetch warm dispatch", &"prefetch lane is down");
+                .try_send(PrefetchMsg::Warm(warms, self.sweep.now()))
+            {
+                peregrine_io::note_advisory_err("prefetch warm dispatch", &e);
+            }
         }
-        if !hints.is_empty() && self.prefetch.tx.send(PrefetchMsg::Hint(hints)).is_err() {
-            peregrine_io::note_advisory_err("prefetch hint dispatch", &"prefetch lane is down");
+        if !hints.is_empty() {
+            if let Err(e) = self.prefetch.tx.try_send(PrefetchMsg::Hint(hints)) {
+                peregrine_io::note_advisory_err("prefetch hint dispatch", &e);
+            }
         }
     }
 }
@@ -2735,13 +2840,12 @@ impl LookaheadCtx<'_> {
             return;
         }
         LOOKAHEAD_ISSUED.fetch_add(warms.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        if self
+        if let Err(e) = self
             .prefetch
             .tx
-            .send(PrefetchMsg::Warm(warms, self.sweep.now()))
-            .is_err()
+            .try_send(PrefetchMsg::Warm(warms, self.sweep.now()))
         {
-            peregrine_io::note_advisory_err("lookahead dispatch", &"prefetch lane is down");
+            peregrine_io::note_advisory_err("lookahead dispatch", &e);
         }
     }
 
@@ -3147,6 +3251,40 @@ impl Model {
 /// Two smaller couplings, both real: this holds the `WarmCache` mutex across a full
 /// insert-with-eviction (and, under `COLI_CACHE_COMPRESS`, a ~19 MB zstd encode), and
 /// the demand lane probes that same lock on its critical path.
+/// Lock-free preparation half of prefetch admission: runs zstd encoding off
+/// `cache.lock()` via [`WarmCache::prepare_insert_prefetched`].
+fn prefetch_prepare_batch(
+    items: Vec<((u32, u32), peregrine_io::ExpertSlab)>,
+    compress: bool,
+) -> Vec<((u32, u32), peregrine_io::PreparedInsert)> {
+    items
+        .into_iter()
+        .map(|(key, slab)| (key, WarmCache::prepare_insert_prefetched(slab, compress)))
+        .collect()
+}
+
+/// Single-lock commit half of prefetch admission: records staleness drops,
+/// verification mismatches, read counts, and inserts prepared slabs with
+/// `from_prefetch = true` accounting via [`WarmCache::insert_prepared_prefetched`].
+fn prefetch_commit_batch(
+    cache: &Mutex<WarmCache>,
+    ready: Vec<((u32, u32), peregrine_io::PreparedInsert)>,
+    mismatches: u64,
+    stale_dropped: u64,
+) {
+    let mut c = cache.lock();
+    if stale_dropped > 0 {
+        c.note_prefetch_stale_dropped(stale_dropped);
+    }
+    for _ in 0..mismatches {
+        c.note_verify_mismatch();
+    }
+    for (key, prepared) in ready {
+        c.note_prefetch_read(key.0);
+        c.insert_prepared_prefetched(key, prepared);
+    }
+}
+
 fn prefetch_worker(
     mut reactor: Reactor,
     cache: Arc<Mutex<WarmCache>>,
@@ -3164,36 +3302,85 @@ fn prefetch_worker(
         };
         match msg {
             PrefetchMsg::Warm(items, stamp) => {
-                for item in items {
-                    // Checked per item, not per batch: a batch can take long enough
-                    // to service that it goes stale midway, and the whole point is
-                    // to stop *before* the read. Two relaxed loads — cheaper than
-                    // the cache probe below.
-                    let slack = sweep.slack.load(std::sync::atomic::Ordering::Relaxed);
-                    if warm_item_is_stale(sweep.now(), stamp, slack) {
-                        cache.lock().note_prefetch_stale_dropped(1);
-                        continue;
+                // Filter stale items without taking the cache lock.
+                let now = sweep.now();
+                let slack = sweep.slack.load(std::sync::atomic::Ordering::Relaxed);
+                if warm_item_is_stale(now, stamp, slack) {
+                    if !items.is_empty() {
+                        cache.lock().note_prefetch_stale_dropped(items.len() as u64);
                     }
-                    let key = item.key();
-                    if cache.lock().contains(key) {
-                        continue; // already warm — don't re-read
-                    }
-                    let slab = match crate::concurrent::prefetch_read(&mut reactor, &item, direct) {
-                        Ok(slab) => slab,
-                        // failed speculative read: dropped by design — the real
-                        // forward will stream the expert through the normal path
-                        Err(e) => {
-                            peregrine_io::note_advisory_err("speculative prefetch read", &e);
-                            continue;
+                    continue;
+                }
+                // Check warmth and read compression policy in one lock hold.
+                let (compress, to_read): (bool, Vec<crate::concurrent::PrefetchItem>) = {
+                    let mut c = cache.lock();
+                    let compress = c.compress_on_admit();
+                    let mut filtered = Vec::with_capacity(items.len());
+                    for item in items {
+                        if c.contains(item.key()) {
+                            c.note_prefetch_deduped();
+                        } else {
+                            filtered.push(item);
                         }
-                    };
+                    }
+                    (compress, filtered)
+                };
+                if to_read.is_empty() {
+                    continue;
+                }
+                // Submit the surviving batch in one deep read; fall back per
+                // item on error so one bad region cannot drop the whole batch.
+                let mut stale_dropped = 0u64;
+                let refs: Vec<&crate::concurrent::PrefetchItem> = to_read.iter().collect();
+                let (kept, slabs): (
+                    Vec<crate::concurrent::PrefetchItem>,
+                    Vec<peregrine_io::ExpertSlab>,
+                ) = match crate::concurrent::prefetch_read_many(&mut reactor, &refs, direct) {
+                    Ok(slabs) => (to_read, slabs),
+                    Err(e) => {
+                        peregrine_io::note_advisory_err("speculative batched prefetch read", &e);
+                        let mut kept = Vec::new();
+                        let mut slabs = Vec::new();
+                        for item in to_read {
+                            let now = sweep.now();
+                            let slack = sweep.slack.load(std::sync::atomic::Ordering::Relaxed);
+                            if warm_item_is_stale(now, stamp, slack) {
+                                stale_dropped += 1;
+                                continue;
+                            }
+                            match crate::concurrent::prefetch_read(&mut reactor, &item, direct) {
+                                Ok(slab) => {
+                                    kept.push(item);
+                                    slabs.push(slab);
+                                }
+                                Err(err) => {
+                                    peregrine_io::note_advisory_err(
+                                        "speculative prefetch read",
+                                        &err,
+                                    );
+                                }
+                            }
+                        }
+                        (kept, slabs)
+                    }
+                };
+                if kept.is_empty() {
+                    if stale_dropped > 0 {
+                        cache.lock().note_prefetch_stale_dropped(stale_dropped);
+                    }
+                    continue;
+                }
+                // Optional byte-for-byte verification + off-lock zstd encode /
+                // zero-copy sharing run completely outside the cache mutex.
+                let mut to_prepare: Vec<((u32, u32), peregrine_io::ExpertSlab)> =
+                    Vec::with_capacity(kept.len());
+                let mut mismatches = 0u64;
+                for (item, slab) in kept.into_iter().zip(slabs) {
                     if verify {
-                        // re-read and byte-compare — a mismatch means a real I/O bug,
-                        // recorded as a counter (never a panic — lint-forbidden).
                         match crate::concurrent::prefetch_read(&mut reactor, &item, direct) {
                             Ok(check) => {
                                 if check != slab {
-                                    cache.lock().note_verify_mismatch();
+                                    mismatches += 1;
                                 }
                             }
                             Err(e) => {
@@ -3201,10 +3388,10 @@ fn prefetch_worker(
                             }
                         }
                     }
-                    let mut c = cache.lock();
-                    c.note_prefetch_read(key.0);
-                    c.insert_prefetched(key, slab);
+                    to_prepare.push((item.key(), slab));
                 }
+                let ready = prefetch_prepare_batch(to_prepare, compress);
+                prefetch_commit_batch(&cache, ready, mismatches, stale_dropped);
             }
             PrefetchMsg::Hint(items) => {
                 for item in items {
@@ -3551,21 +3738,6 @@ fn load_layer_at(
     })
 }
 
-fn check_layer_experts(st: &SafeTensors, cfg: &Cfg, layer: usize) -> Result<(), Error> {
-    let prefix = layer_prefix(cfg, layer);
-    for expert in 0..cfg.n_experts {
-        for projection in ["gate_proj", "up_proj", "down_proj"] {
-            for suffix in ["weight", "weight.qs"] {
-                let name = format!("{prefix}mlp.experts.{expert}.{projection}.{suffix}");
-                if !st.has(&name) {
-                    return Err(Error::Format(format!("missing expert tensor: {name}")));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Replicate `x[s_n, d]` into the mHC stream form `[s_n, hc*d]` (every stream
 /// starts as a copy of the embedding — the HF reference's `expand`).
 fn expand_hc_streams(x: &[f32], s_n: usize, d: usize, hc: usize) -> Vec<f32> {
@@ -3687,6 +3859,9 @@ impl<'a> LayerPass<'a> {
             return Ok(Some((layer, &self.resident[layer])));
         };
         let ranges = reads.take(layer)?;
+        // Queue the next layer immediately so its SSD reads overlap decoding
+        // and dequantizing the layer we just took.
+        reads.queue(1)?;
         let reader = match &ranges {
             Some(ranges) => TensorReader::staged(self.st, ranges),
             None => TensorReader::new(self.st),
@@ -3694,7 +3869,6 @@ impl<'a> LayerPass<'a> {
         let weights = load_layer(&reader, layer, self.cfg, self.stream_experts)
             .ctx(|| format!("load SSD layer {layer}"))?;
         drop(ranges);
-        reads.queue(1)?;
         Ok(Some((layer, self.current.insert(weights))))
     }
 }
@@ -4511,6 +4685,79 @@ impl From<bool> for ExpertMode {
     }
 }
 
+/// Parse `COLI_HDR_CACHE`: `None` = off (default), `Some(false)` = read-only
+/// (`ro`/`read`), `Some(true)` = read+atomic-write (`1`/`true`/`rw`/`write`).
+fn parse_hdr_cache_mode(val: &str) -> Option<bool> {
+    match val.trim() {
+        "1" | "true" | "rw" | "write" => Some(true),
+        "ro" | "read" => Some(false),
+        _ => None,
+    }
+}
+
+fn hdr_cache_mode_from_env() -> Option<bool> {
+    match std::env::var("COLI_HDR_CACHE") {
+        Ok(v) => parse_hdr_cache_mode(&v),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => {
+            peregrine_io::note_advisory_err("COLI_HDR_CACHE read", &e);
+            None
+        }
+    }
+}
+
+fn open_model_safetensors(
+    dir: &std::path::Path,
+    hdr_cache: Option<bool>,
+) -> Result<SafeTensors, Error> {
+    match hdr_cache {
+        Some(write) => SafeTensors::open_with_header_cache(dir, write),
+        None => SafeTensors::open(dir),
+    }
+}
+
+/// Exact bytes held by Qwen4Exp per-layer-embedding (`PleState`) buffers for
+/// one sequence (matches `qwen4::PleState::bytes()`).
+fn qwen4_ple_state_bytes(cfg: &Cfg) -> u64 {
+    if cfg.arch != Arch::Qwen4Exp {
+        return 0;
+    }
+    let Some(q) = cfg.qwen4.as_ref() else {
+        return 0;
+    };
+    let n_ple_layers = (0..cfg.n_layers.max(0) as usize)
+        .filter(|&i| q.ple_layer_ids.contains(&(i as i64 + 1)))
+        .count() as u64;
+    if n_ple_layers == 0 {
+        return 0;
+    }
+    let ngram = q.ngram_size.max(0) as u64;
+    let conv_taps = q.ple_conv_kernel_size.saturating_sub(1).max(0) as u64;
+    let history_len = conv_taps.saturating_mul(ngram);
+    let width = (cfg.hidden.max(0) as u64).saturating_mul(q.hc_count.max(0) as u64);
+    let hash_hist_bytes = ngram.saturating_sub(1).saturating_mul(8);
+    let per_ple = history_len
+        .saturating_mul(width)
+        .saturating_mul(4)
+        .saturating_add(hash_hist_bytes);
+    n_ple_layers.saturating_mul(per_ple)
+}
+
+fn parse_spec_sam_env(val: &str) -> bool {
+    matches!(val.trim(), "1" | "true")
+}
+
+fn spec_sam_enabled() -> bool {
+    match std::env::var("COLI_SPEC_SAM") {
+        Ok(v) => parse_spec_sam_env(&v),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(e) => {
+            peregrine_io::note_advisory_err("COLI_SPEC_SAM read", &e);
+            false
+        }
+    }
+}
+
 impl Model {
     /// Load a model directory (config.json + `*.safetensors` in the int4/int8
     /// container format).
@@ -4574,26 +4821,29 @@ impl Model {
         let cfg = Cfg::load(dir)?;
         crate::qwen4::require_runtime(&cfg)?;
         crate::step5::require_runtime(&cfg)?;
-        let st = SafeTensors::open(dir)?;
-
-        // Decide whether routed experts must be streamed from disk: sum their
-        // on-disk payload and compare to available RAM (leaving headroom for
-        // activations/KV). An explicit override or `COLI_STREAM=1|0` wins.
-        let routed_bytes: u64 = st
-            .tensors()
-            .iter()
-            .filter(|t| t.name.contains(".mlp.experts."))
-            .map(|t| t.uncompressed_nbytes.max(0) as u64)
-            .fold(0, u64::saturating_add);
+        if layer_window > 0 {
+            if cfg.arch == Arch::Qwen4Exp {
+                return Err(crate::qwen4::unsupported(
+                    "COLI_LAYER_STREAM layer streaming (Qwen4 forward iterates resident layers)",
+                ));
+            }
+            if cfg.arch == Arch::Step5 {
+                return Err(crate::step5::unsupported(
+                    "COLI_LAYER_STREAM layer streaming (Step5 forward indexes resident layers)",
+                ));
+            }
+        }
+        let st = open_model_safetensors(dir, hdr_cache_mode_from_env())?;
+        let headers = summarize_headers(&st, cfg.n_layers.max(0) as usize);
+        let routed_bytes = headers.routed_bytes;
+        let max_region_bytes = headers.max_expert_region_bytes;
+        let avail_at_boot = mem_available_bytes();
         let mut mode =
             force_stream.unwrap_or_else(|| match std::env::var("COLI_STREAM").ok().as_deref() {
                 Some("demand") => ExpertMode::Demand,
                 Some("1") | Some("true") => ExpertMode::Concurrent,
                 Some("0") | Some("false") => ExpertMode::Resident,
-                _ => {
-                    let avail = mem_available_bytes();
-                    ExpertMode::from(avail > 0 && routed_bytes as f64 > 0.6 * avail as f64)
-                }
+                _ => ExpertMode::from(avail_at_boot > 0 && routed_bytes as f64 > 0.6 * avail_at_boot as f64),
             });
         // Compressed checkpoints require the decompressing read path in
         // `read_raw` / `read_f32`; the streaming lane hands raw on-disk bytes
@@ -4607,7 +4857,7 @@ impl Model {
         // then loaded all of them resident. The guard passed and the kernel killed
         // the process anyway, which is the exact failure the preflight exists to
         // prevent.
-        if mode == ExpertMode::Concurrent && st.has_compressed_tensors() {
+        if mode == ExpertMode::Concurrent && headers.has_compressed {
             mode = if layer_window > 0 {
                 eprintln!("peregrine: compressed checkpoint uses demand reads for routed experts in layer mode");
                 ExpertMode::Demand
@@ -4643,22 +4893,29 @@ impl Model {
         let stream_experts = mode != ExpertMode::Resident;
         let demand_experts = mode == ExpertMode::Demand;
         let concurrent_experts = mode == ExpertMode::Concurrent;
-        if stream_experts {
-            for layer in cfg.first_dense as usize..cfg.n_layers as usize {
-                check_layer_experts(&st, &cfg, layer)?;
+        let expert_index = if concurrent_experts {
+            Some(crate::concurrent::ExpertIndex::build_checked(&st, &cfg)?)
+        } else {
+            if demand_experts {
+                crate::concurrent::ExpertIndex::verify_layers(&st, &cfg)?;
             }
-        }
+            None
+        };
+        let want_direct = force_direct.unwrap_or_else(direct_enabled);
+        let direct_supported = want_direct && st.ensure_direct_fds();
         let layer_plan = if layer_window > 0 {
             Some(LayerPlan::new(
                 &st,
                 cfg.n_layers as usize,
                 layer_window,
                 stream_experts,
-                force_direct.unwrap_or_else(direct_enabled),
+                direct_supported,
             )?)
         } else {
             None
         };
+        let direct =
+            concurrent_experts && direct_supported && crate::concurrent::engine_supports_direct();
 
         // Ring count, device-aware: one per physical device the shards span, so
         // every device gets a home ring under device-pure claims instead of one
@@ -4667,11 +4924,7 @@ impl Model {
         // — projecting for four rings and then building six is how a load passes
         // its own preflight and then gets OOM-killed.
         let n_io_rings = if concurrent_experts {
-            io_rings_for(
-                st.n_devices(),
-                host_mem_available_bytes(),
-                max_expert_region_bytes(&st),
-            )
+            io_rings_for(st.n_devices(), avail_at_boot, max_region_bytes)
         } else {
             io_rings()
         };
@@ -4681,22 +4934,58 @@ impl Model {
         // lands before the first allocation. Without it an over-large model is a
         // silent SIGKILL minutes into loading, with nothing in the log to read.
         let rss_limit_bytes: u64 = {
-            // `uncompressed_nbytes`, not `nbytes`: the latter is the *on-disk*
-            // length, which for a zstd tensor is the compressed payload, while
-            // what the process actually holds is the decompressed size. A 2.5:1
-            // container would have projected at 40% of its real footprint —
-            // under-reporting in precisely the direction that gets a run killed.
-            let total_bytes = st
-                .tensors()
-                .iter()
-                .map(|t| t.uncompressed_nbytes.max(0) as u64)
-                .fold(0, u64::saturating_add);
+            let elem_bytes = match kv_dtype() {
+                KvDtype::F32 => 4u64,
+                KvDtype::F16 => 2u64,
+                KvDtype::Q8 => 1u64,
+            };
+            let (n_kv_layers, n_rec_layers) =
+                (0..cfg.n_layers.max(0) as usize).fold((0u64, 0u64), |(kv_n, rec_n), i| {
+                    if layer_is_recurrent(&cfg, i) {
+                        (kv_n, rec_n + 1)
+                    } else {
+                        (kv_n + 1, rec_n)
+                    }
+                });
+            let gdn_per_layer = if n_rec_layers > 0 {
+                let conv_dim = (2 * cfg.lin_k_heads.max(0) * cfg.lin_k_dim.max(0)
+                    + cfg.lin_v_heads.max(0) * cfg.lin_v_dim.max(0))
+                    as u64;
+                let taps = cfg.lin_conv_k.max(1) as u64;
+                let s_elems = (cfg.lin_v_heads.max(0) as u64)
+                    .saturating_mul(cfg.lin_k_dim.max(0) as u64)
+                    .saturating_mul(cfg.lin_v_dim.max(0) as u64);
+                (taps - 1)
+                    .saturating_mul(conv_dim)
+                    .saturating_add(s_elems)
+                    .saturating_mul(4)
+            } else {
+                0
+            };
+            let q8_scale_bytes = if kv_dtype() == KvDtype::Q8 {
+                let scale_rows = u64::from(cfg.kv_row_a() > 0) + u64::from(cfg.kv_row_b() > 0);
+                n_kv_layers
+                    .saturating_mul(crate::ram::DEFAULT_PROJECTED_CTX)
+                    .saturating_mul(scale_rows)
+                    .saturating_mul(4)
+            } else {
+                0
+            };
+            let kv_pool = crate::ram::kv_pool_bytes_with_dtype(
+                cfg.kv_row_a().max(0) as u64,
+                cfg.kv_row_b().max(0) as u64,
+                elem_bytes,
+                n_kv_layers,
+                crate::ram::DEFAULT_PROJECTED_CTX,
+            )
+            .saturating_add(q8_scale_bytes)
+            .saturating_add(n_rec_layers.saturating_mul(gdn_per_layer))
+            .saturating_add(qwen4_ple_state_bytes(&cfg));
             let proj = crate::ram::project_load(&crate::ram::ProjectInputs {
-                dense_disk: layer_plan
-                    .as_ref()
-                    .map_or(total_bytes.saturating_sub(routed_bytes), |plan| {
-                        plan.resident_bytes
-                    }),
+                dense_disk: layer_plan.as_ref().map_or(
+                    headers.total_bytes.saturating_sub(routed_bytes),
+                    |plan| plan.resident_bytes,
+                ),
                 expert_disk: if layer_plan.is_some() {
                     0
                 } else {
@@ -4708,10 +4997,6 @@ impl Model {
                 } else {
                     0
                 },
-                // Zero when nothing streams: the reserve exists for the io lane's
-                // in-flight expert slabs, and a resident model never builds one.
-                // Charging it anyway projected 10.2 GB of buffers for a model that
-                // fits whole in RAM, which refused the load outright.
                 stream_transient: layer_plan
                     .as_ref()
                     .map_or(0, |plan| plan.working_bytes)
@@ -4719,18 +5004,13 @@ impl Model {
                         ExpertMode::Concurrent => stream_transient_reserve(
                             n_io_rings,
                             default_workers(),
-                            4 * max_expert_region_bytes(&st),
+                            4 * max_region_bytes,
                         ) as u64,
-                        ExpertMode::Demand => 4 * max_expert_region_bytes(&st) as u64,
+                        ExpertMode::Demand => 4 * max_region_bytes as u64,
                         ExpertMode::Resident => 0,
                     }),
-                kv_pool: crate::ram::kv_pool_bytes(
-                    cfg.kv_lora as u64,
-                    cfg.qk_rope as u64,
-                    cfg.n_layers as u64,
-                    crate::ram::DEFAULT_PROJECTED_CTX,
-                ),
-                buffered_reads: demand_experts || !direct_enabled(),
+                kv_pool,
+                buffered_reads: demand_experts || !direct,
             });
             let avail = mem_available_bytes();
             eprintln!("{}", crate::ram::summary(&proj, avail));
@@ -4808,9 +5088,80 @@ impl Model {
             .map_or(0, |plan| plan.working_bytes as usize);
         let layer_stream = layer_plan.map(|plan| LayerStream::new(plan, &st));
         let mut layers = if layer_stream.is_none() {
-            (0..cfg.n_layers as usize)
-                .map(|i| load_layer(&weights, i, &cfg, stream_experts))
-                .collect::<Result<Vec<_>, _>>()?
+            let n_layers = cfg.n_layers.max(0) as usize;
+            if n_layers <= 1 {
+                (0..n_layers)
+                    .map(|i| load_layer(&weights, i, &cfg, stream_experts))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                // Sort load dispatch by (file_idx, offset) so parallel readers
+                // sweep shards sequentially, then place each layer back at its
+                // exact index.
+                let mut order: Vec<usize> = (0..n_layers).collect();
+                order.sort_by_key(|&i| {
+                    headers
+                        .layer_first_loc
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .unwrap_or((usize::MAX, u64::MAX))
+                });
+                let cap = if avail_at_boot > 0 && avail_at_boot < (8 << 30) {
+                    4
+                } else {
+                    8
+                };
+                let n_workers = peregrine_par::par_workers().min(n_layers).clamp(1, cap);
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let failed = std::sync::atomic::AtomicBool::new(false);
+                let slots: Mutex<Vec<Option<LayerW>>> =
+                    Mutex::new((0..n_layers).map(|_| None).collect());
+                let first_err: Mutex<Option<Error>> = Mutex::new(None);
+                let order_ref = &order;
+                let weights_ref = &weights;
+                let cfg_ref = &cfg;
+                std::thread::scope(|scope| {
+                    for _ in 0..n_workers {
+                        let next = &next;
+                        let failed = &failed;
+                        let slots = &slots;
+                        let first_err = &first_err;
+                        scope.spawn(move || loop {
+                            if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&li) = order_ref.get(pos) else {
+                                break;
+                            };
+                            match load_layer(weights_ref, li, cfg_ref, stream_experts) {
+                                Ok(lw) => {
+                                    slots.lock()[li] = Some(lw);
+                                }
+                                Err(e) => {
+                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    let mut slot = first_err.lock();
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                if let Some(e) = first_err.into_inner() {
+                    return Err(e);
+                }
+                slots
+                    .into_inner()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, lw)| {
+                        lw.ok_or_else(|| Error::Format(format!("layer {i} failed to load")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
         } else {
             Vec::new()
         };
@@ -4819,11 +5170,7 @@ impl Model {
             .map(|_| LayerKv::with_dtype(kvl, qkr, kv_dtype()))
             .collect();
         let gdn: Vec<Option<GdnState>> = (0..cfg.n_layers as usize)
-            .map(|i| {
-                (matches!(cfg.arch, Arch::HybridGdn | Arch::Glm5Next | Arch::Qwen4Exp)
-                    && !cfg.full_attn.get(i).copied().unwrap_or(true))
-                .then(|| GdnState::new(&cfg))
-            })
+            .map(|i| layer_is_recurrent(&cfg, i).then(|| GdnState::new(&cfg)))
             .collect();
         // The concurrent MoE lane needs its own ring, set up once, so a layer's
         // experts stream while the CPU pool computes. Only in streaming mode.
@@ -4891,15 +5238,8 @@ impl Model {
         // the 0.6%-reuse expert reads. Only when streaming AND the shards actually
         // opened O_DIRECT fds. Size each reactor's aligned slab pool to the largest
         // expert region (Strategy A: 2 buffers in flight ≈ 2×19 MB).
-        let want_direct = force_direct.unwrap_or_else(direct_enabled) && concurrent_experts;
-        // O_DIRECT needs block-aligned buffers, which only the ring path has; the
-        // pread engine would take `EINVAL` on every read. Report the reason
-        // rather than the outcome, because "requested but unavailable" on a host
-        // whose disk is perfectly capable of O_DIRECT is a confusing thing to
-        // read in a log.
-        let direct =
-            want_direct && st.has_any_direct() && crate::concurrent::engine_supports_direct();
-        if want_direct {
+        let want_direct_moe = want_direct && concurrent_experts;
+        if want_direct_moe {
             let why = if direct {
                 "enabled"
             } else if !crate::concurrent::engine_supports_direct() {
@@ -4910,9 +5250,8 @@ impl Model {
             eprintln!("peregrine: O_DIRECT streaming {why}");
         }
         if direct {
-            let cap = max_expert_region_bytes(&st);
             for r in &io_reactors {
-                r.lock().configure_slab(cap, 2);
+                r.lock().configure_slab(max_region_bytes, 2);
             }
         }
         // Warm tier: bound the RAM cache to an explicit budget (tests) or, when
@@ -4932,7 +5271,7 @@ impl Model {
             // resident model), so batched prefill/decode can't OOM. This is the peak-RAM
             // auto-budget; bounding the per-read allocation churn itself is the slab arena.
             let budget = if stream_experts && requested > 0 {
-                let per_expert = 4 * max_expert_region_bytes(&st);
+                let per_expert = 4 * max_region_bytes;
                 let reserve = stream_transient_reserve(io_reactors.len(), workers, per_expert)
                     .saturating_add(layer_reserve);
                 let avail = mem_available_bytes();
@@ -4971,7 +5310,13 @@ impl Model {
                 // fatal is what stopped this engine loading at all on a host
                 // with no io_uring, since each lane wants its own ring.
                 let pool = if crate::concurrent::engine_needs_rings() {
-                    match spawn_prefetch_pool(cache, &st, direct, prefetch_lanes(), &sweep) {
+                    match spawn_prefetch_pool(
+                        cache,
+                        max_region_bytes,
+                        direct,
+                        prefetch_lanes(),
+                        &sweep,
+                    ) {
                         Ok(p) => Some(p),
                         Err(e) => {
                             peregrine_io::note_advisory_err(
@@ -5341,15 +5686,7 @@ impl Model {
             .then(|| crate::mtp::MtpPins::new(cfg.n_layers as usize, cfg.n_experts as usize));
         let model_n_layers = cfg.n_layers as usize; // read before `cfg` moves into the struct
         let model_topk = cfg.topk.max(1) as usize; // likewise
-                                                   // Resolve every routed expert's location and quantized format once, while
-                                                   // `st` and `cfg` are still borrowable. Only worth it when experts stream:
-                                                   // a resident model never consults it. See `ExpertIndex` for why this is
-                                                   // not done lazily per request.
-        let expert_index = if concurrent_experts {
-            Some(crate::concurrent::ExpertIndex::build(&st, &cfg))
-        } else {
-            None
-        };
+        // `expert_index` was built and checked once before the RAM preflight.
         // One token's routed working set, and therefore which of capacity or
         // policy binds on this deployment. Reported because an operator cannot
         // otherwise tell which side of the threshold they are on, and the two
@@ -5558,14 +5895,12 @@ impl Model {
         // it re-explores every shape before trusting a restored winner
         // (`WmmaTuner::select`).
         model.try_load_kernel_tuning(dir);
-        // Storage-tier seed: prefetch-warm the offline-planned RAM tier so the
-        // co-firing communities the planner placed in RAM are resident before
-        // the first token. Best-effort; bounded; `COLI_TIER_SEED=0` disables.
-        model.try_seed_tiers(dir);
-        // Compiled execution plan (plan.json from `compile-plan`) — a single
-        // profile-guided artifact bundling all of the above; applied last so a
-        // plan wins over the standalone files.
-        model.try_load_plan(dir);
+        // Compiled execution plan (plan.json from `compile-plan`) — applied last
+        // so a plan wins over standalone files. Only fall back to standalone
+        // `tiers.json` if the plan did not supply `tiers`, avoiding double enqueue.
+        if !model.try_load_plan(dir) {
+            model.try_seed_tiers(dir);
+        }
         // Wire the trunk (`COLI_MLOCK=1`). Here specifically, and the position is the
         // feature: every resident weight is loaded by now, and the warm cache has not
         // filled yet, so `mlockall(MCL_CURRENT)` pins exactly the part that must never
@@ -5604,9 +5939,9 @@ impl Model {
     /// ("profile-guided execution planning"). Parts are individually optional;
     /// each goes through the same validation as its standalone file. Applied
     /// after the standalone artifacts, so a plan wins where both exist.
-    fn try_load_plan(&mut self, dir: &std::path::Path) {
+    fn try_load_plan(&mut self, dir: &std::path::Path) -> bool {
         let Some(v) = read_optional_artifact(dir, "plan.json") else {
-            return;
+            return false;
         };
         let tag = config_tag(&self.cfg);
         if let Some(av) = v.get("automaton") {
@@ -5642,9 +5977,11 @@ impl Model {
                 }
             }
         }
-        if let Some(tv) = v.get("tiers") {
+        if let Some(tv) = v.get("tiers").filter(|tv| !tv.is_null()) {
             self.seed_tiers_from_value(tv);
+            return true;
         }
+        false
     }
 
     /// Read `<dir>/tiers.json` (from the galactic pass) and enqueue prefetch
@@ -5693,14 +6030,10 @@ impl Model {
                 Err(e) => peregrine_io::note_advisory_err("tier-seed prefetch resolve", &e),
             }
         }
-        if !items.is_empty()
-            && pool
-                .lane(0)
-                .tx
-                .send(PrefetchMsg::Warm(items, u64::MAX))
-                .is_err()
-        {
-            peregrine_io::note_advisory_err("prefetch warm dispatch", &"prefetch lane is down");
+        if !items.is_empty() {
+            if let Err(e) = pool.lane(0).tx.try_send(PrefetchMsg::Warm(items, u64::MAX)) {
+                peregrine_io::note_advisory_err("tier-seed prefetch warm dispatch", &e);
+            }
         }
     }
 
@@ -6041,6 +6374,168 @@ impl Model {
         })
     }
 
+    /// Live warm-cache hit rate in `[0.0, 1.0]` for speculative cost gating:
+    /// `1.0` in resident mode (no SSD miss penalty), `0.0` when streaming with
+    /// an empty cold cache before the first lookup.
+    pub(crate) fn live_cache_hit_rate(&self) -> f32 {
+        match &self.ecache {
+            Some(cache) => {
+                let c = cache.lock();
+                let total = c.hits.saturating_add(c.total_misses());
+                if total == 0 {
+                    0.0
+                } else {
+                    c.hits as f32 / total as f32
+                }
+            }
+            None => 1.0,
+        }
+    }
+
+    /// Export a validated `(kv, gdn_state)` [`PrefixCheckpoint`] for `seq` at
+    /// `tokens` so warm multi-turn prefills can skip recomputation token-exact
+    /// on both pure-KV and recurrent (`HybridGdn`/`Glm5Next`) architectures.
+    pub fn export_prefix_checkpoint(
+        &self,
+        seq: &SeqKv,
+        tokens: &[i32],
+    ) -> Result<PrefixCheckpoint, Error> {
+        let n_layers = self.cfg.n_layers.max(0) as usize;
+        if seq.layers.len() != n_layers || seq.gdn.len() != n_layers {
+            return Err(Error::Format(format!(
+                "prefix checkpoint export: seq has ({} kv, {} gdn) layers, model has {n_layers}",
+                seq.layers.len(),
+                seq.gdn.len()
+            )));
+        }
+        let n = tokens.len();
+        let dtype = seq.layers.first().map_or_else(kv_dtype, LayerKv::dtype);
+        let mut kv_layers = Vec::with_capacity(n_layers);
+        let mut gdn = Vec::with_capacity(n_layers);
+        for li in 0..n_layers {
+            let k = &seq.layers[li];
+            if k.dtype() != dtype {
+                return Err(Error::Format(format!(
+                    "prefix checkpoint export: layer {li} has dtype {:?}, expected {dtype:?}",
+                    k.dtype()
+                )));
+            }
+            if layer_is_recurrent(&self.cfg, li) {
+                let st = seq.gdn[li].as_ref().ok_or_else(|| {
+                    Error::Format(format!(
+                        "prefix checkpoint export: recurrent layer {li} is missing GDN state"
+                    ))
+                })?;
+                if st.len != n {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint export: layer {li} GDN state length {} != token count {n}",
+                        st.len
+                    )));
+                }
+                if !k.is_empty() {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint export: recurrent layer {li} unexpectedly holds {} KV rows",
+                        k.len()
+                    )));
+                }
+                kv_layers.push(KvLayerExport {
+                    lc: Vec::new(),
+                    rc: Vec::new(),
+                    ix: Vec::new(),
+                    ix_width: 0,
+                });
+                gdn.push(Some(st.snapshot()));
+            } else {
+                if seq.gdn[li].is_some() {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint export: KV layer {li} unexpectedly carries GDN state"
+                    )));
+                }
+                if k.len() != n {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint export: layer {li} KV length {} != token count {n}",
+                        k.len()
+                    )));
+                }
+                kv_layers.push(export_layer_kv(k, n));
+                gdn.push(None);
+            }
+        }
+        Ok(PrefixCheckpoint {
+            arch: self.cfg.arch,
+            dtype,
+            tokens: tokens.to_vec(),
+            kv: KvExport {
+                n,
+                layers: kv_layers,
+            },
+            gdn,
+        })
+    }
+
+    /// Validate and rebuild a [`SeqKv`] from a [`PrefixCheckpoint`] exported by
+    /// this model architecture.
+    pub fn import_prefix_checkpoint(&self, ckpt: &PrefixCheckpoint) -> Result<SeqKv, Error> {
+        if ckpt.arch != self.cfg.arch {
+            return Err(Error::Format(format!(
+                "prefix checkpoint import: arch {:?} does not match model {:?}",
+                ckpt.arch, self.cfg.arch
+            )));
+        }
+        let n_layers = self.cfg.n_layers.max(0) as usize;
+        if ckpt.kv.layers.len() != n_layers || ckpt.gdn.len() != n_layers {
+            return Err(Error::Format(format!(
+                "prefix checkpoint import: checkpoint has ({} kv, {} gdn) layers, model has {n_layers}",
+                ckpt.kv.layers.len(),
+                ckpt.gdn.len()
+            )));
+        }
+        let n = ckpt.tokens.len();
+        if ckpt.kv.n != n {
+            return Err(Error::Format(format!(
+                "prefix checkpoint import: kv.n {} does not match token count {n}",
+                ckpt.kv.n
+            )));
+        }
+        let (kvl, qkr) = (self.cfg.kv_row_a() as usize, self.cfg.kv_row_b() as usize);
+        let mut seq = SeqKv::with_dtype(&self.cfg, ckpt.dtype);
+        for li in 0..n_layers {
+            let le = &ckpt.kv.layers[li];
+            if layer_is_recurrent(&self.cfg, li) {
+                let snap = ckpt.gdn[li].as_ref().ok_or_else(|| {
+                    Error::Format(format!(
+                        "prefix checkpoint import: recurrent layer {li} is missing GDN snapshot"
+                    ))
+                })?;
+                if !le.lc.is_empty() || !le.rc.is_empty() || !le.ix.is_empty() || le.ix_width != 0 {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint import: recurrent layer {li} unexpectedly carries KV data"
+                    )));
+                }
+                let st = seq.gdn[li].as_mut().ok_or_else(|| {
+                    Error::Format(format!(
+                        "prefix checkpoint import: model layer {li} has no GDN state slot"
+                    ))
+                })?;
+                st.restore(snap)?;
+                if st.len != n {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint import: layer {li} GDN snapshot length {} != token count {n}",
+                        st.len
+                    )));
+                }
+            } else {
+                if ckpt.gdn[li].is_some() {
+                    return Err(Error::Format(format!(
+                        "prefix checkpoint import: KV layer {li} unexpectedly carries GDN snapshot"
+                    )));
+                }
+                import_layer_kv(&mut seq.layers[li], le, n, kvl, qkr)?;
+            }
+        }
+        Ok(seq)
+    }
+
     /// Disk reads the warm tier has attributed to `layer` so far (for the
     /// prefetch test, which isolates the effect on one layer).
     pub fn ecache_disk_reads_for_layer(&self, layer: usize) -> Option<u64> {
@@ -6306,14 +6801,10 @@ impl Model {
                 }
             }
         }
-        if !items.is_empty()
-            && pool
-                .lane(0)
-                .tx
-                .send(PrefetchMsg::Warm(items, u64::MAX))
-                .is_err()
-        {
-            peregrine_io::note_advisory_err("prefetch warm dispatch", &"prefetch lane is down");
+        if !items.is_empty() {
+            if let Err(e) = pool.lane(0).tx.try_send(PrefetchMsg::Warm(items, u64::MAX)) {
+                peregrine_io::note_advisory_err("warm-list prefetch warm dispatch", &e);
+            }
         }
     }
 
@@ -6452,14 +6943,10 @@ impl Model {
                 Err(err) => peregrine_io::note_advisory_err("mtp pin prefetch resolve", &err),
             }
         }
-        if !items.is_empty()
-            && pool
-                .lane(0)
-                .tx
-                .send(PrefetchMsg::Warm(items, u64::MAX))
-                .is_err()
-        {
-            peregrine_io::note_advisory_err("mtp pin warm dispatch", &"prefetch lane is down");
+        if !items.is_empty() {
+            if let Err(e) = pool.lane(0).tx.try_send(PrefetchMsg::Warm(items, u64::MAX)) {
+                peregrine_io::note_advisory_err("mtp pin warm dispatch", &e);
+            }
         }
     }
 
@@ -7925,7 +8412,7 @@ impl Model {
                     gpu: gpu.as_ref(),
                     st,
                     cfg,
-                    expert_index: None,
+                    expert_index: expert_index.as_ref(),
                     sweep,
                 }),
                 _ => None,
@@ -8187,6 +8674,11 @@ impl Model {
         let n_layers = self.cfg.n_layers as usize;
         let k = crate::rlm::rlm_layers().min(n_layers);
         let start = n_layers - k;
+        if self.gdn[start..].iter().any(Option::is_some) {
+            return Err(Error::Format(
+                "RLM recursive replay is not supported on a recurrent architecture (missing pre-token GDN snapshot)".into(),
+            ));
+        }
         let d = self.cfg.hidden as usize;
         let eps = self.cfg.eps;
         // Fresh local KV per replay layer — **not** `LayerKv::new()`, but
@@ -8357,6 +8849,27 @@ impl Model {
         seq: &mut SeqKv,
         pos_base: usize,
     ) -> Result<Vec<f32>, Error> {
+        self.forward_prefill_seq_inner(tokens, seq, pos_base, false)
+    }
+
+    /// Like [`Self::forward_prefill_seq`], but projects `lm_head` only for the
+    /// final prompt token (`[1, vocab]`), skipping dead logits on positions `0..S-1`.
+    pub fn forward_prefill_seq_last(
+        &self,
+        tokens: &[i32],
+        seq: &mut SeqKv,
+        pos_base: usize,
+    ) -> Result<Vec<f32>, Error> {
+        self.forward_prefill_seq_inner(tokens, seq, pos_base, true)
+    }
+
+    fn forward_prefill_seq_inner(
+        &self,
+        tokens: &[i32],
+        seq: &mut SeqKv,
+        pos_base: usize,
+        last_only: bool,
+    ) -> Result<Vec<f32>, Error> {
         let s_n = tokens.len();
         let d = self.cfg.hidden as usize;
         let eps = self.cfg.eps;
@@ -8396,8 +8909,16 @@ impl Model {
         if hc > 1 {
             x = collapse_hc_streams(&x, s_n, d, hc);
         }
-        let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
-        project_logits(&self.lm_head, &xf, s_n, "forward_prefill_seq")
+        if last_only {
+            if s_n == 0 {
+                return Ok(Vec::new());
+            }
+            let xf = rmsnorm_rows(&x[(s_n - 1) * d..s_n * d], &self.final_norm, 1, d, eps);
+            project_logits(&self.lm_head, &xf, 1, "forward_prefill_seq")
+        } else {
+            let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
+            project_logits(&self.lm_head, &xf, s_n, "forward_prefill_seq")
+        }
     }
 
     /// Batched decode step over B **independent sequences** (one new token each):
@@ -8479,6 +9000,11 @@ impl Model {
                 seqs.len(),
                 pos_of.len()
             )));
+        }
+        if !self.spec_reject_is_kv_only() || seqs.iter().any(|s| s.has_recurrent_state()) {
+            return Err(Error::Format(
+                "verify_drafts_batched does not support recurrent (GDN/KDA) state without rollback".into(),
+            ));
         }
         // Row layout: sequence `s` owns `1 + drafts[s].len()` consecutive rows.
         let mut tokens: Vec<i32> = Vec::new();
@@ -8616,7 +9142,7 @@ impl Model {
                 self.cfg.arch
             )));
         }
-        self.forward_rows_tree_inner(tokens, owner, seqs, pos_of, Some(tree), None)
+        self.forward_rows_tree_inner(tokens, owner, seqs, pos_of, Some(tree), None, false)
     }
 
     /// [`Self::forward_tree_rows`] with per-row routing histories and the
@@ -8642,7 +9168,7 @@ impl Model {
                 self.cfg.arch
             )));
         }
-        self.forward_rows_tree_inner(tokens, owner, seqs, pos_of, Some(tree), histories)
+        self.forward_rows_tree_inner(tokens, owner, seqs, pos_of, Some(tree), histories, false)
     }
 
     /// Shared body of the two forms above: `(logits, pre-final-norm hidden)`.
@@ -8654,7 +9180,7 @@ impl Model {
         pos_of: &[usize],
         histories: Option<&[&Mutex<RouteHistory>]>,
     ) -> Result<(Vec<f32>, Vec<f32>), Error> {
-        self.forward_rows_tree_inner(tokens, owner, seqs, pos_of, None, histories)
+        self.forward_rows_tree_inner(tokens, owner, seqs, pos_of, None, histories, false)
     }
 
     /// [`Self::forward_rows_inner`] with the optional tree layout. `None` for
@@ -8667,6 +9193,7 @@ impl Model {
         pos_of: &[usize],
         tree: Option<crate::tree::TreeRows<'_>>,
         histories: Option<&[&Mutex<RouteHistory>]>,
+        last_only: bool,
     ) -> Result<(Vec<f32>, Vec<f32>), Error> {
         // Qwen4Exp serves single-stream only for now: its per-sequence GDN/PLE
         // recurrence and stream-form residuals have no batched counterpart yet.
@@ -8818,8 +9345,13 @@ impl Model {
         if hc > 1 {
             x = collapse_hc_streams(&x, s_n, d, hc);
         }
-        let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
-        let logits = project_logits(&self.lm_head, &xf, s_n, "forward_rows_tree_inner")?;
+        let logits = if last_only && s_n > 0 {
+            let xf = rmsnorm_rows(&x[(s_n - 1) * d..s_n * d], &self.final_norm, 1, d, eps);
+            project_logits(&self.lm_head, &xf, 1, "forward_rows_tree_inner")?
+        } else {
+            let xf = rmsnorm_rows(&x, &self.final_norm, s_n, d, eps);
+            project_logits(&self.lm_head, &xf, s_n, "forward_rows_tree_inner")?
+        };
         Ok((logits, x))
     }
 
@@ -8893,23 +9425,22 @@ impl Model {
             return Ok(Vec::new());
         }
         self.reset();
-        let vocab = self.cfg.vocab as usize;
         let d = self.cfg.hidden as usize;
         let eps = self.cfg.eps;
 
         // Inline forward+head without `forward_step` so we keep the pre-final-norm
-        // hidden (`h_last`) in hand for RLM recursion. `forward_step` stays
-        // unchanged — same algebra, bit-identical.
+        // hidden (`h_last`) in hand for RLM recursion, and project `lm_head` only
+        // for the last prompt token (saves P-1 dead rows).
+        let plen = prompt.len();
         let mut x_all = self.forward_hidden(prompt, 0)?;
-        let xf = rmsnorm_rows(&x_all, &self.final_norm, prompt.len(), d, eps);
-        let logits = project_logits(&self.lm_head, &xf, prompt.len(), "generate prefill")?;
-        let mut h_last = x_all[(prompt.len() - 1) * d..prompt.len() * d].to_vec();
-        let mut lg = logits[(prompt.len() - 1) * vocab..prompt.len() * vocab].to_vec();
+        let mut h_last = x_all[(plen - 1) * d..plen * d].to_vec();
+        let xf = rmsnorm_rows(&h_last, &self.final_norm, 1, d, eps);
+        let mut lg = project_logits(&self.lm_head, &xf, 1, "generate prefill")?;
         // RLM refinement loop: each pass refines `h_last` and recomputes the head.
         // `should_recurse` returns `false` for the whole call site when `COLI_RLM`
         // is unset, so the block below is the bit-identical pass-0 logits sample.
         while self.rlm.should_recurse(&lg, sampler.temp) {
-            self.forward_hidden_recursive(&mut h_last, 1, prompt.len() - 1)?;
+            self.forward_hidden_recursive(&mut h_last, 1, plen - 1)?;
             let xf2 = rmsnorm_rows(&h_last, &self.final_norm, 1, d, eps);
             lg = project_logits(&self.lm_head, &xf2, 1, "generate recursive")?;
         }
@@ -8923,7 +9454,7 @@ impl Model {
             return Ok(out);
         }
         for step in 1..n_new {
-            let pos = prompt.len() + step - 1; // first decode attends at prompt.len()
+            let pos = plen + step - 1; // first decode attends at prompt.len()
                                                // RLM: reset per-token recursion at the start of each step.
             self.rlm.reset();
             // Forward to last-layer hidden with the single next token.
@@ -9157,7 +9688,7 @@ impl Model {
             expert_index: expert_index.as_ref(),
             fd_devices: None, // drafts keep the blind claim cursor, like the rest of their tuning
         };
-        let mut kv = LayerKv::new(kvl, qkr);
+        let mut kv = LayerKv::with_dtype(kvl, qkr, kv_dtype());
         let mut h = hlast.to_vec(); // pre-final-norm hidden
         let mut tok = next_tok;
         let mut draft = Vec::with_capacity(g_draft);
@@ -9339,7 +9870,9 @@ impl Model {
             fd_devices: None,
         };
 
-        let mut kvs: Vec<LayerKv> = (0..b).map(|_| LayerKv::new(kvl, qkr)).collect();
+        let mut kvs: Vec<LayerKv> = (0..b)
+            .map(|_| LayerKv::with_dtype(kvl, qkr, kv_dtype()))
+            .collect();
         let mut hs: Vec<Vec<f32>> = hlast.iter().map(|h| h.to_vec()).collect();
         let mut toks: Vec<i32> = next_tok.to_vec();
         // Ascending and only ever shrinking, which is what lets the cache
@@ -9347,36 +9880,38 @@ impl Model {
         let mut active: Vec<usize> = (0..b)
             .filter(|&i| !hlast[i].is_empty() && g_of[i] > 0)
             .collect();
+        let mut erow = vec![0f32; d];
+        let mut e = vec![0f32; d];
+        let mut hn = vec![0f32; d];
+        let mut hc = vec![0f32; d];
+        let mut cats = Vec::with_capacity(active.len() * 2 * d);
 
         for g in 0..g_draft {
             if active.is_empty() {
                 break;
             }
-            // One row per still-drafting sequence: norm(embed(tok)) concatenated
-            // with the normed incoming hidden, projected by `eh_proj`.
-            let mut hx: Vec<f32> = Vec::with_capacity(active.len() * d);
+            // One batched `eh_proj` across all still-drafting sequences:
+            // norm(embed(tok)) concatenated with the normed incoming hidden.
+            let n_act = active.len();
+            cats.clear();
+            cats.reserve(n_act * 2 * d);
             for &i in &active {
                 let tid = (toks[i].max(0) as usize).min(vocab.saturating_sub(1));
-                let mut erow = vec![0f32; d];
                 embed.dequant_row_into(tid, &mut erow);
-                let mut e = vec![0f32; d];
                 rmsnorm(&mut e, &erow, &mtp.enorm, eps);
                 // g == 0 carries the main model's pre-final-norm hidden, which
                 // has to be normed once here; later steps carry a previous MTP
-                // layer output and are used directly. Norming twice is not an
-                // error, just quietly worse drafts and an acceptance rate that
-                // reads as "MTP does not help here".
+                // layer output and are used directly.
                 if g == 0 {
-                    let hc = hs[i].clone();
+                    hc.clear();
+                    hc.extend_from_slice(&hs[i]);
                     rmsnorm(&mut hs[i], &hc, final_norm, eps);
                 }
-                let mut hn = vec![0f32; d];
                 rmsnorm(&mut hn, &hs[i], &mtp.hnorm, eps);
-                let mut cat = e;
-                cat.extend_from_slice(&hn);
-                hx.extend_from_slice(&mtp.eh_proj.apply_vec(&cat, 1));
+                cats.extend_from_slice(&e);
+                cats.extend_from_slice(&hn);
             }
-            let n_act = active.len();
+            let mut hx = mtp.eh_proj.apply_vec(&cats, n_act);
             let owner: Vec<usize> = (0..n_act).collect();
             let pos_of: Vec<usize> = vec![g; n_act];
             {
@@ -9413,7 +9948,8 @@ impl Model {
                 out[i].push(t2);
                 toks[i] = t2;
                 if let Some(h) = hx.get(r * d..(r + 1) * d) {
-                    hs[i] = h.to_vec();
+                    hs[i].clear();
+                    hs[i].extend_from_slice(h);
                 }
                 // Leave once this sequence has its own requested depth.
                 if out[i].len() < g_of[i] {
@@ -9439,10 +9975,24 @@ impl Model {
         n_new: usize,
         g_draft: usize,
     ) -> Result<Vec<i32>, Error> {
+        self.generate_speculative_with_sam(prompt, n_new, g_draft, spec_sam_enabled())
+    }
+
+    /// Like [`Self::generate_speculative`], with explicit opt-in for
+    /// [`crate::ngram::SuffixAutomaton`] drafting gated by
+    /// [`crate::ngram::DraftCostGuard`] against the live warm-cache hit rate.
+    /// Always strictly greedy-verified (token-exact with [`Self::generate`]).
+    pub fn generate_speculative_with_sam(
+        &mut self,
+        prompt: &[i32],
+        n_new: usize,
+        g_draft: usize,
+        use_sam: bool,
+    ) -> Result<Vec<i32>, Error> {
         if prompt.is_empty() || n_new == 0 {
             return Ok(Vec::new());
         }
-        if self.mtp.is_none() || g_draft == 0 {
+        if (self.mtp.is_none() && !use_sam) || g_draft == 0 {
             let mut greedy = Sampler::new(0.0, 0.9, 1);
             return self.generate(prompt, n_new, &mut greedy);
         }
@@ -9463,14 +10013,36 @@ impl Model {
         let vocab = self.cfg.vocab as usize;
         let plen = prompt.len();
 
-        // prefill
+        let mut sam: Option<crate::ngram::SuffixAutomaton> =
+            use_sam.then(crate::ngram::SuffixAutomaton::new);
+        let mut hist_u32: Vec<u32> = if use_sam {
+            Vec::with_capacity(plen.saturating_add(n_new))
+        } else {
+            Vec::new()
+        };
+        if let Some(sam_state) = sam.as_mut() {
+            for &tok in prompt {
+                if tok >= 0 {
+                    let u = tok as u32;
+                    sam_state.push(u);
+                    hist_u32.push(u);
+                } else {
+                    sam_state.reset();
+                    hist_u32.clear();
+                }
+            }
+        }
+        let cost_guard = crate::ngram::DraftCostGuard::default();
+        let mut accept_ewma = 0.75f32;
+
+        // prefill: project `lm_head` only for the final prompt token (saves P-1 dead rows)
         let x = self.forward_hidden(prompt, 0)?;
         let mut hlast = x[(plen - 1) * d..plen * d].to_vec();
         let logits = {
-            let xf = rmsnorm_rows(&x, &self.final_norm, plen, d, eps);
-            project_logits(&self.lm_head, &xf, plen, "generate_speculative prefill")?
+            let xf = rmsnorm_rows(&hlast, &self.final_norm, 1, d, eps);
+            project_logits(&self.lm_head, &xf, 1, "generate_speculative prefill")?
         };
-        let mut next = crate::sample::argmax(&logits[(plen - 1) * vocab..plen * vocab]) as i32;
+        let mut next = crate::sample::argmax(&logits) as i32;
 
         let mut out: Vec<i32> = Vec::new();
         let mut pos = plen;
@@ -9480,11 +10052,37 @@ impl Model {
             let g_want = g_draft.min(budget.saturating_sub(1));
             // No confidence floor here: the serve engine resolves
             // `COLI_SPEC_CONF`; this single-sequence path keeps the historical
-            // fixed depth so its output-identity contract stays trivially true.
-            let draft = if g_want > 0 {
-                self.mtp_draft(next, g_want, &hlast, 0.0)?
-            } else {
+            // fixed depth when `use_sam` is false.
+            let draft = if g_want == 0 {
                 Vec::new()
+            } else if let Some(sam_state) = sam.as_ref() {
+                let capped_g =
+                    cost_guard.recommend_depth(accept_ewma, self.live_cache_hit_rate(), g_want);
+                if capped_g == 0 {
+                    Vec::new()
+                } else {
+                    let sam_toks: Vec<i32> = if next >= 0 {
+                        sam_state
+                            .draft_after_with_meta(&hist_u32, next as u32, capped_g)
+                            .tokens
+                            .into_iter()
+                            .filter_map(|t| {
+                                (t < vocab as u32 && t <= i32::MAX as u32).then_some(t as i32)
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    if !sam_toks.is_empty() {
+                        sam_toks
+                    } else if self.mtp.is_some() {
+                        self.mtp_draft(next, capped_g, &hlast, 0.0)?
+                    } else {
+                        Vec::new()
+                    }
+                }
+            } else {
+                self.mtp_draft(next, g_want, &hlast, 0.0)?
             };
             let g = draft.len();
 
@@ -9517,6 +10115,22 @@ impl Model {
                     break;
                 }
             }
+            if let Some(sam_state) = sam.as_mut() {
+                if g > 0 {
+                    let obs = k as f32 / g as f32;
+                    accept_ewma = 0.7 * accept_ewma + 0.3 * obs;
+                }
+                for &tok in std::iter::once(&next).chain(&draft[..k]) {
+                    if tok >= 0 {
+                        let u = tok as u32;
+                        sam_state.push(u);
+                        hist_u32.push(u);
+                    } else {
+                        sam_state.reset();
+                        hist_u32.clear();
+                    }
+                }
+            }
             // the model's prediction at position k is the next token to process.
             // (Recomputed after the RLM refinement below if the controller
             // requested extra passes; the logits/route history is held to the
@@ -9540,14 +10154,24 @@ impl Model {
             // Bit-identical to plain `generate_speculative` when `COLI_RLM`
             // unset: `should_recurse` returns `false` for the whole loop.
             self.rlm.reset();
-            let mut lb_k = logits_b[k * vocab..(k + 1) * vocab].to_vec();
-            while self.rlm.should_recurse(&lb_k, 0.0) {
+            let mut lb_k_owned: Option<Vec<f32>> = None;
+            loop {
+                let cur = lb_k_owned
+                    .as_deref()
+                    .map_or(&logits_b[k * vocab..(k + 1) * vocab], |v| &v[..vocab]);
+                if !self.rlm.should_recurse(cur, 0.0) {
+                    break;
+                }
                 self.forward_hidden_recursive(&mut hlast, 1, pos + k)?;
                 let xf2 = rmsnorm_rows(&hlast, &self.final_norm, 1, d, eps);
-                let lg2 = project_logits(&self.lm_head, &xf2, 1, "generate_speculative recursive")?;
-                lb_k = lg2[..vocab].to_vec();
+                let lg2 =
+                    project_logits(&self.lm_head, &xf2, 1, "generate_speculative recursive")?;
+                lb_k_owned = Some(lg2);
             }
-            next = crate::sample::argmax(&lb_k) as i32;
+            let lb_k = lb_k_owned
+                .as_deref()
+                .map_or(&logits_b[k * vocab..(k + 1) * vocab], |v| &v[..vocab]);
+            next = crate::sample::argmax(lb_k) as i32;
             // committed this round: `next` (already emitted) + k accepted drafts
             let committed = 1 + k;
             self.truncate_kv(pos + committed);
@@ -14358,6 +14982,352 @@ mod tests {
         );
         assert!(sep.control >= 0.0 && sep.best_real >= 0.0);
         assert!(!sep.verdict().is_empty());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn forward_prefill_seq_last_matches_full_prefill_last_row() -> Result<(), Error> {
+        let dir = std::env::temp_dir().join(format!("peregrine_last_row_{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        crate::testkit::build_tiny_model(&dir)?;
+        let mut m = Model::load(&dir)?;
+        let prompt = [1i32, 3, 2, 4, 1];
+        let vocab = m.cfg.vocab as usize;
+
+        let mut kv_full = SeqKv::new(&m.cfg);
+        let full = m.forward_prefill_seq(&prompt, &mut kv_full, 0)?;
+        let mut kv_last = SeqKv::new(&m.cfg);
+        let last = m.forward_prefill_seq_last(&prompt, &mut kv_last, 0)?;
+        assert_eq!(last.len(), vocab);
+        let want = &full[(prompt.len() - 1) * vocab..prompt.len() * vocab];
+        assert_eq!(
+            last.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "last-row-only prefill logits must be bit-identical to full prefill's last row"
+        );
+        // Empty prompt returns empty logits cleanly.
+        assert!(m.forward_prefill_seq_last(&[], &mut kv_last, prompt.len())?.is_empty());
+
+        // `generate` and `generate_speculative` (which now project only the last
+        // prompt row) must still pick the exact same first token as full prefill.
+        let expected_first = crate::sample::argmax(want) as i32;
+        let gen = m.generate(&prompt, 1, &mut Sampler::new(0.0, 0.9, 1))?;
+        assert_eq!(gen, vec![expected_first]);
+        let spec = m.generate_speculative(&prompt, 1, 2)?;
+        assert_eq!(spec, vec![expected_first]);
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn layer_stream_rejects_qwen4_and_step5() -> Result<(), Error> {
+        let base = std::env::temp_dir().join(format!("peregrine_ls_guard_{}", std::process::id()));
+        if base.exists() {
+            std::fs::remove_dir_all(&base)?;
+        }
+        let qwen_dir = base.join("qwen4");
+        crate::testkit::build_tiny_qwen4_model(&qwen_dir, 0x4141)?;
+        let qwen_res = Model::load_with_layer_window(&qwen_dir, None, None, None, 1);
+        assert!(qwen_res.is_err(), "Qwen4Exp must reject COLI_LAYER_STREAM > 0");
+        let step5_dir = base.join("step5");
+        crate::testkit::build_tiny_step5_model(&step5_dir, 0x57E5)?;
+        let step5_res = Model::load_with_layer_window(&step5_dir, None, None, None, 1);
+        assert!(step5_res.is_err(), "Step5 must reject COLI_LAYER_STREAM > 0");
+        std::fs::remove_dir_all(&base)?;
+        Ok(())
+    }
+
+    #[test]
+    fn verify_drafts_batched_rejects_recurrent_arch() -> Result<(), Error> {
+        let dir =
+            std::env::temp_dir().join(format!("peregrine_verify_gdn_{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        crate::testkit::build_tiny_hybrid_model(&dir, 0x4744)?;
+        let m = Model::load(&dir)?;
+        let mut seq = SeqKv::new(&m.cfg);
+        assert!(seq.has_recurrent_state());
+        let res = m.verify_drafts_batched(&[1], &[vec![2]], &mut [&mut seq], &[0]);
+        assert!(
+            res.is_err(),
+            "verify_drafts_batched must refuse recurrent architectures without GDN rollback"
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn hdr_cache_mode_and_open_model_safetensors() -> Result<(), Error> {
+        assert_eq!(parse_hdr_cache_mode(""), None);
+        assert_eq!(parse_hdr_cache_mode("0"), None);
+        assert_eq!(parse_hdr_cache_mode("false"), None);
+        assert_eq!(parse_hdr_cache_mode("invalid"), None);
+        assert_eq!(parse_hdr_cache_mode("ro"), Some(false));
+        assert_eq!(parse_hdr_cache_mode(" read "), Some(false));
+        assert_eq!(parse_hdr_cache_mode("1"), Some(true));
+        assert_eq!(parse_hdr_cache_mode("true"), Some(true));
+        assert_eq!(parse_hdr_cache_mode("rw"), Some(true));
+        assert_eq!(parse_hdr_cache_mode("write"), Some(true));
+
+        let dir = tmp_model_dir("hdr_cache_wire")?;
+        let sidecar = peregrine_core::safetensors::header_sidecar_path(&dir.join("model.safetensors"));
+        let st_off = open_model_safetensors(&dir, None)?;
+        assert!(!sidecar.exists(), "default off must not create sidecar");
+        let st_ro = open_model_safetensors(&dir, Some(false))?;
+        assert!(!sidecar.exists(), "read-only mode must not create sidecar");
+        assert_eq!(st_off.tensors(), st_ro.tensors());
+        let st_rw = open_model_safetensors(&dir, Some(true))?;
+        assert!(sidecar.exists(), "write mode must create .pghdr sidecar");
+        assert_eq!(st_off.tensors(), st_rw.tensors());
+        let st_hit = open_model_safetensors(&dir, Some(false))?;
+        assert_eq!(st_off.tensors(), st_hit.tensors());
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prefetch_prepare_and_commit_uses_off_lock_compression_and_accounting() {
+        let mk_slab = |fill: Vec<u8>| -> peregrine_io::ExpertSlab {
+            [
+                (
+                    peregrine_io::Bytes::Vec(fill.clone()),
+                    peregrine_io::Bytes::Vec(vec![0u8; 64]),
+                ),
+                (
+                    peregrine_io::Bytes::Vec(fill.clone()),
+                    peregrine_io::Bytes::Vec(vec![0u8; 64]),
+                ),
+                (
+                    peregrine_io::Bytes::Vec(fill),
+                    peregrine_io::Bytes::Vec(vec![0u8; 64]),
+                ),
+            ]
+        };
+        let compressible = mk_slab(vec![0u8; 4096]);
+        let mut z = 0x517cc1b727220a95u64;
+        let noisy: Vec<u8> = (0..4096)
+            .map(|_| {
+                z ^= z << 13;
+                z ^= z >> 7;
+                z ^= z << 17;
+                (z & 0xff) as u8
+            })
+            .collect();
+        let incompressible = mk_slab(noisy);
+
+        let cache = Mutex::new(WarmCache::new(1 << 20).with_compression(true));
+        let compress = cache.lock().compress_on_admit();
+        assert!(compress);
+        let ready = prefetch_prepare_batch(
+            vec![((1, 2), compressible), ((1, 3), incompressible)],
+            compress,
+        );
+        prefetch_commit_batch(&cache, ready, 1, 2);
+        let c = cache.lock();
+        assert_eq!(c.prefetch_reads, 2);
+        assert_eq!(c.verify_mismatch, 1);
+        assert_eq!(c.prefetch_stale_dropped, 2);
+        assert_eq!(c.speculative_resident().1, 2);
+        assert!(
+            c.compressed_bytes_seen < c.uncompressed_bytes_seen,
+            "compressible slab must shrink off-lock ({} vs {})",
+            c.compressed_bytes_seen,
+            c.uncompressed_bytes_seen
+        );
+    }
+
+    #[test]
+    fn qwen4_ple_state_bytes_matches_ple_state_formula() -> Result<(), Error> {
+        let mla_dir = tmp_model_dir("ple_bytes_mla")?;
+        let mla_cfg = Cfg::load(&mla_dir)?;
+        assert_eq!(qwen4_ple_state_bytes(&mla_cfg), 0);
+        std::fs::remove_dir_all(&mla_dir)?;
+
+        let q4_dir =
+            std::env::temp_dir().join(format!("peregrine_ple_bytes_q4_{}", std::process::id()));
+        if q4_dir.exists() {
+            std::fs::remove_dir_all(&q4_dir)?;
+        }
+        crate::testkit::build_tiny_qwen4_model(&q4_dir, 0x4142)?;
+        let q4_cfg = Cfg::load(&q4_dir)?;
+        let q = q4_cfg
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| Error::Format("missing qwen4 cfg".into()))?;
+        let n_ple = (0..q4_cfg.n_layers.max(0) as usize)
+            .filter(|&i| q.ple_layer_ids.contains(&(i as i64 + 1)))
+            .count() as u64;
+        let expected = n_ple
+            * (((q.ple_conv_kernel_size - 1) * q.ngram_size * q4_cfg.hidden * q.hc_count) as u64
+                * 4
+                + (q.ngram_size - 1) as u64 * 8);
+        assert!(expected > 0);
+        assert_eq!(qwen4_ple_state_bytes(&q4_cfg), expected);
+        std::fs::remove_dir_all(&q4_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn try_load_plan_ignores_null_tiers() -> Result<(), Error> {
+        let dir = tmp_model_dir("plan_null_tiers")?;
+        let mut m = Model::load(&dir)?;
+        std::fs::write(dir.join("plan.json"), r#"{"tiers": null}"#)?;
+        assert!(!m.try_load_plan(&dir), "tiers: null must return false");
+        std::fs::write(dir.join("plan.json"), r#"{}"#)?;
+        assert!(!m.try_load_plan(&dir), "missing tiers must return false");
+        std::fs::write(dir.join("plan.json"), r#"{"tiers": {"ram": []}}"#)?;
+        assert!(
+            m.try_load_plan(&dir),
+            "non-null tiers object must return true"
+        );
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_checkpoint_round_trip_kv_and_hybrid_and_rejects_mismatches() -> Result<(), Error> {
+        let kv_dir = tmp_model_dir("ckpt_kv")?;
+        let kv_model = Model::load(&kv_dir)?;
+        let full = [1i32, 5, 9, 2, 7, 3, 4, 6];
+        let (prefix, suffix) = full.split_at(5);
+        for dt in [KvDtype::F32, KvDtype::F16] {
+            let mut full_seq = SeqKv::with_dtype(&kv_model.cfg, dt);
+            let want = kv_model.forward_prefill_seq_last(&full, &mut full_seq, 0)?;
+
+            let mut pre_seq = SeqKv::with_dtype(&kv_model.cfg, dt);
+            kv_model.forward_prefill_seq_last(prefix, &mut pre_seq, 0)?;
+            let ckpt = kv_model.export_prefix_checkpoint(&pre_seq, prefix)?;
+            assert_eq!(ckpt.len(), prefix.len());
+            assert!(!ckpt.is_empty());
+            assert_eq!(ckpt.arch, kv_model.cfg.arch);
+            assert_eq!(ckpt.dtype, dt);
+            assert!(ckpt.matches_prefix(&full));
+            assert!(!ckpt.matches_prefix(&[2, 5, 9, 2, 7, 3]));
+            assert!(ckpt.gdn.iter().all(Option::is_none));
+
+            let mut restored = kv_model.import_prefix_checkpoint(&ckpt)?;
+            let got = kv_model.forward_prefill_seq_last(suffix, &mut restored, prefix.len())?;
+            assert_eq!(
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "KV checkpoint resume must be bit-identical ({dt:?})"
+            );
+
+            // Validation errors.
+            let mut bad_arch = ckpt.clone();
+            bad_arch.arch = Arch::HybridGdn;
+            assert!(kv_model.import_prefix_checkpoint(&bad_arch).is_err());
+
+            let mut bad_len = ckpt.clone();
+            bad_len.tokens.pop();
+            assert!(kv_model.import_prefix_checkpoint(&bad_len).is_err());
+
+            let mut bad_layers = ckpt.clone();
+            bad_layers.kv.layers.pop();
+            assert!(kv_model.import_prefix_checkpoint(&bad_layers).is_err());
+
+            let mut bad_ix = ckpt.clone();
+            bad_ix.kv.layers[0].ix_width = 0;
+            bad_ix.kv.layers[0].ix.push(1.0);
+            assert!(kv_model.import_prefix_checkpoint(&bad_ix).is_err());
+
+            let mut bad_kv_len = ckpt.clone();
+            bad_kv_len.kv.layers[0].lc.pop();
+            assert!(kv_model.import_prefix_checkpoint(&bad_kv_len).is_err());
+        }
+        std::fs::remove_dir_all(&kv_dir)?;
+
+        let hy_dir = std::env::temp_dir().join(format!("peregrine_ckpt_hy_{}", std::process::id()));
+        if hy_dir.exists() {
+            std::fs::remove_dir_all(&hy_dir)?;
+        }
+        crate::testkit::build_tiny_hybrid_model(&hy_dir, 0x4859)?;
+        let hy_model = Model::load(&hy_dir)?;
+        let mut full_seq = SeqKv::new(&hy_model.cfg);
+        let want = hy_model.forward_prefill_seq_last(&full, &mut full_seq, 0)?;
+
+        let mut pre_seq = SeqKv::new(&hy_model.cfg);
+        hy_model.forward_prefill_seq_last(prefix, &mut pre_seq, 0)?;
+        let ckpt = hy_model.export_prefix_checkpoint(&pre_seq, prefix)?;
+        assert!(ckpt.gdn.iter().any(Option::is_some));
+
+        let mut restored = hy_model.import_prefix_checkpoint(&ckpt)?;
+        let got = hy_model.forward_prefill_seq_last(suffix, &mut restored, prefix.len())?;
+        assert_eq!(
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "HybridGdn checkpoint resume must be bit-identical"
+        );
+
+        // Missing GDN snapshot on recurrent layer must fail cleanly.
+        let rec_idx = ckpt
+            .gdn
+            .iter()
+            .position(Option::is_some)
+            .ok_or_else(|| Error::Format("expected recurrent layer in hybrid model".into()))?;
+        let mut missing_gdn = ckpt.clone();
+        missing_gdn.gdn[rec_idx] = None;
+        assert!(hy_model.import_prefix_checkpoint(&missing_gdn).is_err());
+
+        // Stray GDN snapshot on KV layer (if present) must fail cleanly.
+        if let Some(kv_idx) = ckpt.gdn.iter().position(Option::is_none) {
+            let mut stray_gdn = ckpt.clone();
+            stray_gdn.gdn[kv_idx] = ckpt.gdn[rec_idx].clone();
+            assert!(hy_model.import_prefix_checkpoint(&stray_gdn).is_err());
+        }
+
+        // GDN state exported at wrong token length must fail cleanly.
+        assert!(hy_model.export_prefix_checkpoint(&pre_seq, &full).is_err());
+
+        // Importing checkpoint with mismatched arch must fail cleanly.
+        let mut wrong_arch = ckpt;
+        wrong_arch.arch = Arch::GlmMla;
+        assert!(hy_model.import_prefix_checkpoint(&wrong_arch).is_err());
+
+        std::fs::remove_dir_all(&hy_dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn spec_sam_drafting_is_token_exact_and_cost_guard_caps_cold_cache() -> Result<(), Error> {
+        assert!(parse_spec_sam_env("1"));
+        assert!(parse_spec_sam_env(" true "));
+        assert!(!parse_spec_sam_env("0"));
+        assert!(!parse_spec_sam_env("false"));
+        assert!(!parse_spec_sam_env(""));
+
+        let guard = crate::ngram::DraftCostGuard::default();
+        assert_eq!(
+            guard.recommend_depth(0.75, 0.0, 4),
+            0,
+            "cold cache must cap speculative depth to 0"
+        );
+        assert!(
+            guard.recommend_depth(0.75, 1.0, 4) > 0,
+            "warm/resident cache must allow positive speculative depth"
+        );
+
+        let dir = tmp_model_dir("spec_sam_exact")?;
+        let mut m = Model::load(&dir)?;
+        assert_eq!(m.live_cache_hit_rate(), 1.0);
+        for prompt in [
+            vec![1i32, 2, 3, 4, 1, 2, 3, 4, 1, 2],
+            vec![3i32, 7, 1, 5, 9, 2],
+        ] {
+            let want = m.generate(&prompt, 8, &mut Sampler::new(0.0, 0.9, 1))?;
+            let got_sam = m.generate_speculative_with_sam(&prompt, 8, 3, true)?;
+            assert_eq!(
+                got_sam, want,
+                "COLI_SPEC_SAM drafting must stay token-exact with greedy decode"
+            );
+            let got_off = m.generate_speculative_with_sam(&prompt, 8, 3, false)?;
+            assert_eq!(got_off, want);
+        }
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
