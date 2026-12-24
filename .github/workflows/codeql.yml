@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   codeql:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-codeql.yml@b2088e7dcd389f580633b888b1e5dd0ffb87a40c
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-codeql.yml@365a01571dc87e384bc01f489f52507b403650ec
     with:
       language: rust,python,actions
       build_mode: none
