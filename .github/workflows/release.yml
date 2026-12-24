@@ -29,7 +29,7 @@ permissions:
 
 jobs:
   release:
-    uses: s-b-repo/ci-automation/.github/workflows/_reuse-release.yml@b2088e7dcd389f580633b888b1e5dd0ffb87a40c
+    uses: s-b-repo/ci-automation/.github/workflows/_reuse-release.yml@365a01571dc87e384bc01f489f52507b403650ec
     with:
       release_as: ${{ inputs.release_as || 'auto' }}
       explicit_version: ${{ inputs.explicit_version || '' }}
